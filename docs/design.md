@@ -567,7 +567,7 @@ The CDK app, in C#, has two stacks.
 
 Both functions run on `provided.al2023` on arm64. The issuer is published with Native AOT; the API is a static musl binary. CloudFront sends a secret header to both HTTP APIs, and both functions refuse a request without it, so the web ACL cannot be bypassed through the APIs' own endpoints.
 
-Nothing is deployed from a laptop. The Deploy workflow builds both functions and deploys both stacks from `main` once the repository's variables are set; the deploy notes list them.
+Nothing is deployed from a laptop. The Deploy workflow builds both functions and deploys both stacks from `main` once the repository's variables are set; the [deploy notes](deploy.md) list them and what the AWS account needs.
 
 ## Threats
 

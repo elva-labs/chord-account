@@ -52,7 +52,7 @@ dotnet test --solution ChordAccount.slnx
 cd infra && npm ci && npx cdk synth
 ```
 
-Run the ones for what you touched. CI runs all of them. The issuer's tests that need DynamoDB run against DynamoDB Local in CI.
+Run the ones for what you touched. CI runs all of them. Tests that need DynamoDB run against DynamoDB Local in CI, which the AWS SDKs reach through `AWS_ENDPOINT_URL_DYNAMODB`.
 
 ## Conventions
 
