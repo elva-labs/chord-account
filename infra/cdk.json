@@ -1,0 +1,7 @@
+{
+  "app": "dotnet run --project Chord.Account.Infra/Chord.Account.Infra.csproj",
+  "output": "cdk.out",
+  "context": {
+    "@aws-cdk/core:newStyleStackSynthesis": true
+  }
+}
