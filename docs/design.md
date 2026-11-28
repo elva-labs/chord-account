@@ -41,11 +41,11 @@ The server never holds a key that opens what it stores. Chord encrypts everythin
 ## Identifiers and encodings
 
 - **Binary in JSON** is base64url without padding (RFC 4648 section 5).
-- **Ids** are 16 random bytes from the operating system's generator, written as 22 characters of base64url. This holds for account ids, device ids, record ids, pairing ids and asset ids. A session's id is the id of its session record.
+- **Ids** are 16 random bytes from the operating system's generator, written as 22 characters of base64url. This holds for account ids, device ids, pairing ids, asset ids and session ids.
 - **Times** are whole seconds since the Unix epoch, as unsigned integers.
 - **Kinds** match `^[a-z][a-z0-9-]{0,31}$`.
-- **Record ids** match `^[A-Za-z0-9_-]{1,43}$`. A kind with one record per account (a singleton) uses the id `main`.
-- **Length-prefixed** byte strings, written `lp(x)` below, are a 4-byte big-endian length followed by the bytes. Integers in byte strings are big-endian.
+- **Record ids** match `^[A-Za-z0-9_-]{1,43}$`. A named thing's record id is an id as above, written the same way. A kind with one record per account (a singleton) uses the id `main`. A session's record id is the session's id.
+- **Length-prefixed** byte strings, written `lp(x)` below, are a 4-byte big-endian length followed by the bytes. An id in a byte string is its 16 bytes; a kind, a record id or a label is its ASCII text. Integers in byte strings are big-endian.
 
 ## Keys
 
