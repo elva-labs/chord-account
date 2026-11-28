@@ -1,0 +1,85 @@
+use serde::{Deserialize, Serialize};
+
+use crate::signing::Signed;
+use crate::{Bytes, Id, Key, Signature};
+
+/// A device's keys, signed by the account signing key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCertificate {
+    pub account_id: Id,
+    pub device_id: Id,
+    /// The device signing key, Ed25519.
+    pub dsk: Key,
+    /// The device exchange key, X25519.
+    pub dxk: Key,
+    pub created: u64,
+    /// By the account signing key, over [`DeviceCertificate::signing_bytes`].
+    pub signature: Signature,
+}
+
+impl DeviceCertificate {
+    /// The bytes the signature is over.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        Signed::default()
+            .lp(b"chord device v1")
+            .lp(self.account_id.as_bytes())
+            .lp(self.device_id.as_bytes())
+            .raw(self.dsk.as_bytes())
+            .raw(self.dxk.as_bytes())
+            .u64(self.created)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    Macos,
+    Linux,
+    Windows,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `POST /v1/devices`. The certificate's device id is the `did` of the
+/// token making the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterDevice {
+    pub certificate: DeviceCertificate,
+    pub platform: Platform,
+    pub chord_version: String,
+    /// The device's name, as an envelope under the epoch key.
+    pub label: Bytes,
+}
+
+/// `PATCH /v1/devices/me`. Absent fields stay as they are.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateDevice {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chord_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<Bytes>,
+}
+
+/// A registered device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    pub id: Id,
+    pub certificate: DeviceCertificate,
+    pub platform: Platform,
+    pub chord_version: String,
+    pub label: Bytes,
+    pub registered: u64,
+    pub last_seen: u64,
+    /// Whether this is the device making the request.
+    #[serde(default)]
+    pub current: bool,
+}
+
+/// `GET /v1/devices`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceList {
+    #[serde(default)]
+    pub devices: Vec<Device>,
+}
