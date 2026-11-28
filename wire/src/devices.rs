@@ -82,4 +82,7 @@ pub struct Device {
 pub struct DeviceList {
     #[serde(default)]
     pub devices: Vec<Device>,
+    /// How many times a device has registered or been removed.
+    #[serde(default)]
+    pub version: u64,
 }

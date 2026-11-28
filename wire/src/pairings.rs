@@ -21,7 +21,8 @@ pub struct AnswerPairing {
     pub sealed: Bytes,
 }
 
-/// `POST /v1/pairings/<id>/finish`, made by the joining machine.
+/// `POST /v1/pairings/<id>/finish`, accepted only from the joining machine
+/// and only for an answered pairing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinishPairing {
     pub outcome: PairingOutcome,
@@ -32,7 +33,7 @@ pub struct FinishPairing {
 pub enum PairingOutcome {
     /// The seal opened and the machine registered.
     Joined,
-    /// The seal did not open: the code was typed wrong.
+    /// The seal did not open. The pairing is over.
     Mismatch,
     #[serde(other)]
     Unknown,
@@ -72,7 +73,7 @@ pub struct Pairing {
     pub sealed: Option<Bytes>,
 }
 
-/// `GET /v1/pairings`, the pending ones.
+/// `GET /v1/pairings`, those pending or answered.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingList {
     #[serde(default)]

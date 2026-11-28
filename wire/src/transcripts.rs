@@ -11,6 +11,9 @@ pub struct BeginSegment {
     pub seq: u32,
     /// Bytes of ciphertext.
     pub size: u64,
+    /// Of the ciphertext, 32 bytes, in base64url like every byte string
+    /// here. The checksum header in [`Upload::headers`] holds the form S3
+    /// expects.
     pub sha256: Bytes,
     pub epoch: u32,
     /// Whether it holds the whole session rather than a change.

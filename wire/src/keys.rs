@@ -21,16 +21,17 @@ pub struct OlderKey {
     pub wrapped: Bytes,
 }
 
-/// `GET /v1/account/keys`, and the answer to a rotation.
+/// `GET /v1/account/keys?after_epoch=<n>`, and the answer to a rotation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountKeys {
     /// The account signing public key.
     pub aspk: Key,
     pub keyring: Keyring,
-    /// The statement that brought the current key, absent before the first
-    /// rotation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rotation: Option<RotationStatement>,
+    /// The statements for every epoch above the one asked after, in order,
+    /// each signed by the key the one before it brought. Empty before the
+    /// first rotation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotations: Vec<RotationStatement>,
 }
 
 /// `PUT /v1/account/keys`, made by the first machine.
@@ -80,6 +81,10 @@ pub struct RotateKeys {
     /// the one rotating.
     #[serde(default)]
     pub sealed: Vec<SealedKeyFor>,
+    /// The devices version of the list the certificates were made from. The
+    /// API answers `devices_changed` when it is no longer current.
+    #[serde(default)]
+    pub devices_version: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -30,6 +30,12 @@ pub struct Record {
     /// When it was last written, and by which device.
     pub updated: u64,
     pub updated_by: Id,
+    /// The `Chord-Version` of the request that last wrote it.
+    #[serde(default)]
+    pub chord_version: String,
+    /// Bytes of the body, 0 once deleted.
+    #[serde(default)]
+    pub size: u64,
     #[serde(default)]
     pub deleted: bool,
     /// The body as an envelope, absent once deleted.
@@ -73,6 +79,12 @@ pub struct HistoryEntry {
     pub kind: String,
     pub id: String,
     pub version: u64,
+    /// The schema of the version kept.
+    #[serde(default)]
+    pub schema: u32,
+    /// The device that wrote the version kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<Id>,
     pub reason: HistoryReason,
     /// When it was replaced or deleted.
     pub at: u64,
@@ -85,7 +97,6 @@ pub struct HistoryEntry {
 pub enum HistoryReason {
     Replaced,
     Deleted,
-    Reset,
     #[serde(other)]
     Unknown,
 }

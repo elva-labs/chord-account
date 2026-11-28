@@ -31,8 +31,15 @@ pub enum Change {
     },
     /// The account has new keys.
     Keys { feed: u64, epoch: u32 },
-    /// A machine asks to join.
+    /// A machine asks to join, or its pairing moved to another state.
     Pairing { feed: u64, pairing_id: Id },
+    /// A session's transcript was removed from the account.
+    Transcript {
+        feed: u64,
+        session_id: Id,
+        #[serde(default)]
+        removed: bool,
+    },
     /// The account's settings changed.
     Account { feed: u64 },
     #[serde(other)]

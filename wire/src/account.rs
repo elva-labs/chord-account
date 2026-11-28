@@ -27,9 +27,12 @@ pub struct Account {
 pub struct Usage {
     pub records: u64,
     pub record_bytes: u64,
-    /// Committed transcript segments and assets, in bytes of ciphertext.
+    /// Committed transcript segments, in bytes of ciphertext.
     pub storage_bytes: u64,
     pub assets: u32,
+    /// Committed assets, in bytes of ciphertext. Counted apart from
+    /// `storage_bytes`.
+    pub asset_bytes: u64,
     pub devices: u32,
 }
 
@@ -40,9 +43,11 @@ pub struct Limits {
     pub records: u64,
     pub record_bytes: u64,
     pub total_record_bytes: u64,
+    /// All transcripts together.
     pub storage_bytes: u64,
     pub segment_bytes: u64,
     pub assets: u32,
+    /// One asset.
     pub asset_bytes: u64,
     pub devices: u32,
 }

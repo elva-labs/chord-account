@@ -41,12 +41,14 @@ pub enum ErrorCode {
     SignedOut,
     DeviceRevoked,
     DeviceRequired,
+    SignInRequired,
     NotFound,
     NoKeys,
     VersionConflict,
     KeysExist,
     SchemaNewer,
     PairingClosed,
+    DevicesChanged,
     CursorExpired,
     TooLarge,
     QuotaExceeded,
@@ -63,11 +65,13 @@ impl ErrorCode {
         match self {
             Self::BadRequest => 400,
             Self::Unauthorized | Self::SignedOut | Self::DeviceRevoked => 401,
-            Self::DeviceRequired => 403,
+            Self::DeviceRequired | Self::SignInRequired => 403,
             Self::NotFound | Self::NoKeys => 404,
-            Self::VersionConflict | Self::KeysExist | Self::SchemaNewer | Self::PairingClosed => {
-                409
-            }
+            Self::VersionConflict
+            | Self::KeysExist
+            | Self::SchemaNewer
+            | Self::PairingClosed
+            | Self::DevicesChanged => 409,
             Self::CursorExpired => 410,
             Self::TooLarge | Self::QuotaExceeded => 413,
             Self::UpgradeRequired => 426,

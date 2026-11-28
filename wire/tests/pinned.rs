@@ -25,12 +25,43 @@ fn bytes(text: &str) -> Bytes {
     Bytes(text.as_bytes().to_vec())
 }
 
-/// Asserts that `value` serializes to exactly `json`, and reads back from it.
+/// Asserts that `value` serializes to exactly `json`, reads back from it, and
+/// reads the same with a field it does not know added to every object.
 fn pin<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T, json: &str) {
     let expected: Value = serde_json::from_str(json).expect("the pinned form is JSON");
     assert_eq!(serde_json::to_value(value).unwrap(), expected);
     assert_eq!(serde_json::to_string(value).unwrap(), json, "field order");
     assert_eq!(&serde_json::from_str::<T>(json).unwrap(), value);
+    let mut extended = expected;
+    add_unknown_fields(&mut extended);
+    assert_eq!(
+        &serde_json::from_value::<T>(extended).unwrap(),
+        value,
+        "unknown fields"
+    );
+}
+
+/// Adds a field no type has to every object in `value`. The headers of an
+/// upload are a map, where a new key is a new header, so they are left alone.
+fn add_unknown_fields(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map.iter_mut() {
+                if key != "headers" {
+                    add_unknown_fields(inner);
+                }
+            }
+            map.insert("added_later".into(), serde_json::json!({"x": [1]}));
+        }
+        Value::Array(items) => items.iter_mut().for_each(add_unknown_fields),
+        _ => {}
+    }
+}
+
+/// Asserts that `json`, which holds only the fields that must be there, reads
+/// as `value`.
+fn reads<T: DeserializeOwned + PartialEq + Debug>(json: &str, value: &T) {
+    assert_eq!(&serde_json::from_str::<T>(json).unwrap(), value, "{json}");
 }
 
 fn certificate() -> DeviceCertificate {
@@ -58,6 +89,8 @@ fn record() -> Record {
         schema: 1,
         updated: 1_764_316_800,
         updated_by: id(2),
+        chord_version: "1.0.0".into(),
+        size: 4,
         deleted: false,
         body: Some(bytes("body")),
     }
@@ -65,7 +98,7 @@ fn record() -> Record {
 
 fn record_json() -> String {
     format!(
-        r#"{{"kind":"theme","id":"{OTHER}","version":3,"schema":1,"updated":1764316800,"updated_by":"{DEVICE}","deleted":false,"body":"Ym9keQ"}}"#
+        r#"{{"kind":"theme","id":"{OTHER}","version":3,"schema":1,"updated":1764316800,"updated_by":"{DEVICE}","chord_version":"1.0.0","size":4,"deleted":false,"body":"Ym9keQ"}}"#
     )
 }
 
@@ -166,12 +199,14 @@ fn error_codes_and_their_statuses() {
         (ErrorCode::SignedOut, "signed_out", 401),
         (ErrorCode::DeviceRevoked, "device_revoked", 401),
         (ErrorCode::DeviceRequired, "device_required", 403),
+        (ErrorCode::SignInRequired, "sign_in_required", 403),
         (ErrorCode::NotFound, "not_found", 404),
         (ErrorCode::NoKeys, "no_keys", 404),
         (ErrorCode::VersionConflict, "version_conflict", 409),
         (ErrorCode::KeysExist, "keys_exist", 409),
         (ErrorCode::SchemaNewer, "schema_newer", 409),
         (ErrorCode::PairingClosed, "pairing_closed", 409),
+        (ErrorCode::DevicesChanged, "devices_changed", 409),
         (ErrorCode::CursorExpired, "cursor_expired", 410),
         (ErrorCode::TooLarge, "too_large", 413),
         (ErrorCode::QuotaExceeded, "quota_exceeded", 413),
@@ -198,12 +233,13 @@ fn account() {
                 record_bytes: 4096,
                 storage_bytes: 1_000_000,
                 assets: 1,
+                asset_bytes: 4096,
                 devices: 2,
             },
             limits: Limits {
-                records: 10_000,
+                records: 1_000_000,
                 record_bytes: 262_144,
-                total_record_bytes: 67_108_864,
+                total_record_bytes: 4_294_967_296,
                 storage_bytes: 1_000_000_000,
                 segment_bytes: 16_777_216,
                 assets: 32,
@@ -218,8 +254,8 @@ fn account() {
         &format!(
             concat!(
                 r#"{{"id":"{}","created":1764316800,"terms_version":"2026-11","terms_accepted":1764316801,"#,
-                r#""usage":{{"records":12,"record_bytes":4096,"storage_bytes":1000000,"assets":1,"devices":2}},"#,
-                r#""limits":{{"records":10000,"record_bytes":262144,"total_record_bytes":67108864,"storage_bytes":1000000000,"segment_bytes":16777216,"assets":32,"asset_bytes":8388608,"devices":20}},"#,
+                r#""usage":{{"records":12,"record_bytes":4096,"storage_bytes":1000000,"assets":1,"asset_bytes":4096,"devices":2}},"#,
+                r#""limits":{{"records":1000000,"record_bytes":262144,"total_record_bytes":4294967296,"storage_bytes":1000000000,"segment_bytes":16777216,"assets":32,"asset_bytes":8388608,"devices":20}},"#,
                 r#""settings":{{"transcript_retention_days":90}},"feed":41}}"#
             ),
             ACCOUNT
@@ -238,9 +274,20 @@ fn keys() {
         &AccountKeys {
             aspk: Fixed([4; 32]),
             keyring: keyring(),
-            rotation: None,
+            rotations: vec![],
         },
         &format!(r#"{{"aspk":"{DSK}","keyring":{KEYRING_JSON}}}"#),
+    );
+    pin(
+        &AccountKeys {
+            aspk: Fixed([4; 32]),
+            keyring: keyring(),
+            rotations: vec![statement()],
+        },
+        &format!(
+            r#"{{"aspk":"{DSK}","keyring":{KEYRING_JSON},"rotations":[{}]}}"#,
+            statement_json()
+        ),
     );
     pin(
         &CreateKeys {
@@ -267,9 +314,10 @@ fn keys() {
                     ciphertext: bytes("body"),
                 },
             }],
+            devices_version: 7,
         },
         &format!(
-            r#"{{"statement":{},"keyring":{KEYRING_JSON},"certificates":[{}],"sealed":[{{"device_id":"{OTHER}","key":{{"epoch":2,"enc":"d3JhcHBlZA","ciphertext":"Ym9keQ"}}}}]}}"#,
+            r#"{{"statement":{},"keyring":{KEYRING_JSON},"certificates":[{}],"sealed":[{{"device_id":"{OTHER}","key":{{"epoch":2,"enc":"d3JhcHBlZA","ciphertext":"Ym9keQ"}}}}],"devices_version":7}}"#,
             statement_json(),
             certificate_json()
         ),
@@ -296,7 +344,7 @@ fn devices() {
             certificate_json()
         ),
     );
-    pin(&DeviceList::default(), r#"{"devices":[]}"#);
+    pin(&DeviceList::default(), r#"{"devices":[],"version":0}"#);
     pin(&UpdateDevice::default(), "{}");
     pin(
         &UpdateDevice {
@@ -319,12 +367,13 @@ fn records() {
     pin(&record(), &record_json());
     pin(
         &Record {
+            size: 0,
             deleted: true,
             body: None,
             ..record()
         },
         &format!(
-            r#"{{"kind":"theme","id":"{OTHER}","version":3,"schema":1,"updated":1764316800,"updated_by":"{DEVICE}","deleted":true}}"#
+            r#"{{"kind":"theme","id":"{OTHER}","version":3,"schema":1,"updated":1764316800,"updated_by":"{DEVICE}","chord_version":"1.0.0","size":0,"deleted":true}}"#
         ),
     );
     pin(
@@ -356,17 +405,20 @@ fn records() {
                 kind: "look".into(),
                 id: SINGLETON_ID.into(),
                 version: 7,
+                schema: 2,
+                updated_by: Some(id(2)),
                 reason: HistoryReason::Replaced,
                 at: 1_764_316_800,
                 expires: 1_766_908_800,
             }],
         },
-        r#"{"entries":[{"kind":"look","id":"main","version":7,"reason":"replaced","at":1764316800,"expires":1766908800}]}"#,
+        &format!(
+            r#"{{"entries":[{{"kind":"look","id":"main","version":7,"schema":2,"updated_by":"{DEVICE}","reason":"replaced","at":1764316800,"expires":1766908800}}]}}"#
+        ),
     );
     for (reason, name) in [
         (HistoryReason::Replaced, "replaced"),
         (HistoryReason::Deleted, "deleted"),
-        (HistoryReason::Reset, "reset"),
     ] {
         pin(&reason, &format!("\"{name}\""));
     }
@@ -415,8 +467,13 @@ fn changes() {
                     pairing_id: id(3),
                 },
                 Change::Account { feed: 44 },
+                Change::Transcript {
+                    feed: 45,
+                    session_id: id(3),
+                    removed: true,
+                },
             ],
-            next_since: 44,
+            next_since: 45,
             more: false,
         },
         &format!(
@@ -425,9 +482,11 @@ fn changes() {
                 r#"{{"type":"device","feed":41,"device_id":"{}","removed":true}},"#,
                 r#"{{"type":"keys","feed":42,"epoch":2}},"#,
                 r#"{{"type":"pairing","feed":43,"pairing_id":"{}"}},"#,
-                r#"{{"type":"account","feed":44}}],"next_since":44,"more":false}}"#
+                r#"{{"type":"account","feed":44}},"#,
+                r#"{{"type":"transcript","feed":45,"session_id":"{}","removed":true}}],"next_since":45,"more":false}}"#
             ),
             record_json(),
+            OTHER,
             OTHER,
             OTHER
         ),
@@ -644,24 +703,153 @@ fn signing_bytes_follow_the_design() {
 }
 
 #[test]
-fn unknown_fields_are_ignored() {
-    let json = format!(
-        r#"{{"kind":"theme","id":"{OTHER}","version":3,"schema":1,"updated":1764316800,"updated_by":"{DEVICE}","deleted":false,"body":"Ym9keQ","added_later":{{"x":1}}}}"#
-    );
-    assert_eq!(serde_json::from_str::<Record>(&json).unwrap(), record());
-}
-
-#[test]
 fn defaulted_fields_may_be_absent() {
-    let json =
-        format!(r#"{{"id":"{ACCOUNT}","created":1,"terms_version":"2026-11","terms_accepted":1}}"#);
-    let account: Account = serde_json::from_str(&json).unwrap();
-    assert_eq!(account.usage, Usage::default());
-    assert_eq!(account.settings.transcript_retention_days, None);
-    let changes: Changes = serde_json::from_str(r#"{"next_since":0}"#).unwrap();
-    assert!(changes.changes.is_empty() && !changes.more);
-    let error: ErrorBody = serde_json::from_str(r#"{"error":"internal"}"#).unwrap();
-    assert_eq!(error, ErrorBody::new(ErrorCode::Internal, ""));
+    reads(
+        &format!(
+            r#"{{"id":"{ACCOUNT}","created":1,"terms_version":"2026-11","terms_accepted":1}}"#
+        ),
+        &Account {
+            id: id(1),
+            created: 1,
+            terms_version: "2026-11".into(),
+            terms_accepted: 1,
+            usage: Usage::default(),
+            limits: Limits::default(),
+            settings: AccountSettings::default(),
+            feed: 0,
+        },
+    );
+    reads("{}", &Usage::default());
+    reads("{}", &Limits::default());
+    reads("{}", &AccountSettings::default());
+    reads(
+        r#"{"latest":1,"wrapped":"Ym9keQ"}"#,
+        &Keyring {
+            latest: 1,
+            wrapped: bytes("body"),
+            older: vec![],
+        },
+    );
+    reads(
+        &format!(
+            r#"{{"statement":{},"keyring":{KEYRING_JSON},"certificates":[]}}"#,
+            statement_json()
+        ),
+        &RotateKeys {
+            statement: statement(),
+            keyring: keyring(),
+            certificates: vec![],
+            sealed: vec![],
+            devices_version: 0,
+        },
+    );
+    reads("{}", &DeviceList::default());
+    reads("{}", &UpdateDevice::default());
+    reads(
+        &format!(
+            r#"{{"id":"{DEVICE}","certificate":{},"platform":"linux","chord_version":"1.0.0","label":"Ym9keQ","registered":1,"last_seen":2}}"#,
+            certificate_json()
+        ),
+        &Device {
+            id: id(2),
+            certificate: certificate(),
+            platform: Platform::Linux,
+            chord_version: "1.0.0".into(),
+            label: bytes("body"),
+            registered: 1,
+            last_seen: 2,
+            current: false,
+        },
+    );
+    reads(
+        &format!(
+            r#"{{"kind":"theme","id":"{OTHER}","version":3,"schema":1,"updated":1764316800,"updated_by":"{DEVICE}"}}"#
+        ),
+        &Record {
+            chord_version: String::new(),
+            size: 0,
+            body: None,
+            ..record()
+        },
+    );
+    reads(
+        "{}",
+        &RecordPage {
+            records: vec![],
+            next: None,
+            feed: 0,
+        },
+    );
+    reads(
+        r#"{"kind":"look","id":"main","version":7,"reason":"deleted","at":1,"expires":2}"#,
+        &HistoryEntry {
+            kind: "look".into(),
+            id: SINGLETON_ID.into(),
+            version: 7,
+            schema: 0,
+            updated_by: None,
+            reason: HistoryReason::Deleted,
+            at: 1,
+            expires: 2,
+        },
+    );
+    reads("{}", &HistoryList { entries: vec![] });
+    reads(
+        r#"{"next_since":0}"#,
+        &Changes {
+            changes: vec![],
+            next_since: 0,
+            more: false,
+        },
+    );
+    reads(
+        &format!(r#"{{"type":"device","feed":1,"device_id":"{OTHER}"}}"#),
+        &Change::Device {
+            feed: 1,
+            device_id: id(3),
+            removed: false,
+        },
+    );
+    reads(
+        &format!(r#"{{"type":"transcript","feed":1,"session_id":"{OTHER}"}}"#),
+        &Change::Transcript {
+            feed: 1,
+            session_id: id(3),
+            removed: false,
+        },
+    );
+    reads("{}", &PairingList { pairings: vec![] });
+    reads(
+        r#"{"url":"https://s3.example/t","expires":1}"#,
+        &Upload {
+            url: "https://s3.example/t".into(),
+            headers: BTreeMap::new(),
+            expires: 1,
+        },
+    );
+    reads(
+        &format!(r#"{{"session_id":"{OTHER}","bytes":1,"segment_count":1,"last_upload":1}}"#),
+        &Transcript {
+            session_id: id(3),
+            bytes: 1,
+            segment_count: 1,
+            last_upload: 1,
+            removed_at: None,
+            segments: vec![],
+        },
+    );
+    reads(
+        "{}",
+        &TranscriptList {
+            transcripts: vec![],
+        },
+    );
+    reads("{}", &EvictResult::default());
+    reads("{}", &AssetList { assets: vec![] });
+    reads(
+        r#"{"error":"internal"}"#,
+        &ErrorBody::new(ErrorCode::Internal, ""),
+    );
 }
 
 #[test]
