@@ -1,0 +1,7 @@
+# chord-account
+
+The server side of the optional [Chord](https://github.com/elva-labs/chord) account: sign-in with GitHub, and sync of settings and sessions between your machines.
+
+Everything synced is encrypted on your machine before it leaves, with a key the server never has. The server stores ciphertext, and this repository is public so that anyone can check that.
+
+Chord itself runs without an account, local only.
