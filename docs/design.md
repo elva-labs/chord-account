@@ -1,0 +1,612 @@
+# Design
+
+This is how the account works: the keys, signing in, adding a machine, what is stored and how, the API Chord speaks, the tables, and who can do what with which part of it. Every part of this repository and the account client in Chord is built to it.
+
+The account covers two things: preferences that follow a person between their machines, and sessions that can be resumed on another machine. Relay, remote sessions, a phone app and paid plans are not designed here. Where they will need room, the room is named and nothing more.
+
+## Contents
+
+- [Parts](#parts)
+- [Identifiers and encodings](#identifiers-and-encodings)
+- [Keys](#keys)
+- [Signing in](#signing-in)
+- [The first machine and the next](#the-first-machine-and-the-next)
+- [Records](#records)
+- [Transcripts](#transcripts)
+- [Assets](#assets)
+- [The API](#the-api)
+- [Storage](#storage)
+- [Deployment](#deployment)
+- [Threats](#threats)
+- [Open questions](#open-questions)
+
+## Parts
+
+The account is one web origin, written here as `<domain>`. CloudFront routes it by path:
+
+| Path | Goes to |
+|---|---|
+| `/connect/*`, `/.well-known/*`, `/auth/*` | the issuer |
+| `/v1/*` | the sync API |
+| anything else | the static pages |
+
+- **The issuer** is an OpenID Connect provider written in .NET on OpenIddict, run as one Lambda function behind an API Gateway HTTP API. People sign in to it with GitHub. It issues the tokens Chord sends to the API, and it creates the account the first time a GitHub account signs in.
+- **The sync API** is written in Rust and run as one Lambda function behind a second HTTP API. API Gateway validates the access token before the function runs. The function stores records in DynamoDB and hands out presigned S3 URLs for transcripts and images, which Chord uploads and downloads directly.
+- **The static pages** are what the browser shows during sign-in, and the terms and privacy pages. They are plain HTML in S3 with no script that talks to the API.
+
+Everything runs in eu-north-1, apart from the certificate and the web ACL, which CloudFront needs in us-east-1.
+
+The server never holds a key that opens what it stores. Chord encrypts everything before it is sent. The cryptography lives in Chord's core, not in this repository. This document specifies it exactly, so that the server's side can check what it can check (signatures over public keys) and so that anyone can audit what Chord does.
+
+## Identifiers and encodings
+
+- **Binary in JSON** is base64url without padding (RFC 4648 section 5).
+- **Ids** are 16 random bytes from the operating system's generator, written as 22 characters of base64url. This holds for account ids, device ids, record ids, pairing ids and asset ids. A session's id is the id of its session record.
+- **Times** are whole seconds since the Unix epoch, as unsigned integers.
+- **Kinds** match `^[a-z][a-z0-9-]{0,31}$`.
+- **Record ids** match `^[A-Za-z0-9_-]{1,43}$`. A kind with one record per account (a singleton) uses the id `main`.
+- **Length-prefixed** byte strings, written `lp(x)` below, are a 4-byte big-endian length followed by the bytes. Integers in byte strings are big-endian.
+
+## Keys
+
+### The account key
+
+The account key (AK) is the one secret a person keeps. It is 16 bytes from the operating system's generator.
+
+It is shown as `CHORD-` followed by 28 Crockford base32 characters in seven groups of four, for example `CHORD-7K2M-Q9XD-4HTB-W1NE-R8CF-3VJY-P6GA`. The 28 characters encode 140 bits: the 128 bits of the key followed by a 12-bit checksum, which is the first 12 bits of SHA-256 over the ASCII bytes `chord account key v1` followed by the key.
+
+Reading a key back forgives what people do when they copy one: case is ignored, hyphens and spaces are dropped, `I` and `L` read as `1`, `O` reads as `0`, and a leading `CHORD` is stripped. A key whose checksum does not match is refused before anything else is tried.
+
+The key has 128 bits of entropy, so no password stretching is applied to it.
+
+Chord keeps the key in the operating system's keychain. Showing it asks the operating system for the user's password or Touch ID first, and the key is hidden again after a minute.
+
+### What is derived from it
+
+Two keys are derived with HKDF-SHA256 (RFC 5869), with the account key as input keying material and the 16 bytes of the account id as salt:
+
+| Info | Length | Key |
+|---|---|---|
+| `chord account v1 kek` | 32 | the key-encryption key (KEK) |
+| `chord account v1 signing` | 32 | the Ed25519 seed of the account signing key (ASK) |
+
+The server holds the public half of the account signing key, called the account signing public key (ASPK). It never holds the account key, the KEK or the ASK.
+
+A machine that is given an account key checks it by deriving the ASK and comparing its public key with the ASPK the server returns. A wrong key is found this way without trying to decrypt anything.
+
+### Epoch keys and the keyring
+
+Data is not encrypted under the account key itself. It is encrypted under an epoch key (EK): 32 random bytes, numbered from 1. A new account key brings a new epoch. Records written before it stay readable, because the keyring keeps the older epoch keys.
+
+The keyring is stored on the server and contains:
+
+- `latest`, the number of the newest epoch.
+- `wrapped`, the newest epoch key encrypted under the KEK. The associated data is `lp("chord keyring v1") || lp(account id) || latest as u32`.
+- `older`, one entry per earlier epoch: its number, and its key encrypted under the newest epoch key. The associated data is `lp("chord keyring v1 older") || lp(account id) || epoch as u32`.
+
+Each encrypted key uses the envelope described next. Chord remembers the highest epoch it has seen for the account and refuses a keyring whose `latest` is lower.
+
+### The envelope
+
+Everything Chord encrypts is an envelope:
+
+```
+0x01 || epoch (u32) || nonce (24 bytes) || ciphertext and tag
+```
+
+The cipher is XChaCha20-Poly1305 with a random 24-byte nonce and a 16-byte tag. The epoch says which epoch key the content key is derived from. For wrapped keys in the keyring the epoch field is the epoch of the key inside.
+
+Content keys are derived from the epoch key with HKDF-SHA256, salt the account id:
+
+| Content | Info |
+|---|---|
+| a record of kind `k` | `chord record v1 ` followed by `k` |
+| a device label | `chord device label v1` |
+| a transcript segment | `chord transcript v1` |
+| an asset | `chord asset v1` |
+
+The associated data binds the envelope to where it is stored, so the server cannot move one into another place:
+
+| Content | Associated data |
+|---|---|
+| record | `lp("chord record v1") || lp(account id) || lp(kind) || lp(id) || version (u64) || epoch (u32) || schema (u32)` |
+| device label | `lp("chord device label v1") || lp(account id) || lp(device id) || epoch (u32)` |
+| transcript segment | `lp("chord transcript v1") || lp(account id) || lp(session id) || seq (u32) || epoch (u32) || base (u8, 1 or 0)` |
+| asset | `lp("chord asset v1") || lp(account id) || lp(asset id) || epoch (u32)` |
+
+A record's version is the one the server will give it. The server sets a written record's version to the version it replaces plus one, and the writer names the version it replaces, so the writer knows the new version before it encrypts.
+
+Record plaintexts are UTF-8 JSON padded before encryption, so that sizes say less: a byte `0x80` is appended and then zero bytes up to the Padmé length of the result (Nikitin et al., 2019). For a length `L`, with `E` the floor of log2 `L` and `S` the floor of log2 `E` plus one, the Padmé length is `L` rounded up to a multiple of 2 to the power of `E - S`. Reading strips trailing zeros and the `0x80`. Records are not compressed. Transcript segments are compressed with zstd at level 3 before encryption and are not padded. Device labels and assets are not padded.
+
+### Devices
+
+Each machine signed in to the account is a device. It has two key pairs of its own, generated on the machine and kept in its keychain:
+
+- the device signing key (DSK), Ed25519, which relay and remote sessions will use to prove which device is speaking;
+- the device exchange key (DXK), X25519, which a new account key is sealed to.
+
+A device is trusted only through a certificate signed by the account signing key. The certificate holds the account id, the device id, both public keys and the time it was made. The bytes signed are:
+
+```
+lp("chord device v1") || lp(account id) || lp(device id) || DSK public (32) || DXK public (32) || created (u64)
+```
+
+The API verifies the signature against the ASPK when a device registers and refuses a certificate that does not verify. Devices and relay will trust only keys that come with a certificate that verifies.
+
+A device's record on the server carries, in clear, its platform (`macos`, `linux`, `windows`), the Chord version it last reported, when it registered and when it was last seen. Its name, such as "Mac mini", is a label encrypted as above, because a machine's name is personal.
+
+### A new account key
+
+A person makes a new account key when the old one may be known to someone else, or after removing a stolen machine. The machine that makes it:
+
+1. generates a new account key, derives the new KEK and ASK, and generates a new epoch key numbered one higher;
+2. builds a new keyring: the new epoch key wrapped under the new KEK, and every older epoch key, the previous newest one included, wrapped under the new epoch key;
+3. signs a rotation statement with the old ASK, over `lp("chord rotate v1") || lp(account id) || from epoch (u32) || to epoch (u32) || new ASPK (32) || created (u64)`;
+4. signs a new certificate with the new ASK for every device that stays, itself included;
+5. seals the new account key to every other device that stays with HPKE (RFC 9180, base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305) to the device's DXK, with info `lp("chord rekey v1") || lp(account id) || lp(device id) || to epoch (u32)` and no associated data;
+6. sends all of it in one request.
+
+The API checks the statement's signature against the current ASPK, checks every new certificate against the new ASPK, and then replaces the ASPK, the keyring and the certificates in one transaction. Devices left out of the request are removed, which is how a machine is removed and the key replaced in one step.
+
+Every other device learns of the new epoch from the change feed. It fetches the statement and its sealed key, opens the key with its DXK, checks the statement against the ASPK it trusted before, checks that the key it opened derives the new ASPK, and replaces its stored account key. It refuses a new ASPK without a statement that verifies, and tells the user.
+
+The old account key stops working: it derives an ASK the API no longer accepts, and it unwraps no keyring the server still holds.
+
+After the request succeeds, the rotating machine rewrites every record under the new epoch in the background, as ordinary writes. Transcript segments and assets stay on their old epoch; the keyring still opens them.
+
+### Libraries
+
+Chord implements the above with these RustCrypto and related crates: `hkdf` and `sha2`, `chacha20poly1305` (its `XChaCha20Poly1305`), `ed25519-dalek`, `x25519-dalek`, `hpke`, `spake2`, `zstd`, and `getrandom` for every random value. The API uses `ed25519-dalek` to verify certificates and rotation statements, and nothing else from this list. The Chord implementation is published with test vectors for every derivation and envelope above.
+
+## Signing in
+
+### The client
+
+Chord is one public native client, `chord-desktop`, with no secret. It uses the authorization code flow with:
+
+- PKCE with S256, required.
+- Pushed authorization requests (RFC 9126), required. The `request_uri` lives 10 minutes and works once, which is the sign-in link's lifetime.
+- A loopback redirect, `http://127.0.0.1:<port>/callback`, with any port, as RFC 8252 section 7.3 asks. If OpenIddict compares the port, the issuer accepts any port on that host and path in its own validation of the request.
+- The scopes `openid`, `offline_access`, `profile` and `chord.sync`, and the resource `chord-account-api`. There is no email scope.
+
+Chord opens the system browser at the authorize endpoint with the `request_uri`, listens on the loopback, and on the callback answers the browser with a redirect to `/signed-in`, or to `/cancelled` when the response is an error. It then redeems the code. Chord keeps its listener up for a short while after it stops waiting; a callback that arrives then is answered with a redirect to `/not-waiting`. A callback after Chord has quit shows the browser's own connection error.
+
+### The browser's path
+
+1. The authorize endpoint finds no sign-in cookie and redirects to the static `/sign-in` page, passing the path and query to return to.
+2. The page shows the terms and privacy links and one button, "Accept and continue with GitHub". The button posts a form to `/auth/github` with the return path and the terms version. Pressing it is accepting the terms.
+3. The issuer checks that the return path is its own authorize endpoint, keeps it in the state of a GitHub authorization request, and redirects to GitHub.
+4. GitHub returns to `/auth/github/callback`. The issuer exchanges the code, reads the user's numeric id, login and avatar URL from `GET /user`, and revokes the GitHub token straight away. The login and avatar URL are put in the sign-in cookie and from there into the ID token, and are never stored.
+5. If no account is linked to the GitHub id, the issuer creates one. In either case it records the terms version and time on the account, sets the sign-in cookie, and returns to the authorize endpoint.
+6. The authorize endpoint issues a code to Chord's loopback.
+
+A link that has expired or has been used lands on the static `/expired` page. GitHub sign-in uses a GitHub App with no permissions, through its user authorization flow with state and PKCE.
+
+The sign-in cookie is `__Host-chord-signin`: Secure, HttpOnly, SameSite=Lax, ten minutes, protected with ASP.NET Data Protection. The Data Protection key ring is kept in DynamoDB in a table only the issuer can read.
+
+### The account and the GitHub link
+
+An account id is 16 random bytes and is the `sub` of every token. The GitHub account is linked by a keyed hash of its numeric id: HMAC-SHA256 with a 32-byte key held in Secrets Manager, over the ASCII bytes `github:` followed by the id in decimal, written in base64url. The issuer finds the account by the hash. The key cannot be replaced without every account losing its link, so it is created once and kept.
+
+No email, login, name, avatar or IP address is written to a table or a log.
+
+### Tokens
+
+- **Access tokens** are JWTs signed with RS256, live 15 minutes and are not encrypted, because API Gateway's JWT authorizer must read them and accepts only RSA signatures. They carry `iss`, `sub` (the account id), `aud` (`chord-account-api`), `scope`, `client_id`, `iat`, `exp`, `jti`, `auth_time`, and `did`, the device id.
+- **ID tokens** carry `sub`, `auth_time`, `preferred_username` (the GitHub login) and `picture` (the avatar URL), for Chord to show who is signed in.
+- **Refresh tokens** live 30 days and rotate on every use with no leeway. Presenting a used refresh token revokes its whole authorization, which signs that machine out. They and authorization codes are protected with Data Protection.
+
+The signing key is an RSA_2048 key in KMS used with RSASSA_PKCS1_V1_5_SHA_256. Its private half never leaves KMS: the issuer signs through a signature provider that calls KMS `Sign`, and publishes the public half, read with `GetPublicKey`, in its JWKS.
+
+The device id is minted by the issuer at authorize, as a fresh id each time, and carried through every refresh. A machine never chooses its own device id, so a token cannot claim to be a device it is not. A machine that signs in again gets a new device id; if it still holds the account key it registers the new id itself and removes the old one.
+
+### Checking a token
+
+API Gateway checks the signature, issuer, audience, expiry and the `chord.sync` scope. The API function then reads the account and the device on every request and refuses:
+
+- an account that no longer exists, with `401 unauthorized`;
+- a token whose `auth_time` is before the account's `signed_out_at`, with `401 signed_out`;
+- a device that has been removed, with `401 device_revoked`;
+- a device that has not registered, on any endpoint that needs one, with `403 device_required`.
+
+The issuer makes the same checks when a refresh token is redeemed, and refuses with `invalid_grant`.
+
+### Signing out
+
+- **This machine.** Chord removes its device (`DELETE /v1/devices/me`), revokes its refresh token at `/connect/revoke`, and deletes the account key, its device keys and its tokens from the keychain. Local settings stay.
+- **Everywhere.** `POST /v1/account/sign-out-everywhere` sets `signed_out_at` to now and removes every device. Every machine's tokens fail the checks above within 15 minutes, and none can refresh. Each machine signs in again and registers again; any that still hold the account key need no pairing.
+- **Removing a machine.** `DELETE /v1/devices/<id>` from another machine removes its device record and marks it removed. Its tokens fail at once at the API and at the next refresh. Chord suggests a new account key when the machine was lost or stolen.
+
+### Deleting the account
+
+The user types their GitHub login to confirm; Chord checks it against the ID token, since the server does not have it. `DELETE /v1/account` then deletes the GitHub link, the account and its keys at once, and queues the rest of its items and objects, which the sweep removes within the hour. There is no grace period. A later sign-in with the same GitHub account creates a new, empty account. The issuer's token entries are left to expire; they name only the account id and no refresh can succeed once the account is gone.
+
+## The first machine and the next
+
+### The first machine
+
+After the first sign-in Chord asks for the account's keys. When there are none, Chord generates the account key, the first epoch key and its own device keys, and sends the ASPK, the keyring and its device registration in one request, `PUT /v1/account/keys`, which succeeds only if the account has no keys. Chord then shows the account key once and asks the user to keep it.
+
+If two machines do this at the same moment, one gets `409 keys_exist` and joins as the next machine instead.
+
+The first machine then uploads what it syncs. If the account already has records, as when a machine signs in again after a reset of its own, the merge is the one every machine makes; see [Merging](#merging).
+
+### The next machine
+
+A machine that signs in to an account with keys needs the account key. It gets it in one of two ways.
+
+- **The user types it.** Chord checks it against the ASPK, signs its own certificate and registers.
+- **Another machine approves it.** This is the default.
+
+Approval is a pairing over SPAKE2 with a six-digit code, using the `spake2` crate's Ed25519 group:
+
+1. The joining machine draws the code from the operating system's generator: it takes a random u32, draws again while the value is 4,294,000,000 or more, and keeps the value modulo 1,000,000, zero-padded to six digits. It shows the code as two groups of three, `482 913`. The code never leaves the machine.
+2. It chooses a pairing id and starts SPAKE2 as side A, with the code as password, identity A `lp("chord pairing v1 joiner") || lp(pairing id) || lp(joiner device id)` and identity B `lp("chord pairing v1 approver") || lp(pairing id) || lp(account id)`. It posts the pairing id, its SPAKE2 message, its platform and its Chord version to `POST /v1/pairings`. It does not send its name.
+3. Every registered machine sees the pairing through the change feed and shows a request with the platform, the Chord version and the time, a field for the code, "Not me" and "Approve".
+4. The user types the code shown on the new machine and presses Approve. The approving machine runs SPAKE2 as side B with the same identities and the typed code, derives `K = HKDF-SHA256(ikm = SPAKE2 key, salt = pairing id, info = "chord pairing v1 key")`, and posts its SPAKE2 message and the account key sealed under `K` to `POST /v1/pairings/<id>/answer`. The seal is XChaCha20-Poly1305 with a random nonce, written as nonce followed by ciphertext and tag, with associated data `lp("chord pairing v1 answer") || lp(account id) || lp(pairing id) || lp(joiner device id) || lp(approver device id)`.
+5. The joining machine reads the answer, finishes SPAKE2, derives `K` and opens the seal. If the seal opens and the key derives the account's ASPK, it signs its certificate, registers, and reports `joined`. If not, the code was typed wrong; it reports `mismatch` and starts a new pairing with a new code.
+
+"Not me" declines the pairing and removes the joining device, so its tokens stop working, and Chord tells the user that someone else has signed in to their GitHub account.
+
+A pairing takes one answer, lives ten minutes, and an account can start five an hour. A server that answers in place of a machine has one guess at the code per pairing, a chance of one in a million.
+
+While a pairing is pending on the account, registered machines poll the change feed every three seconds instead of every five minutes, so the request appears while the user walks from one machine to the other.
+
+### A lost key
+
+"I have lost my key" on a machine that has none resets the account: `POST /v1/account/reset` deletes the keys, every device, every record, transcript and asset, and keeps the account and its GitHub link. The machine then continues as the first machine. Other machines find their devices removed, sign out of the account, and keep their local settings.
+
+## Records
+
+### Kinds
+
+Everything that syncs, apart from transcripts and images, is a record. The kinds:
+
+| Kind | Holds | One per account | Waits for approval |
+|---|---|---|---|
+| `look` | appearance, look, palette, fonts, cards, background settings | yes | no |
+| `prefs` | notifications, past and inactive session preferences, compact thresholds, sessions in Chord, the notes and agents switches | yes | no |
+| `key-chords` | key chords | yes | no |
+| `plugins` | which plugins are on, by plugin id | yes | no |
+| `hooks` | which hooks are on, where that does not name a folder | yes | yes |
+| `theme` | a saved theme | no | no |
+| `style` | a user style sheet | no | no |
+| `agent` | an agent and its prompt | no | yes |
+| `team` | a team | no | yes |
+| `workflow` | a workflow | no | yes |
+| `project` | a project's identity | no | no |
+| `session` | a session's metadata | no | no |
+| `note` | the notes of a session | no | no |
+
+These stay on the machine and never sync: account folders, hook switches by project path, Codex profiles, plugin paths, a project's folder, and anything else that names a folder. The kinds are visible to the server; what is in them is not.
+
+### Records on the server
+
+A record is stored with, in clear: its kind, id, version, schema number, when it was last written and by which device, whether it is deleted, and its size. Its body is an envelope. A body is at most 256 KiB.
+
+The version starts at 1 and the server adds one on every write. A write names the version it replaces, or 0 to create, and fails with `409 version_conflict`, carrying the current record, when that is not the current version.
+
+### Merging
+
+Every record body is a map from field name to an entry holding the value, a hybrid logical clock time, and the device id that wrote it:
+
+```json
+{"fields": {"palette": {"v": "dusk", "t": "0001764316800000-0003", "d": "Q2hvcmQgZGV2aWNlIGlkIDE"}}}
+```
+
+The time is the wall clock in milliseconds, zero-padded to 16 digits, a hyphen, and a counter of four hex digits. A machine never issues a time lower than one it has seen. Two entries for the same field are merged by taking the higher time, and the device id breaks a tie. A removed field keeps an entry whose value is null.
+
+To write, Chord merges its changes into the copy it last read and writes with that copy's version. On a conflict it merges into the current record the API returned and tries again. Fields it does not know are kept, so a newer Chord's fields survive an older Chord's writes. Writes are debounced by two seconds.
+
+The same rule serves singletons and named things. Two machines that change different fields of an agent both keep their change; two that change the same field keep the later one.
+
+### Approval
+
+When a record of a kind that waits for approval arrives from another machine, Chord shows what changed and applies it only once the user approves it on this machine. There is no "approve all". Chord keeps the SHA-256 of what was approved, locally, so a record already approved is not asked about again. A plugin turned on elsewhere that is missing here is offered for install and never installed silently.
+
+### Projects and sessions
+
+A project's identity is its normalised git remote: the scheme, any user, a trailing `.git` and a trailing slash are dropped, an scp-style `git@host:path` becomes `host/path`, and the host is lowercased, so `git@github.com:elva-labs/chord.git` becomes `github.com/elva-labs/chord`. A project with no remote has an id the user links by hand on each machine. The `project` record holds the identity and the name. Which folder a project is in on this machine stays local.
+
+A `session` record holds the harness, its version, the session's title, its project, the harness's own session token, when it started and when its last turn ended. A `note` record holds the notes of one session, and its id is the id of the session record. These are what the notes database syncs as.
+
+### Restoring
+
+When a record is replaced or deleted, the server keeps the version it replaced for 30 days. Chord lists these and restores one by writing its content as a new version.
+
+At a machine's first sign-in to an account that already has records, a named thing that exists on both sides under the same name is kept twice: the account's copy is renamed with the name of the machine that last wrote it, as in "Reviewer (Mac mini)". Singletons merge field by field. Whatever the account had before can be restored for 30 days.
+
+### Deleting
+
+A deleted record keeps its key and version, loses its body, and is removed after 90 days. A machine whose feed position is older than that lists every record again; a record it had from the server that is missing from the listing was deleted elsewhere, and a record it never sent is sent.
+
+### Schemas
+
+Each record carries a schema number for its kind. The number goes up only when a kind changes in a way an older Chord cannot merge; adding a field does not change it. The API remembers the highest schema written for each kind on the account and refuses a write with a lower one with `409 schema_newer`, so an older Chord cannot overwrite a newer form. An older Chord that reads a schema it does not know leaves the record alone and asks the user to update.
+
+## Transcripts
+
+A session can be resumed on another machine when its transcript is in the account. The transcript is the harness's files for the session: the Claude Code transcript with its `subagents` and `tool-results` folders, or the Codex rollout file.
+
+### Segments
+
+Chord uploads a transcript as numbered segments, at the end of a turn and at most every few minutes while a turn runs. A segment is an archive of file changes since the last segment, compressed and then encrypted. Each change is:
+
+```
+path length (u16) || path (UTF-8, relative to the session's root, forward slashes)
+|| op (u8: 0 append at offset, 1 replace the file, 2 delete the file)
+|| offset (u64) || length (u64) || bytes
+```
+
+A segment is at most 16 MiB of ciphertext; a larger change is split over several. A segment marked `base` holds the whole session rather than a change; when it is committed, the server deletes every earlier segment of the session. Chord writes a base segment when a session has more than 64 segments. Reading a session replays its segments in order from the newest base.
+
+### Uploading
+
+1. `POST /v1/transcripts/<session>/segments` with the segment's number, size, SHA-256, epoch and whether it is a base. The number is one more than the last committed segment. The API answers with a presigned PUT URL that lives 15 minutes and signs the length and the `x-amz-checksum-sha256` header, so S3 refuses a different body.
+2. Chord puts the segment to S3.
+3. `POST /v1/transcripts/<session>/segments/<n>/commit`. The API checks the object's size and checksum and counts it.
+
+A segment begun and not committed is removed by the sweep after a day.
+
+### The limit
+
+Ciphertext of committed segments and assets counts towards 1 GB per account. When a commit takes an account over it, the API removes whole sessions' transcripts, the least recently uploaded first, never the one being committed, until the account is under it, and marks each removed transcript with the time. Other machines show such a session as removed from the account at that time. A single session larger than the limit is refused with `413 quota_exceeded`.
+
+The user can set a retention in days; the sweep removes transcripts last uploaded longer ago than that. A session can be kept local only, which is a setting on the machine; its transcript is never uploaded. The user can remove one session's transcript or all those older than a date.
+
+Segments older than 30 days and larger than 128 KiB move to S3 Standard-IA.
+
+### Resuming
+
+Chord downloads the segments through presigned GET URLs, checks each against its SHA-256, decrypts and replays them into the harness's folder for the project on this machine, and starts the harness to resume. It first compares the session's harness version with the harness on this machine and refuses with an explanation when the local one is older, rather than guessing.
+
+## Assets
+
+Background images are assets: encrypted, at most 8 MiB, at most 32 per account, uploaded and downloaded by presigned URL like segments and counted towards the same limit. A `look` record refers to them by asset id. They are never removed to make room.
+
+## The API
+
+### Conventions
+
+Every request carries `Authorization: Bearer <access token>` and `Chord-Version: <the app's version>`. Bodies are JSON. Unknown fields are ignored in both directions, and every field added later is optional or has a default.
+
+An error is a status and a body:
+
+```json
+{"error": "version_conflict", "message": "The record has changed since it was read."}
+```
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `bad_request` | the request is malformed |
+| 401 | `unauthorized` | the token is missing or invalid, or the account is gone |
+| 401 | `signed_out` | the account was signed out everywhere after this token's sign-in |
+| 401 | `device_revoked` | this device was removed |
+| 403 | `device_required` | the endpoint needs a registered device |
+| 404 | `not_found` | |
+| 404 | `no_keys` | the account has no keys yet |
+| 409 | `version_conflict` | with `current`, the record as it is now |
+| 409 | `keys_exist` | |
+| 409 | `schema_newer` | |
+| 409 | `pairing_closed` | the pairing was answered, declined or has expired |
+| 410 | `cursor_expired` | the feed position is older than the feed keeps |
+| 413 | `too_large` | a body, record, segment or asset is over its limit |
+| 413 | `quota_exceeded` | a count or the storage limit would be exceeded |
+| 426 | `upgrade_required` | with `min_version`, the oldest Chord the API accepts |
+| 429 | `rate_limited` | with `retry_after`, in seconds |
+| 500 | `internal` | |
+
+A Chord that does not know an `error` acts on the status.
+
+### Endpoints
+
+The body of each request and response is a type in the wire crate, named after the endpoint's resource.
+
+**Account**
+
+| Request | Body | Answer | Needs a device |
+|---|---|---|---|
+| `GET /v1/account` | | `Account`: id, created, terms version, usage, limits, settings, feed position | no |
+| `PUT /v1/account/settings` | `AccountSettings` | `AccountSettings` | yes |
+| `POST /v1/account/sign-out-everywhere` | | 204 | yes |
+| `POST /v1/account/reset` | | 204 | no |
+| `DELETE /v1/account` | | 204 | yes |
+
+**Keys**
+
+| Request | Body | Answer | Needs a device |
+|---|---|---|---|
+| `GET /v1/account/keys` | | `AccountKeys`: ASPK, keyring, the latest rotation statement | no |
+| `PUT /v1/account/keys` | `CreateKeys`: ASPK, keyring, this device's registration | `Device`, 201 | no |
+| `POST /v1/account/keys/rotate` | `RotateKeys`: statement, keyring, certificates, sealed keys | `AccountKeys` | yes |
+| `GET /v1/devices/me/sealed-key` | | `SealedAccountKey` | yes |
+
+**Devices**
+
+| Request | Body | Answer | Needs a device |
+|---|---|---|---|
+| `GET /v1/devices` | | `DeviceList` | yes |
+| `POST /v1/devices` | `RegisterDevice`: certificate, platform, Chord version, label | `Device`, 201 | no |
+| `PATCH /v1/devices/me` | `UpdateDevice` | `Device` | yes |
+| `DELETE /v1/devices/me` | | 204 | yes |
+| `DELETE /v1/devices/<id>` | | 204 | yes |
+
+**Records**
+
+| Request | Body | Answer |
+|---|---|---|
+| `GET /v1/records?kind=&after=` | | `RecordPage`: records, the next page's cursor, the feed position when the listing began |
+| `GET /v1/records/<kind>/<id>` | | `Record` |
+| `PUT /v1/records/<kind>/<id>` | `PutRecord`: the version replaced, schema, body | `WriteResult`: version, feed position |
+| `DELETE /v1/records/<kind>/<id>?if_version=<n>` | | `WriteResult` |
+| `GET /v1/history?kind=&id=` | | `HistoryList` |
+| `GET /v1/history/<kind>/<id>/<version>` | | `Record` |
+| `GET /v1/changes?since=<n>&limit=` | | `Changes` |
+
+**Pairings**
+
+| Request | Body | Answer | Needs a device |
+|---|---|---|---|
+| `POST /v1/pairings` | `StartPairing` | `Pairing`, 201 | no |
+| `GET /v1/pairings` | | `PairingList`, the pending ones | yes |
+| `GET /v1/pairings/<id>` | | `Pairing`, with the answer for the device that started it | no |
+| `POST /v1/pairings/<id>/answer` | `AnswerPairing` | `Pairing` | yes |
+| `POST /v1/pairings/<id>/decline` | | `Pairing` | yes |
+| `POST /v1/pairings/<id>/finish` | `FinishPairing` | `Pairing` | no |
+
+**Transcripts and assets**
+
+| Request | Body | Answer |
+|---|---|---|
+| `GET /v1/transcripts` | | `TranscriptList` |
+| `GET /v1/transcripts/<session>` | | `Transcript` with its segments |
+| `POST /v1/transcripts/<session>/segments` | `BeginSegment` | `Upload`: URL, headers, expiry |
+| `POST /v1/transcripts/<session>/segments/<n>/commit` | | `CommitResult`: the transcript, the sessions removed to make room |
+| `GET /v1/transcripts/<session>/segments/<n>` | | `Download`: URL, expiry |
+| `DELETE /v1/transcripts/<session>` | | 204 |
+| `POST /v1/transcripts/evict` | `EvictTranscripts`: older than | `EvictResult` |
+| `GET /v1/assets` | | `AssetList` |
+| `POST /v1/assets` | `BeginAsset` | `Upload` |
+| `POST /v1/assets/<id>/commit` | | `Asset` |
+| `GET /v1/assets/<id>` | | `Download` |
+| `DELETE /v1/assets/<id>` | | 204 |
+
+Endpoints without the column need a registered device.
+
+### The change feed
+
+Every change to an account gets the next number in the account's feed: a record written or deleted, a device added or removed, new keys, a pairing started, or the account's settings changed. The number is allocated in the same transaction as the change, conditioned on the previous number, so numbers have no gaps and a reader never sees a later change without the earlier ones.
+
+`GET /v1/changes?since=<n>` returns the changes after `n` in order, with the current form of each changed record inline, each record once, up to `limit` (default 200, at most 500). `more` says whether there are more. Each change has a `type`; a Chord skips types it does not know. The feed keeps 90 days; an older `since` gets `410 cursor_expired`, and Chord lists every record again.
+
+A new machine lists the records with `GET /v1/records`, which also returns the feed position when the listing began, and follows the feed from there.
+
+Chord reads the feed at launch, when its window gains focus (at most every five seconds), every five minutes, after its own writes, and every three seconds while a pairing is pending.
+
+### Older and newer Chord
+
+- The path carries the API's major version. A change an older Chord cannot read goes under `/v2`, and `/v1` stays.
+- The wire crate is versioned by git tag, `wire-v<version>`, and Chord depends on a tag. Its serialized forms are pinned by tests and change only in ways the version before can read.
+- `Chord-Version` lets the API refuse a Chord too old to be safe with `426 upgrade_required`. The minimum is configuration, not code.
+- A Chord ignores kinds it does not know and never deletes them. A feed change of a type it does not know is skipped.
+- Schemas are described in [Schemas](#schemas).
+
+### Limits
+
+Per account:
+
+| What | Limit |
+|---|---|
+| records | 10,000 |
+| a record's body | 256 KiB |
+| all record bodies | 64 MiB |
+| transcripts and assets | 1 GB |
+| a segment | 16 MiB |
+| assets | 32, 8 MiB each |
+| registered devices | 20 |
+| record writes and deletes | 1,200 an hour |
+| segments begun | 240 an hour |
+| pairings started | 5 an hour |
+| a request body | 1 MiB |
+
+The API counts writes, segments and pairings in hourly counters on the account and answers `429 rate_limited` past them. In front of that, each HTTP API throttles to a burst of 100 and 50 requests a second, and CloudFront's web ACL limits each IP address to 100 requests in five minutes on `/connect/*` and `/auth/*` and 3,000 on `/v1/*`.
+
+## Storage
+
+### The account table
+
+The API and the issuer share one DynamoDB table with a string partition key `pk`, a string sort key `sk`, a time to live attribute `ttl`, and one global secondary index, `sweep`, on `sweep_pk` and `sweep_due`. Numbers in sort keys are zero-padded to 20 digits so they sort.
+
+| `pk` | `sk` | Holds | Expires |
+|---|---|---|---|
+| `GITHUB#<hash>` | `LINK` | the account id, created | |
+| `ACCOUNT#<id>` | `META` | created, terms version and time, `signed_out_at`, the feed position, the feed floor, the highest schema of each kind, usage, settings, the GitHub hash, `sweep_pk = SWEEP` and `sweep_due` | |
+| `ACCOUNT#<id>` | `KEYS` | the ASPK, the keyring, the latest rotation statement | |
+| `ACCOUNT#<id>` | `DEVICE#<device>` | certificate, platform, Chord version, label, registered, last seen, a sealed account key after a rotation | |
+| `ACCOUNT#<id>` | `REVOKED#<device>` | removed at | after 31 days |
+| `ACCOUNT#<id>` | `REC#<kind>#<record>` | the record | 90 days after deletion |
+| `ACCOUNT#<id>` | `HIST#<kind>#<record>#<version>` | a replaced version, why, when | after 30 days |
+| `ACCOUNT#<id>` | `FEED#<n>` | the change | after 90 days |
+| `ACCOUNT#<id>` | `PAIRING#<pairing>` | the joiner's device id, platform, Chord version, SPAKE2 messages, sealed key, state | a day after it closes |
+| `ACCOUNT#<id>` | `TRANSCRIPT#<session>` | bytes, segment count, last upload, removed at | |
+| `ACCOUNT#<id>` | `SEG#<session>#<n>` | size, SHA-256, epoch, base, state, committed | |
+| `ACCOUNT#<id>` | `ASSET#<asset>` | size, SHA-256, epoch, state, committed | |
+| `ACCOUNT#<id>` | `RATE#<counter>#<hour>` | a count | after two hours |
+| `PURGE#<id>` | `PURGE` | a deleted account to remove, `sweep_pk = SWEEP` and `sweep_due` | |
+
+Last seen is written at most once an hour per device.
+
+A write of a record is one transaction: the `META` feed position moves from `n` to `n + 1` on the condition that it is `n`; the record is put on the condition that its version is the one the write names; the feed item `n + 1` is put; and the replaced version is copied to a `HIST` item. A transaction that fails on the feed position is retried.
+
+### The sweep
+
+The API function also runs every hour on a schedule. It reads the `sweep` index for items due and, for each account: raises the feed floor to the first feed item younger than 89 days, removes transcripts past the account's retention, removes segments and assets begun more than a day ago and never committed, and sets the next run a day later. For each `PURGE` item it deletes the account's remaining items and objects, then the `PURGE` item.
+
+### Other tables
+
+- **The issuer's OpenIddict tables**, with the key schema and indexes the `Community.OpenIddict.AmazonDynamoDB` package defines, holding applications, scopes, authorizations and token entries.
+- **The issuer's key table**, holding the Data Protection key ring, readable only by the issuer.
+
+### S3
+
+One private bucket holds transcripts and assets:
+
+```
+t/<account id>/<session id>/<segment number, 10 digits>
+a/<account id>/<asset id>
+```
+
+Public access is blocked, encryption is SSE-S3, requests without TLS are refused, and a lifecycle rule moves objects larger than 128 KiB to Standard-IA after 30 days. Objects are put and got only by presigned URL. The static pages are in a second bucket that only CloudFront can read.
+
+## Deployment
+
+The CDK app, in C#, has two stacks.
+
+- **The edge stack**, in us-east-1: the certificate for `<domain>` and the web ACL.
+- **The main stack**, in eu-north-1: the account table and the issuer's tables, the bucket, the KMS signing key, the secrets (the GitHub hash key, generated once and retained, the GitHub App credentials, and the origin secret), both functions and their HTTP APIs, the hourly schedule, the pages bucket and its content, the CloudFront distribution, and the Route 53 records.
+
+Both functions run on `provided.al2023` on arm64. The issuer is published with Native AOT; the API is a static musl binary. CloudFront sends a secret header to both HTTP APIs, and both functions refuse a request without it, so the web ACL cannot be bypassed through the APIs' own endpoints.
+
+Nothing is deployed from a laptop. The Deploy workflow builds both functions and deploys both stacks from `main` once the repository's variables are set; the deploy notes list them.
+
+## Threats
+
+### The server
+
+Whoever runs the server, or reaches its AWS account, sees: account ids, the GitHub hash and the key that makes it, so they can tell whether a given GitHub account has an account; when each device registered and was last seen, with its platform and Chord version; the kinds, ids, versions, sizes and write times of records; the size, segment count and upload times of each session's transcript; pairing times; and the IP addresses of requests as they pass, which no table or log keeps.
+
+They cannot read any record, label, transcript or asset, cannot derive the account key, and cannot forge a record, because the envelopes are authenticated and bound to their place.
+
+They can delete or withhold anything. They can serve an older version of a record; a machine that has seen a newer one ignores it, and a new machine cannot tell. They can claim an account has no keys; a new machine then makes keys of its own, which the server does not hold either, and the existing machines find a change of ASPK with no rotation statement and refuse it. They cannot add a device, because a certificate needs the ASK. Answering a pairing themselves gives them one guess at a six-digit code.
+
+### Someone signed in to the GitHub account
+
+They can sign in and get a token for a device that is not registered. With it they can read the ASPK and the keyring, which are of no use without the account key, and start pairings, which a person must approve by typing the code shown on the attacker's machine. They cannot read records, transcripts or the device list, and cannot register a device.
+
+They can reset the account, which deletes everything synced. Every machine keeps its local copy and learns of the reset when its device is found removed. A person who sees a pairing they did not start presses "Not me", which removes that device and tells them to secure their GitHub account.
+
+### Someone with a stolen machine
+
+If they can open the machine's keychain they have the account key, the device keys and a refresh token, so they can read everything synced and keep reading. Removing the machine from another one stops its tokens at once. Making a new account key then stops the old key from registering a new device and from opening anything written afterwards. Until the rotating machine has rewritten every record, older records are still under epochs the thief can open, but the thief can no longer fetch them without a registered device. If the thief also holds the GitHub session, they can sign in again, but cannot register without the new key.
+
+Showing the account key on a machine asks for the operating system's password or Touch ID first.
+
+### Someone with the account key alone
+
+Without the GitHub account they cannot fetch anything: every request needs a token, and the data endpoints need a registered device. With the GitHub account as well they can register a device and read everything, so a person who thinks their key has been seen makes a new one.
+
+## Open questions
+
+Each has the recommendation this design follows.
+
+1. **Typing the code instead of comparing it.** The mockups show the same number on both machines and an Approve button. Comparing invites approving out of habit, and needs a commitment step to be as strong. Typing proves the person is at both machines, and works with any number of approving machines. Recommendation: type the code, and change the mockup to a code field.
+2. **The account key's length.** The mockups show five groups of four characters, which is 100 bits with no checksum. Recommendation: seven groups, 128 bits and a checksum.
+3. **Resetting with only GitHub.** A person signed in to the GitHub account can wipe what is synced. Recommendation: allow it, since it is the only way back for someone who has lost their key and the machines keep their copies. Add a delay that a registered machine can cancel if it is ever abused.
+4. **The joining machine's name.** It is not shown while approving, because the server would see it. Recommendation: keep it so; the platform, version and time are enough to recognise a machine one is sitting at.
+5. **Rewriting records after a new key.** Recommendation: the rotating machine rewrites records in the background and leaves transcripts and assets on their epoch, since they are large and the old key no longer reaches the server.
+6. **Rollback on a new machine.** A server can serve older versions to a machine that has seen nothing. Recommendation: accept it for preferences. A signed head of the feed, kept by devices, can close it when relay brings device signatures into use.
+7. **The Data Protection key ring.** It is protected by IAM and DynamoDB's encryption at rest only. Recommendation: wrap it with a KMS key through a custom XML encryptor before launch.
+8. **The page after Chord has quit.** When Chord is no longer listening, the browser shows its own connection error rather than a page of ours. Recommendation: accept it; serving a page there would need the redirect to pass through the server.
+9. **Polling during a pairing.** Recommendation: poll every three seconds while one is pending, as described, until relay gives the account a push channel.
+10. **The free limits.** The limits above are starting values. Recommendation: keep them as configuration so a paid plan can raise them per account.
+11. **Keeping replaced versions.** Every write keeps a copy for 30 days. Recommendation: keep it, with Chord's two-second debounce, and revisit if storage per account grows.
