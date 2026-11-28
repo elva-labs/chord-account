@@ -1,0 +1,18 @@
+[package]
+name = "chord-account-api"
+version = "0.1.0"
+description = "The account's sync API, run as one Lambda function"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "bootstrap"
+path = "src/main.rs"
+
+[dependencies]
+chord-account-wire.workspace = true
+
+[lints]
+workspace = true
