@@ -81,7 +81,7 @@ The CDK app receives the domain, the hosted zone and the client id as context va
 
 ## The GitHub App
 
-Sign-in uses a GitHub App with no permissions. Its callback URL is `https://<domain>/auth/github/callback`, it requests no user permissions, it has no webhook, and "Request user authorization (OAuth) during installation" is off. Its client id goes in `GH_APP_CLIENT_ID`, and a client secret generated for it goes in `GH_APP_CLIENT_SECRET`.
+Sign-in uses a GitHub App with no permissions. Its callback URL is `https://<domain>/auth/github/callback`, it requests no user permissions, it has no webhook, "Request user authorization (OAuth) during installation" is off, and "Expire user authorization tokens" is on, so a GitHub token the issuer fails to revoke expires after eight hours. Its client id goes in `GH_APP_CLIENT_ID`, and a client secret generated for it goes in `GH_APP_CLIENT_SECRET`.
 
 ## The first deploy
 
@@ -147,7 +147,7 @@ Its role allows:
 | Actions | On |
 | --- | --- |
 | `dynamodb:GetItem`, `PutItem`, `UpdateItem` | The account table: every item in the partitions whose `pk` begins `ACCOUNT#` or `GITHUB#`, whatever its sort key. |
-| `dynamodb:BatchGetItem`, `BatchWriteItem`, `DeleteItem`, `DescribeTable`, `DescribeTimeToLive`, `GetItem`, `PutItem`, `Query`, `Scan`, `UpdateItem` | The OpenIddict table. |
+| `dynamodb:BatchGetItem`, `BatchWriteItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The OpenIddict table. |
 | `dynamodb:Query` | The OpenIddict table's two indexes. |
 | `dynamodb:PutItem`, `Scan` | The key ring's table. |
 | `kms:GetPublicKey`, and `kms:Sign` with `RSASSA_PKCS1_V1_5_SHA_256` | The signing key. |

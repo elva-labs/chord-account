@@ -5,6 +5,17 @@
     <PackageVersion Include="Amazon.Lambda.Serialization.SystemTextJson" Version="3.0.1" />
   </ItemGroup>
 
+  <ItemGroup Label="Issuer">
+    <PackageVersion Include="AWSSDK.Core" Version="4.1.1.2" />
+    <PackageVersion Include="AWSSDK.DynamoDBv2" Version="4.1.0.3" />
+    <PackageVersion Include="AWSSDK.KeyManagementService" Version="4.1.1.1" />
+    <PackageVersion Include="AWSSDK.SecretsManager" Version="4.1.1.2" />
+    <PackageVersion Include="Community.OpenIddict.AmazonDynamoDB" Version="4.0.0" />
+    <PackageVersion Include="OpenIddict.Core" Version="7.9.0" />
+    <PackageVersion Include="OpenIddict.Server.AspNetCore" Version="7.9.0" />
+    <PackageVersion Include="OpenIddict.Server.DataProtection" Version="7.9.0" />
+  </ItemGroup>
+
   <ItemGroup Label="Infrastructure">
     <PackageVersion Include="Amazon.CDK.Lib" Version="2.278.0" />
     <PackageVersion Include="Constructs" Version="10.8.1" />
