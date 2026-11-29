@@ -2,13 +2,14 @@
 //! the deletion.
 
 use aws_sdk_dynamodb::types::{AttributeValue, Delete, Put, TransactWriteItem};
+use chord_account_wire::Id;
 use chord_account_wire::{Account, AccountSettings, ErrorCode, Usage};
 
 use super::Context;
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
-use crate::store::{self, Attrs, Expr, KEYS, LINK, META, PURGE, Range, SWEEP};
+use crate::store::{self, Expr, KEYS, LINK, META, PURGE, SWEEP};
 
 /// A deletion needs a sign-in at most this old.
 const SIGN_IN_AGE: u64 = 600;
@@ -37,8 +38,10 @@ pub fn get(ctx: &Context<'_>) -> Result<Response> {
 pub async fn put_settings(ctx: &Context<'_>) -> Result<Response> {
     let settings: AccountSettings = ctx.request.json()?;
     let account = ctx.account();
+    let caller = ctx.caller.device_id();
     let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |_| {
         let mut write = Write::new(settings.clone());
+        write.needs_device(ctx.app, &account, &caller)?;
         write.meta = MetaUpdate::default().set("settings", store::settings_attr(&settings));
         write.changes.push(FeedChange::Account);
         Ok(write)
@@ -51,8 +54,12 @@ pub async fn put_settings(ctx: &Context<'_>) -> Result<Response> {
 pub async fn sign_out_everywhere(ctx: &Context<'_>) -> Result<Response> {
     let account = ctx.account();
     let now = ctx.now();
+    let caller = ctx.caller.device_id();
     feed::write(ctx.app, &account, &ctx.caller.meta, async |_| {
-        let mut write = remove_devices(ctx, None).await?;
+        let (mut write, removed) = remove_devices(ctx, None).await?;
+        if !removed.contains(&caller) {
+            return Err(feed::device_removed());
+        }
         write.meta = write.meta.set("signed_out_at", store::n(now));
         Ok(write)
     })
@@ -60,11 +67,9 @@ pub async fn sign_out_everywhere(ctx: &Context<'_>) -> Result<Response> {
     Ok(Response::no_content())
 }
 
-/// A write that removes every device and marks each removed but `spare`.
-async fn remove_devices(
-    ctx: &Context<'_>,
-    spare: Option<chord_account_wire::Id>,
-) -> Result<Write<()>> {
+/// A write that removes every device and marks each removed but `spare`,
+/// and the devices it removes.
+async fn remove_devices(ctx: &Context<'_>, spare: Option<Id>) -> Result<(Write<()>, Vec<Id>)> {
     let account = ctx.account();
     let now = ctx.now();
     let devices = store::load_devices(ctx.app, &account).await?;
@@ -88,45 +93,34 @@ async fn remove_devices(
     write.meta = MetaUpdate::default()
         .add("devices", -(devices.len() as i64))
         .add("devices_version", 1);
-    Ok(write)
+    Ok((write, devices.iter().map(|device| device.id).collect()))
 }
 
-/// Deletes the keys, every device and everything the account holds, and
-/// keeps the account, its link, its counters of this hour and its marks of
-/// removed devices. The caller's device is removed and not marked, so the
-/// machine goes on as the account's first.
+/// Empties the account in one write: the devices and the keys go, the
+/// counters return to zero, and the account moves to its next generation, so
+/// everything it held reads as absent and is left to the sweep under a
+/// `RESET` marker. The account, its link, its counters of this hour and its
+/// marks of removed devices stay. The caller's device is removed and not
+/// marked, so the machine goes on as the account's first.
 pub async fn reset(ctx: &Context<'_>) -> Result<Response> {
     let account = ctx.account();
     let caller = ctx.caller.device_id();
-    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |_| {
-        let mut write = remove_devices(ctx, Some(caller)).await?;
-        write.items.push(feed::delete(
-            ctx.app,
-            store::key(store::pk(&account), KEYS),
-        )?);
-        Ok(write)
-    })
-    .await?;
-
-    let pk = store::pk(&account);
-    let keys = store::query_all(ctx.app, &pk, &Range::All, true)
-        .await?
-        .into_iter()
-        .filter(|item| {
-            item.str("sk").is_ok_and(|sk| {
-                sk != META && !sk.starts_with("RATE#") && !sk.starts_with("REVOKED#")
-            })
-        })
-        .collect();
-    store::batch_delete(ctx.app, keys).await?;
-
-    let meta = store::load_meta(ctx.app, &account)
-        .await?
-        .ok_or_else(ApiError::unauthorized)?;
-    feed::write(ctx.app, &account, &meta, async |meta| {
-        let mut write = Write::new(());
+    let now = ctx.now();
+    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
+        let (mut write, _) = remove_devices(ctx, Some(caller)).await?;
+        let pk = store::pk(&account);
+        write
+            .items
+            .push(feed::delete(ctx.app, store::key(&pk, KEYS))?);
+        let generation = meta.generation + 1;
+        let mut marker = store::key(&pk, store::reset_sk(generation));
+        marker.insert("gen".into(), store::n(generation));
+        marker.insert("sweep_pk".into(), store::s(SWEEP));
+        marker.insert("sweep_due".into(), store::n(now));
+        write.items.push(feed::put(ctx.app, marker)?);
         let zero = || store::n(0);
-        write.meta = MetaUpdate::default()
+        write.meta = write
+            .meta
             .set("records", zero())
             .set("record_bytes", zero())
             .set("transcript_bytes", zero())
@@ -134,8 +128,10 @@ pub async fn reset(ctx: &Context<'_>) -> Result<Response> {
             .set("asset_bytes", zero())
             .set("schemas", AttributeValue::M(Default::default()))
             // The account's change is the first the feed holds after it.
-            .set("feed_floor", store::n(meta.feed + 1));
-        write.changes.push(FeedChange::Account);
+            .set("feed_floor", store::n(meta.feed + 1))
+            .add("generation", 1);
+        write.changes = vec![FeedChange::Account];
+        write.resets = true;
         Ok(write)
     })
     .await?;

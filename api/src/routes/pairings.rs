@@ -1,12 +1,11 @@
 //! Pairings: a new machine asks, a registered one answers or declines, and
 //! the new machine reports how it ended.
 
-use aws_sdk_dynamodb::types::{ConditionCheck, TransactWriteItem};
 use chord_account_wire::{
     AnswerPairing, FinishPairing, Id, PairingList, PairingOutcome, PairingState, StartPairing,
 };
 
-use super::Context;
+use super::{Context, PAIRING_SEALED_BYTES, SPAKE_BYTES, VERSION_BYTES, check_size};
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
@@ -15,6 +14,12 @@ use crate::store::{self, Attrs, DAY, Expr, PAIRING_OPEN, Range, StoredPairing};
 
 pub async fn start(ctx: &Context<'_>) -> Result<Response> {
     let request: StartPairing = ctx.request.json()?;
+    check_size("The message", request.msg_a.0.len(), SPAKE_BYTES)?;
+    check_size(
+        "The Chord version",
+        request.chord_version.len(),
+        VERSION_BYTES,
+    )?;
     let account = ctx.account();
     rate::count(
         ctx.app,
@@ -37,14 +42,25 @@ pub async fn start(ctx: &Context<'_>) -> Result<Response> {
         created: now,
         ttl: now + PAIRING_OPEN + DAY,
     };
-    feed::write(ctx.app, &account, &ctx.caller.meta, async |_| {
-        if load(ctx, &pairing.id).await?.is_some() {
+    feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
+        if load(ctx, &pairing.id, meta.generation).await?.is_some() {
             return Err(ApiError::pairing_closed());
         }
+        // A pairing past its time counts as none until DynamoDB removes it.
+        let mut expr = Expr::default();
+        let vacant = feed::vacant(&mut expr, meta.generation);
+        let ttl = expr.name("ttl");
+        let now_value = expr.value(store::n(now));
         let mut write = Write::new(());
-        write
-            .items
-            .push(feed::put_new(ctx.app, pairing.to_item(&account))?);
+        write.guard(
+            feed::put_if(
+                ctx.app,
+                pairing.to_item(&account),
+                Some(format!("{vacant} OR {ttl} <= {now_value}")),
+                expr,
+            )?,
+            ApiError::pairing_closed(),
+        );
         write.changes.push(FeedChange::Pairing { id: pairing.id });
         Ok(write)
     })
@@ -65,6 +81,9 @@ pub async fn list(ctx: &Context<'_>) -> Result<Response> {
     .await?;
     let mut pairings = Vec::new();
     for item in &items {
+        if !item.live(ctx.caller.meta.generation)? {
+            continue;
+        }
         let pairing = StoredPairing::from_item(item)?;
         if matches!(
             pairing.state_at(now),
@@ -79,7 +98,9 @@ pub async fn list(ctx: &Context<'_>) -> Result<Response> {
 /// A pairing, read by the device that started it or by a registered one.
 pub async fn get(ctx: &Context<'_>, id: Id) -> Result<Response> {
     let viewer = ctx.caller.device_id();
-    let pairing = load(ctx, &id).await?.ok_or_else(not_found)?;
+    let pairing = load(ctx, &id, ctx.caller.meta.generation)
+        .await?
+        .ok_or_else(not_found)?;
     if pairing.joiner != viewer {
         ctx.caller.device()?;
     }
@@ -88,13 +109,22 @@ pub async fn get(ctx: &Context<'_>, id: Id) -> Result<Response> {
 
 pub async fn answer(ctx: &Context<'_>, id: Id) -> Result<Response> {
     let request: AnswerPairing = ctx.request.json()?;
+    check_size("The message", request.msg_b.0.len(), SPAKE_BYTES)?;
+    check_size(
+        "The sealed key",
+        request.sealed.0.len(),
+        PAIRING_SEALED_BYTES,
+    )?;
+    let account = ctx.account();
     let approver = ctx.caller.device_id();
     let moved = move_pairing(ctx, id, &[PairingState::Pending], async |pairing| {
         pairing.msg_b = Some(request.msg_b.clone());
         pairing.sealed = Some(request.sealed.clone());
         pairing.approver = Some(approver);
         pairing.state = PairingState::Answered;
-        Ok(Write::new(()))
+        let mut write = Write::new(());
+        write.needs_device(ctx.app, &account, &approver)?;
+        Ok(write)
     })
     .await?;
     Response::ok(&moved.to_wire(ctx.now(), &approver))
@@ -104,6 +134,7 @@ pub async fn answer(ctx: &Context<'_>, id: Id) -> Result<Response> {
 /// it has registered or not.
 pub async fn decline(ctx: &Context<'_>, id: Id) -> Result<Response> {
     let account = ctx.account();
+    let caller = ctx.caller.device_id();
     let now = ctx.now();
     let open = [PairingState::Pending, PairingState::Answered];
     let pk = store::pk(&account);
@@ -113,6 +144,12 @@ pub async fn decline(ctx: &Context<'_>, id: Id) -> Result<Response> {
         pairing.state = PairingState::Declined;
         pairing.ttl = now + DAY;
         let mut write = Write::new(());
+        // A device that declines its own pairing is removed by this write.
+        if pairing.joiner != caller {
+            write.needs_device(ctx.app, &account, &caller)?;
+        } else if !registered {
+            return Err(feed::device_removed());
+        }
         write.items.push(feed::put(
             ctx.app,
             store::revoked_item(&account, &pairing.joiner, now),
@@ -142,6 +179,7 @@ pub async fn finish(ctx: &Context<'_>, id: Id) -> Result<Response> {
             return Err(ApiError::bad_request("The outcome is joined or mismatch."));
         }
     };
+    let account = ctx.account();
     let caller = ctx.caller.device_id();
     if state == PairingState::Joined && ctx.caller.device.is_none() {
         return Err(ApiError::device_required());
@@ -155,24 +193,7 @@ pub async fn finish(ctx: &Context<'_>, id: Id) -> Result<Response> {
         pairing.ttl = now + DAY;
         let mut write = Write::new(());
         if state == PairingState::Joined {
-            // The device is still registered when the pairing moves.
-            let mut expr = Expr::default();
-            let pk = expr.name("pk");
-            write.items.push(
-                TransactWriteItem::builder()
-                    .condition_check(
-                        ConditionCheck::builder()
-                            .table_name(&ctx.app.config.table)
-                            .set_key(Some(store::key(
-                                store::pk(&ctx.account()),
-                                store::device_sk(&caller),
-                            )))
-                            .condition_expression(format!("attribute_exists({pk})"))
-                            .set_expression_attribute_names(expr.names())
-                            .build()?,
-                    )
-                    .build(),
-            );
+            write.needs_device(ctx.app, &account, &caller)?;
         }
         Ok(write)
     })
@@ -190,8 +211,10 @@ async fn move_pairing(
     mut change: impl AsyncFnMut(&mut StoredPairing) -> Result<Write<()>>,
 ) -> Result<StoredPairing> {
     let account = ctx.account();
-    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |_| {
-        let mut pairing = load(ctx, &id).await?.ok_or_else(not_found)?;
+    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
+        let mut pairing = load(ctx, &id, meta.generation)
+            .await?
+            .ok_or_else(not_found)?;
         let now = ctx.now();
         let prior = pairing.state;
         if !from.contains(&prior) || pairing.state_at(now) == PairingState::Expired {
@@ -210,19 +233,21 @@ async fn move_pairing(
                 expr,
             )?,
         );
+        // The pairing's item goes first, so the others' refusals move by one.
+        for (index, _) in &mut write.refusals {
+            *index += 1;
+        }
+        write.refusals.push((0, ApiError::pairing_closed()));
         write.changes.insert(0, FeedChange::Pairing { id });
-        Ok(Write {
-            value: pairing,
-            items: write.items,
-            meta: write.meta,
-            changes: write.changes,
-        })
+        Ok(write.with(pairing))
     })
     .await?;
     Ok(committed.value)
 }
 
-async fn load(ctx: &Context<'_>, id: &Id) -> Result<Option<StoredPairing>> {
+/// The pairing as the account's `generation` holds it, unless its time has
+/// passed.
+async fn load(ctx: &Context<'_>, id: &Id, generation: u64) -> Result<Option<StoredPairing>> {
     let now = ctx.now();
     match store::get(
         ctx.app,
@@ -230,7 +255,9 @@ async fn load(ctx: &Context<'_>, id: &Id) -> Result<Option<StoredPairing>> {
     )
     .await?
     {
-        Some(item) if !item.expired(now)? => Ok(Some(StoredPairing::from_item(&item)?)),
+        Some(item) if !item.expired(now)? && item.live(generation)? => {
+            Ok(Some(StoredPairing::from_item(&item)?))
+        }
         _ => Ok(None),
     }
 }

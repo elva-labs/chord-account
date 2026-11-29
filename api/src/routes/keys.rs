@@ -7,12 +7,12 @@ use chord_account_wire::{
     AccountKeys, CreateKeys, DeviceCertificate, ErrorCode, Id, RegisterDevice, RotateKeys,
 };
 
-use super::Context;
+use super::{Context, LABEL_BYTES, SEALED_BYTES, VERSION_BYTES, check_size};
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
 use crate::signing;
-use crate::store::{self, Expr, Range, StoredDevice, StoredKeys};
+use crate::store::{self, Attrs, Expr, Range, StoredDevice, StoredKeys};
 
 pub async fn get(ctx: &Context<'_>) -> Result<Response> {
     let account = ctx.account();
@@ -20,19 +20,23 @@ pub async fn get(ctx: &Context<'_>) -> Result<Response> {
         .await?
         .ok_or_else(no_keys)?;
     let after = ctx.request.query_number("after_epoch")?.unwrap_or(0);
-    let rotations = match u32::try_from(after) {
-        Ok(after) if after < u32::MAX => store::query_all(
+    let mut rotations = Vec::new();
+    if let Ok(after) = u32::try_from(after)
+        && after < u32::MAX
+    {
+        let items = store::query_all(
             ctx.app,
             &store::pk(&account),
             &Range::Between(store::rotation_sk(after + 1), store::rotation_sk(u32::MAX)),
             false,
         )
-        .await?
-        .iter()
-        .map(|item| store::rotation_from_item(account, item))
-        .collect::<Result<Vec<_>>>()?,
-        _ => Vec::new(),
-    };
+        .await?;
+        for item in &items {
+            if item.live(ctx.caller.meta.generation)? {
+                rotations.push(store::rotation_from_item(account, item)?);
+            }
+        }
+    }
     Response::ok(&AccountKeys {
         aspk: keys.aspk,
         keyring: keys.keyring,
@@ -43,6 +47,12 @@ pub async fn get(ctx: &Context<'_>) -> Result<Response> {
 /// The first machine's keys and its device, written together.
 pub async fn create(ctx: &Context<'_>) -> Result<Response> {
     let request: CreateKeys = ctx.request.json()?;
+    check_size("The label", request.device.label.0.len(), LABEL_BYTES)?;
+    check_size(
+        "The Chord version",
+        request.device.chord_version.len(),
+        VERSION_BYTES,
+    )?;
     check_registration(ctx, &request.device, &request.aspk)?;
     if request.keyring.latest == 0 {
         return Err(ApiError::bad_request("The first epoch is 1."));
@@ -55,10 +65,7 @@ pub async fn create(ctx: &Context<'_>) -> Result<Response> {
     let device = StoredDevice::register(&request.device, ctx.now());
     feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
         if store::load_keys(ctx.app, &account).await?.is_some() {
-            return Err(ApiError::new(
-                ErrorCode::KeysExist,
-                "The account has keys already.",
-            ));
+            return Err(keys_exist());
         }
         let existing = store::get(
             ctx.app,
@@ -70,9 +77,10 @@ pub async fn create(ctx: &Context<'_>) -> Result<Response> {
             return Err(device_limit());
         }
         let mut write = Write::new(());
-        write
-            .items
-            .push(feed::put_new(ctx.app, keys.to_item(&account))?);
+        write.guard(
+            feed::put_new(ctx.app, keys.to_item(&account), meta.generation)?,
+            keys_exist(),
+        );
         write
             .items
             .push(feed::put(ctx.app, device.to_item(&account))?);
@@ -118,6 +126,10 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
     let account = ctx.account();
     let caller = ctx.caller.device_id();
     let statement = &request.statement;
+    for sealed in &request.sealed {
+        check_size("A sealed key", sealed.key.enc.0.len(), SEALED_BYTES)?;
+        check_size("A sealed key", sealed.key.ciphertext.0.len(), SEALED_BYTES)?;
+    }
     feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
         let keys = store::load_keys(ctx.app, &account)
             .await?
@@ -127,7 +139,21 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
         }
         check_rotation(&account, &keys, &request)?;
         let devices = store::load_devices(ctx.app, &account).await?;
+        if !devices.iter().any(|device| device.id == caller) {
+            return Err(feed::device_removed());
+        }
         let kept = kept_devices(&devices, &request.certificates, caller)?;
+        let mut sealed_to = HashSet::new();
+        for sealed in &request.sealed {
+            if !kept.contains(&sealed.device_id) {
+                return Err(ApiError::bad_request(
+                    "A key is sealed to a device that is not kept.",
+                ));
+            }
+            if !sealed_to.insert(sealed.device_id) {
+                return Err(ApiError::bad_request("A device has two sealed keys."));
+            }
+        }
 
         let mut write = Write::new(());
         let new_keys = StoredKeys {
@@ -138,16 +164,23 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
         let mut condition = Expr::default();
         let epoch = condition.name("epoch");
         let from = condition.value(store::n(statement.from_epoch));
-        write.items.push(feed::put_if(
-            ctx.app,
-            new_keys.to_item(&account),
-            Some(format!("{epoch} = {from}")),
-            condition,
-        )?);
-        write.items.push(feed::put_new(
-            ctx.app,
-            store::rotation_item(&account, statement),
-        )?);
+        write.guard(
+            feed::put_if(
+                ctx.app,
+                new_keys.to_item(&account),
+                Some(format!("{epoch} = {from}")),
+                condition,
+            )?,
+            devices_changed(),
+        );
+        write.guard(
+            feed::put_new(
+                ctx.app,
+                store::rotation_item(&account, statement),
+                meta.generation,
+            )?,
+            devices_changed(),
+        );
         for device in &devices {
             if !kept.contains(&device.id) {
                 write.items.push(feed::delete_existing(
@@ -296,6 +329,10 @@ pub fn sealed_key(ctx: &Context<'_>) -> Result<Response> {
         .as_ref()
         .ok_or_else(|| ApiError::not_found("This device holds no sealed key."))?;
     Response::ok(sealed)
+}
+
+fn keys_exist() -> ApiError {
+    ApiError::new(ErrorCode::KeysExist, "The account has keys already.")
 }
 
 fn no_keys() -> ApiError {

@@ -46,6 +46,7 @@ pub async fn list(ctx: &Context<'_>) -> Result<Response> {
         None => None,
     };
     let now = ctx.now();
+    let generation = ctx.caller.meta.generation;
     let page = store::collect(
         ctx.app,
         &store::pk(&ctx.account()),
@@ -54,7 +55,7 @@ pub async fn list(ctx: &Context<'_>) -> Result<Response> {
         limit,
         PAGE_BYTES,
         |item| {
-            if item.expired(now)? {
+            if item.expired(now)? || !item.live(generation)? {
                 return Ok(None);
             }
             Ok(Some((store::history_entry(item)?, ENTRY_BYTES)))
@@ -87,7 +88,7 @@ pub async fn get(ctx: &Context<'_>, kind: &str, id: &str, version: &str) -> Resu
     )
     .await?
     .ok_or_else(not_found)?;
-    if item.expired(ctx.now())? {
+    if item.expired(ctx.now())? || !item.live(ctx.caller.meta.generation)? {
         return Err(not_found());
     }
     Response::ok(&store::history_record(&item)?)

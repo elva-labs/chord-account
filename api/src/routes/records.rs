@@ -9,7 +9,7 @@ use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
 use crate::rate;
-use crate::store::{self, Range};
+use crate::store::{self, Attrs, Range};
 
 /// A page holds at most this many records.
 pub const PAGE_ITEMS: usize = 500;
@@ -26,30 +26,34 @@ pub async fn list(ctx: &Context<'_>) -> Result<Response> {
     {
         return Err(ApiError::bad_request("The kind is not valid."));
     }
-    let range = Range::Prefix(match kind {
+    let prefix = match kind {
         Some(kind) => format!("REC#{kind}#"),
         None => "REC#".to_owned(),
-    });
+    };
     let (feed, after) = match ctx.request.query("after").filter(|after| !after.is_empty()) {
         Some(cursor) => {
             let cursor = store::decode_cursor(cursor)?;
             let (feed, sk) = cursor
                 .split_once('#')
                 .and_then(|(feed, sk)| Some((feed.parse::<u64>().ok()?, sk.to_owned())))
-                .filter(|(_, sk)| sk.starts_with("REC#"))
+                .filter(|(_, sk)| sk.starts_with(&prefix))
                 .ok_or_else(|| ApiError::bad_request("The cursor is not valid."))?;
             (feed, Some(sk))
         }
         None => (ctx.caller.meta.feed, None),
     };
+    let generation = ctx.caller.meta.generation;
     let page = store::collect(
         ctx.app,
         &store::pk(&ctx.account()),
-        &range,
+        &Range::Prefix(prefix),
         after.as_deref(),
         PAGE_ITEMS,
         PAGE_BYTES,
         |item| {
+            if !item.live(generation)? {
+                return Ok(None);
+            }
             let record = store::record_from_item(item)?;
             let weight = store::record_weight(&record);
             Ok(Some((record, weight)))
@@ -69,7 +73,9 @@ pub async fn list(ctx: &Context<'_>) -> Result<Response> {
 
 pub async fn get(ctx: &Context<'_>, kind: &str, id: &str) -> Result<Response> {
     check_names(kind, id)?;
-    let record = load(ctx, kind, id).await?.ok_or_else(not_found)?;
+    let record = load(ctx, kind, id, ctx.caller.meta.generation)
+        .await?
+        .ok_or_else(not_found)?;
     Response::ok(&record)
 }
 
@@ -89,7 +95,7 @@ pub async fn put(ctx: &Context<'_>, kind: &str, id: &str) -> Result<Response> {
     let now = ctx.now();
     let caller = ctx.caller.device_id();
     let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
-        let current = load(ctx, kind, id).await?;
+        let current = load(ctx, kind, id, meta.generation).await?;
         let version = current.as_ref().map_or(0, |record| record.version);
         if request.if_version != version {
             return Err(ApiError::version_conflict(current));
@@ -127,10 +133,12 @@ pub async fn put(ctx: &Context<'_>, kind: &str, id: &str) -> Result<Response> {
             body: Some(request.body.clone()),
         };
         let mut write = Write::new(record.version);
+        write.needs_device(ctx.app, &account, &caller)?;
         write.items.push(feed::put_at_version(
             ctx.app,
             store::record_item(&account, &record),
             version,
+            meta.generation,
         )?);
         if let Some(current) = current.as_ref().filter(|current| !current.deleted) {
             write.items.push(feed::put(
@@ -174,8 +182,10 @@ pub async fn delete(ctx: &Context<'_>, kind: &str, id: &str) -> Result<Response>
     rate::count(ctx.app, &account, rate::WRITES, limits.writes_per_hour).await?;
     let now = ctx.now();
     let caller = ctx.caller.device_id();
-    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |_| {
-        let current = load(ctx, kind, id).await?.ok_or_else(not_found)?;
+    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
+        let current = load(ctx, kind, id, meta.generation)
+            .await?
+            .ok_or_else(not_found)?;
         if current.version != if_version {
             return Err(ApiError::version_conflict(Some(current)));
         }
@@ -193,10 +203,12 @@ pub async fn delete(ctx: &Context<'_>, kind: &str, id: &str) -> Result<Response>
             ..current.clone()
         };
         let mut write = Write::new(tombstone.version);
+        write.needs_device(ctx.app, &account, &caller)?;
         write.items.push(feed::put_at_version(
             ctx.app,
             store::record_item(&account, &tombstone),
             current.version,
+            meta.generation,
         )?);
         write.items.push(feed::put(
             ctx.app,
@@ -225,14 +237,17 @@ fn check_names(kind: &str, id: &str) -> Result<()> {
     }
 }
 
-async fn load(ctx: &Context<'_>, kind: &str, id: &str) -> Result<Option<Record>> {
-    store::get(
+/// The record as the account's `generation` holds it.
+async fn load(ctx: &Context<'_>, kind: &str, id: &str, generation: u64) -> Result<Option<Record>> {
+    let item = store::get(
         ctx.app,
         store::key(store::pk(&ctx.account()), store::record_sk(kind, id)),
     )
-    .await?
-    .map(|item| store::record_from_item(&item))
-    .transpose()
+    .await?;
+    match item {
+        Some(item) if item.live(generation)? => Ok(Some(store::record_from_item(&item)?)),
+        _ => Ok(None),
+    }
 }
 
 fn not_found() -> ApiError {

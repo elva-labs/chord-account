@@ -6,6 +6,7 @@ use chord_account_wire::{ErrorCode, Id};
 
 use crate::App;
 use crate::error::{ApiError, Result};
+use crate::feed;
 use crate::http::Claims;
 use crate::store::{self, Attrs, Expr, Item, META, Meta, StoredDevice};
 
@@ -57,7 +58,7 @@ pub async fn authenticate(app: &App, claims: Claims) -> Result<Caller> {
         .map(Meta::from_item)
         .transpose()?
         .ok_or_else(ApiError::unauthorized)?;
-    if claims.auth_time < meta.signed_out_at {
+    if claims.auth_time <= meta.signed_out_at {
         return Err(ApiError::new(
             ErrorCode::SignedOut,
             "The account was signed out everywhere after this sign-in.",
@@ -66,10 +67,7 @@ pub async fn authenticate(app: &App, claims: Claims) -> Result<Caller> {
     if let Some(revoked) = find(&store::revoked_sk(&claims.did))
         && !revoked.expired(now)?
     {
-        return Err(ApiError::new(
-            ErrorCode::DeviceRevoked,
-            "This device was removed from the account.",
-        ));
+        return Err(feed::device_removed());
     }
     let mut device = find(&store::device_sk(&claims.did))
         .map(StoredDevice::from_item)

@@ -38,6 +38,26 @@ impl Context<'_> {
     }
 }
 
+/// The most bytes of a device's label, an envelope of 64 bytes of padded
+/// name.
+pub const LABEL_BYTES: usize = 1024;
+/// The most bytes of a Chord version in a body.
+pub const VERSION_BYTES: usize = 64;
+/// The most bytes of a SPAKE2 message, which is 33.
+pub const SPAKE_BYTES: usize = 64;
+/// The most bytes of the account key sealed in a pairing's answer.
+pub const PAIRING_SEALED_BYTES: usize = 256;
+/// The most bytes of either part of an account key sealed to a device.
+pub const SEALED_BYTES: usize = 256;
+
+/// Refuses a field of `len` bytes that may hold `max`.
+pub fn check_size(what: &str, len: usize, max: usize) -> Result<()> {
+    if len > max {
+        return Err(ApiError::too_large(format!("{what} is over {max} bytes.")));
+    }
+    Ok(())
+}
+
 /// Whether an endpoint needs the caller's device to be registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Needs {
@@ -74,7 +94,7 @@ enum Endpoint {
     AnswerPairing,
     DeclinePairing,
     FinishPairing,
-    /// Transcripts and assets, which this API does not serve yet.
+    /// Transcripts and assets, which this API does not serve.
     Later,
 }
 

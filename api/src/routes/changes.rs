@@ -81,6 +81,9 @@ pub async fn get(ctx: &Context<'_>) -> Result<Response> {
         .collect();
     let mut records = HashMap::new();
     for item in store::batch_get(ctx.app, keys).await? {
+        if !item.live(meta.generation)? {
+            continue;
+        }
         let record = store::record_from_item(&item)?;
         records.insert((record.kind.clone(), record.id.clone()), record);
     }
@@ -95,7 +98,8 @@ pub async fn get(ctx: &Context<'_>) -> Result<Response> {
                     next_since = position;
                     continue;
                 }
-                // A record the sweep has removed since has nothing to show.
+                // A record the sweep has removed since, or one a reset left
+                // behind, has nothing to show.
                 let Some(record) = records.remove(&(kind, id)) else {
                     next_since = position;
                     continue;

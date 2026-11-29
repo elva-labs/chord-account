@@ -6,7 +6,7 @@ use std::fmt::Display;
 use std::time::Duration;
 
 use aws_sdk_dynamodb::primitives::Blob;
-use aws_sdk_dynamodb::types::{AttributeValue, DeleteRequest, KeysAndAttributes, WriteRequest};
+use aws_sdk_dynamodb::types::{AttributeValue, KeysAndAttributes};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chord_account_wire::{
@@ -33,6 +33,19 @@ pub const HISTORY_TTL: u64 = 30 * DAY;
 pub const FEED_TTL: u64 = 90 * DAY;
 /// A deleted record is removed by the sweep this long after its deletion.
 pub const TOMBSTONE_AGE: u64 = 90 * DAY;
+
+/// The sort key prefixes of the items a reset leaves to the sweep. Each
+/// carries `gen`, the account's generation when it was written.
+pub const GENERATION_PREFIXES: [&str; 8] = [
+    "REC#",
+    "HIST#",
+    "FEED#",
+    "ROTATION#",
+    "PAIRING#",
+    "TRANSCRIPT#",
+    "SEG#",
+    "ASSET#",
+];
 
 pub fn pk(account: &Id) -> String {
     format!("ACCOUNT#{account}")
@@ -69,6 +82,10 @@ pub fn rotation_sk(to_epoch: u32) -> String {
 
 pub fn pairing_sk(pairing: &Id) -> String {
     format!("PAIRING#{pairing}")
+}
+
+pub fn reset_sk(generation: u64) -> String {
+    format!("RESET#{}", pad(generation))
 }
 
 pub fn rate_sk(counter: &str, hour: u64) -> String {
@@ -194,6 +211,12 @@ pub trait Attrs {
     fn expired(&self, now: u64) -> Result<bool> {
         Ok(self.opt_num("ttl")?.is_some_and(|ttl| ttl <= now))
     }
+
+    /// Whether the item was written in `generation`. One of an earlier
+    /// generation is what a reset left for the sweep, and reads as absent.
+    fn live(&self, generation: u64) -> Result<bool> {
+        Ok(self.opt_num("gen")?.unwrap_or(0) >= generation)
+    }
 }
 
 impl Attrs for Item {
@@ -260,6 +283,8 @@ pub struct Meta {
     pub signed_out_at: u64,
     pub feed: u64,
     pub feed_floor: u64,
+    /// The resets the account has had.
+    pub generation: u64,
     pub devices_version: u64,
     pub schemas: HashMap<String, u32>,
     pub records: u64,
@@ -299,6 +324,7 @@ impl Meta {
             signed_out_at: item.num("signed_out_at")?,
             feed: item.num("feed")?,
             feed_floor: item.num("feed_floor")?,
+            generation: item.num("generation")?,
             devices_version: item.num("devices_version")?,
             schemas,
             records: item.num("records")?,
@@ -776,8 +802,6 @@ impl StoredPairing {
 /// The sort keys a query reads.
 #[derive(Debug, Clone)]
 pub enum Range {
-    /// Every item of the partition.
-    All,
     /// Those that begin with the prefix, which ends in `#`.
     Prefix(String),
     /// Those between the two, both included.
@@ -798,7 +822,6 @@ pub async fn query_page(
     let sk_name = expr.name("sk");
     let pk_value = expr.value(s(pk));
     let condition = match range {
-        Range::All => format!("{pk_name} = {pk_value}"),
         Range::Prefix(prefix) => {
             let prefix = expr.value(s(prefix));
             format!("{pk_name} = {pk_value} AND begins_with({sk_name}, {prefix})")
@@ -809,9 +832,6 @@ pub async fn query_page(
             format!("{pk_name} = {pk_value} AND {sk_name} BETWEEN {low} AND {high}")
         }
     };
-    if matches!(range, Range::All) && !keys_only {
-        expr.names.remove(&sk_name);
-    }
     let mut query = app
         .db
         .query()
@@ -936,42 +956,6 @@ pub async fn batch_get(app: &App, keys: Vec<Item>) -> Result<Vec<Item>> {
         }
     }
     Ok(items)
-}
-
-/// Deletes the items with these keys.
-pub async fn batch_delete(app: &App, keys: Vec<Item>) -> Result<()> {
-    for chunk in keys.chunks(25) {
-        let mut pending = chunk
-            .iter()
-            .map(|key| {
-                Ok(WriteRequest::builder()
-                    .delete_request(
-                        DeleteRequest::builder()
-                            .set_key(Some(key.clone()))
-                            .build()?,
-                    )
-                    .build())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut attempt = 0;
-        while !pending.is_empty() {
-            let output = app
-                .db
-                .batch_write_item()
-                .request_items(&app.config.table, pending)
-                .send()
-                .await?;
-            pending = output
-                .unprocessed_items
-                .and_then(|mut unprocessed| unprocessed.remove(&app.config.table))
-                .unwrap_or_default();
-            if !pending.is_empty() {
-                attempt += 1;
-                backoff(attempt).await?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Waits before a retry, longer each time, and gives up after ten.

@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use aws_sdk_dynamodb::error::SdkError;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
-use aws_sdk_dynamodb::types::{AttributeValue, Delete, Put, TransactWriteItem, Update};
-use chord_account_wire::Id;
+use aws_sdk_dynamodb::types::{
+    AttributeValue, ConditionCheck, Delete, Put, TransactWriteItem, Update,
+};
+use chord_account_wire::{ErrorCode, Id};
 
 use crate::App;
 use crate::error::{ApiError, Result};
@@ -114,6 +116,11 @@ pub struct Write<T> {
     pub items: Vec<TransactWriteItem>,
     pub meta: MetaUpdate,
     pub changes: Vec<FeedChange>,
+    /// What a failed condition on one of `items` means, by its index there.
+    pub refusals: Vec<(usize, ApiError)>,
+    /// Whether the write is a reset, whose items belong to the generation
+    /// it begins.
+    pub resets: bool,
     pub value: T,
 }
 
@@ -123,9 +130,44 @@ impl<T> Write<T> {
             items: Vec::new(),
             meta: MetaUpdate::default(),
             changes: Vec::new(),
+            refusals: Vec::new(),
+            resets: false,
             value,
         }
     }
+
+    /// The same write with another value.
+    pub fn with<U>(self, value: U) -> Write<U> {
+        Write {
+            items: self.items,
+            meta: self.meta,
+            changes: self.changes,
+            refusals: self.refusals,
+            resets: self.resets,
+            value,
+        }
+    }
+
+    /// Adds an item whose failed condition is answered with `refusal`.
+    pub fn guard(&mut self, item: TransactWriteItem, refusal: ApiError) {
+        self.refusals.push((self.items.len(), refusal));
+        self.items.push(item);
+    }
+
+    /// Makes the write depend on the device still being registered, so one
+    /// removed while its request was under way writes nothing.
+    pub fn needs_device(&mut self, app: &App, account: &Id, device: &Id) -> Result<()> {
+        self.guard(device_exists(app, account, device)?, device_removed());
+        Ok(())
+    }
+}
+
+/// The answer to a device that was removed from the account.
+pub fn device_removed() -> ApiError {
+    ApiError::new(
+        ErrorCode::DeviceRevoked,
+        "This device was removed from the account.",
+    )
 }
 
 #[derive(Debug)]
@@ -137,8 +179,13 @@ pub struct Committed<T> {
 
 /// Runs a write. `build` is given `META` as last read and returns the write
 /// to make, or the refusal it amounts to; when the transaction is cancelled
-/// by a condition or a conflict, `META` is read again and `build` runs again,
-/// so it reads anything else it depends on itself.
+/// because the feed moved or by a conflict, `META` is read again and `build`
+/// runs again, so it reads anything else it depends on itself. A condition
+/// that fails on another item while the feed stood still is answered with
+/// the refusal the write names for it.
+///
+/// Every item put under a prefix in [`store::GENERATION_PREFIXES`] is given
+/// the account's generation as `gen`.
 pub async fn write<T>(
     app: &App,
     account: &Id,
@@ -158,6 +205,7 @@ pub async fn write<T>(
         }
         let now = app.clock.now();
         let next = meta.feed + write.changes.len() as u64;
+        let generation = meta.generation + u64::from(write.resets);
         let mut items = Vec::with_capacity(write.items.len() + write.changes.len() + 1);
         items.push(meta_update(app, account, meta.feed, next, &write.meta)?);
         items.extend(write.items);
@@ -166,6 +214,9 @@ pub async fn write<T>(
                 app,
                 change.to_item(account, meta.feed + 1 + offset as u64, now),
             )?);
+        }
+        for item in &mut items {
+            stamp(item, generation);
         }
         if items.len() > TRANSACTION_ITEMS {
             return Err(ApiError::internal(format!(
@@ -186,31 +237,81 @@ pub async fn write<T>(
                     feed: next,
                 });
             }
-            Err(error) if attempt < ATTEMPTS && lost_a_race(&error) => {
-                tokio::time::sleep(Duration::from_millis(10 * u64::from(attempt))).await;
-                meta = store::load_meta(app, account)
-                    .await?
-                    .ok_or_else(ApiError::unauthorized)?;
-            }
-            Err(error) => return Err(error.into()),
+            Err(error) => match cancelled(&error) {
+                Cancelled::Race if attempt < ATTEMPTS => {
+                    tokio::time::sleep(Duration::from_millis(10 * u64::from(attempt))).await;
+                    meta = store::load_meta(app, account)
+                        .await?
+                        .ok_or_else(ApiError::unauthorized)?;
+                }
+                // The first of the transaction's items is `META`, so the
+                // write's own begin at 1.
+                Cancelled::Condition(index) => {
+                    let refusal = write
+                        .refusals
+                        .into_iter()
+                        .find(|(item, _)| item + 1 == index)
+                        .map(|(_, refusal)| refusal);
+                    return Err(refusal.unwrap_or_else(|| error.into()));
+                }
+                Cancelled::Race | Cancelled::Other => return Err(error.into()),
+            },
         }
     }
 }
 
-/// Whether the transaction was cancelled by a condition that no longer held
-/// or by another write to the same items.
-fn lost_a_race(error: &SdkError<TransactWriteItemsError, impl std::fmt::Debug>) -> bool {
+/// Why a transaction did not commit.
+#[derive(Debug, PartialEq, Eq)]
+enum Cancelled {
+    /// The feed moved since `META` was read, or another write held one of
+    /// the items. The write is built again.
+    Race,
+    /// The feed stood still and the condition on the item at this index
+    /// failed.
+    Condition(usize),
+    Other,
+}
+
+fn cancelled(error: &SdkError<TransactWriteItemsError, impl std::fmt::Debug>) -> Cancelled {
     let Some(TransactWriteItemsError::TransactionCanceledException(cancelled)) =
         error.as_service_error()
     else {
-        return false;
+        return Cancelled::Other;
     };
-    cancelled.cancellation_reasons().iter().any(|reason| {
-        matches!(
-            reason.code(),
-            Some("ConditionalCheckFailed" | "TransactionConflict")
-        )
-    })
+    classify(
+        cancelled
+            .cancellation_reasons()
+            .iter()
+            .map(|reason| reason.code()),
+    )
+}
+
+fn classify<'a>(codes: impl Iterator<Item = Option<&'a str>>) -> Cancelled {
+    let mut failed = None;
+    for (index, code) in codes.enumerate() {
+        match code {
+            Some("TransactionConflict") => return Cancelled::Race,
+            Some("ConditionalCheckFailed") if index == 0 => return Cancelled::Race,
+            Some("ConditionalCheckFailed") if failed.is_none() => failed = Some(index),
+            _ => {}
+        }
+    }
+    failed.map_or(Cancelled::Other, Cancelled::Condition)
+}
+
+/// Gives a put under a generation prefix its `gen`.
+fn stamp(item: &mut TransactWriteItem, generation: u64) {
+    let Some(put) = &mut item.put else {
+        return;
+    };
+    let stamped = put.item.str("sk").is_ok_and(|sk| {
+        store::GENERATION_PREFIXES
+            .iter()
+            .any(|prefix| sk.starts_with(prefix))
+    });
+    if stamped {
+        put.item.insert("gen".into(), store::n(generation));
+    }
 }
 
 fn meta_update(
@@ -322,20 +423,49 @@ pub fn update_existing(
     Ok(TransactWriteItem::builder().update(update).build())
 }
 
-/// A put of `item` on the condition that no item has its key.
-pub fn put_new(app: &App, item: Item) -> Result<TransactWriteItem> {
+/// The condition that no item has the key, or only one of a generation
+/// before `generation`, which counts as none.
+pub fn vacant(expr: &mut Expr, generation: u64) -> String {
+    let pk = expr.name("pk");
+    let generation_name = expr.name("gen");
+    let value = expr.value(store::n(generation));
+    format!("(attribute_not_exists({pk}) OR {generation_name} < {value})")
+}
+
+/// A put of `item` on the condition that its place is vacant.
+pub fn put_new(app: &App, item: Item, generation: u64) -> Result<TransactWriteItem> {
+    let mut expr = Expr::default();
+    let condition = vacant(&mut expr, generation);
+    put_if(app, item, Some(condition), expr)
+}
+
+/// A check that the device is registered.
+pub fn device_exists(app: &App, account: &Id, device: &Id) -> Result<TransactWriteItem> {
     let mut expr = Expr::default();
     let pk = expr.name("pk");
-    put_if(app, item, Some(format!("attribute_not_exists({pk})")), expr)
+    let check = ConditionCheck::builder()
+        .table_name(&app.config.table)
+        .set_key(Some(store::key(
+            store::pk(account),
+            store::device_sk(device),
+        )))
+        .condition_expression(format!("attribute_exists({pk})"))
+        .set_expression_attribute_names(expr.names())
+        .build()?;
+    Ok(TransactWriteItem::builder().condition_check(check).build())
 }
 
 /// A put of `item` on the condition that the item it replaces has
-/// `version`, or that there is none when `version` is 0.
-pub fn put_at_version(app: &App, item: Item, version: u64) -> Result<TransactWriteItem> {
+/// `version`, or that its place is vacant when `version` is 0.
+pub fn put_at_version(
+    app: &App,
+    item: Item,
+    version: u64,
+    generation: u64,
+) -> Result<TransactWriteItem> {
     let mut expr = Expr::default();
     let condition = if version == 0 {
-        let pk = expr.name("pk");
-        format!("attribute_not_exists({pk})")
+        vacant(&mut expr, generation)
     } else {
         let name = expr.name("version");
         let value = expr.value(store::n(version));
@@ -378,6 +508,43 @@ mod tests {
             assert_eq!(item.num("ttl").unwrap(), 100 + FEED_TTL);
             assert_eq!(FeedChange::from_item(&item).unwrap(), Some(change));
         }
+    }
+
+    #[test]
+    fn only_a_moved_feed_or_a_conflict_is_a_race() {
+        let failed = Some("ConditionalCheckFailed");
+        assert_eq!(classify([failed, None].into_iter()), Cancelled::Race);
+        assert_eq!(classify([failed, failed].into_iter()), Cancelled::Race);
+        assert_eq!(
+            classify([None, Some("TransactionConflict")].into_iter()),
+            Cancelled::Race
+        );
+        assert_eq!(
+            classify([None, None, failed, failed].into_iter()),
+            Cancelled::Condition(2)
+        );
+        assert_eq!(
+            classify([None, Some("ValidationError")].into_iter()),
+            Cancelled::Other
+        );
+    }
+
+    #[test]
+    fn a_put_under_a_generation_prefix_is_stamped() {
+        let item = |sk: &str| {
+            let put = Put::builder()
+                .table_name("t")
+                .set_item(Some(store::key("ACCOUNT#a", sk)))
+                .build()
+                .unwrap();
+            let mut item = TransactWriteItem::builder().put(put).build();
+            stamp(&mut item, 3);
+            item.put.unwrap().item
+        };
+        assert_eq!(item("REC#note#a").num("gen").unwrap(), 3);
+        assert_eq!(item("FEED#00000000000000000001").num("gen").unwrap(), 3);
+        assert!(!item("DEVICE#a").contains_key("gen"));
+        assert!(!item("RESET#00000000000000000003").contains_key("gen"));
     }
 
     #[test]
