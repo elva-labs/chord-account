@@ -58,6 +58,14 @@ jobs:
       - run: dotnet build ChordAccount.slnx --configuration Release
       - run: dotnet test --solution ChordAccount.slnx --configuration Release --no-build
 
+  # The issuer's publish treats trim and AOT warnings as errors, so this fails on one.
+  issuer:
+    name: Issuer (Native AOT)
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - run: build/publish-issuer.sh
+
   cdk:
     name: CDK
     runs-on: ubuntu-26.04
