@@ -27,9 +27,16 @@ internal static partial class Checks
         ("logs:CreateLogStream logs:PutLogEvents", "ApiLogs"),
         ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:ConditionCheckItem dynamodb:DeleteItem "
             + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTable"),
-        ("dynamodb:Query", "StorageAccountTable/index/sweep"),
         ("s3:DeleteObject s3:GetObject s3:PutObject", "StorageBucket/a/*"),
-        ("s3:DeleteObject s3:GetObject s3:PutObject", "StorageBucket/t/*"),
+        ("s3:DeleteObject s3:GetObject s3:PutObject", "StorageBucket/t/*"));
+
+    private static readonly string[] SweeperGrants = Grants(
+        ("logs:CreateLogStream logs:PutLogEvents", "SweeperLogs"),
+        ("dynamodb:BatchWriteItem dynamodb:DeleteItem dynamodb:GetItem dynamodb:PutItem dynamodb:Query "
+            + "dynamodb:UpdateItem", "StorageAccountTable"),
+        ("dynamodb:Query", "StorageAccountTable/index/sweep"),
+        ("s3:DeleteObject", "StorageBucket/a/*"),
+        ("s3:DeleteObject", "StorageBucket/t/*"),
         ("s3:ListBucket", "StorageBucket"));
 
     public static void Run(CloudAssembly assembly, Settings settings)
@@ -162,7 +169,13 @@ internal static partial class Checks
 
     private static void Functions(Template main)
     {
-        foreach (var (name, grants) in new[] { ("Issuer", IssuerGrants), ("Api", ApiGrants) })
+        var expected = new[]
+        {
+            ("Issuer", IssuerGrants, 29), ("Api", ApiGrants, 29), ("Sweeper", SweeperGrants, 300),
+        };
+        Require(main.Resources.Count(resource => Short(resource.Key).EndsWith("Function", StringComparison.Ordinal)
+            && Text(resource.Value!["Type"]) == "AWS::Lambda::Function") == expected.Length, "there are three functions");
+        foreach (var (name, grants, timeout) in expected)
         {
             var function = main.Named($"{name}Function")["Properties"]!;
             Require(
@@ -170,6 +183,7 @@ internal static partial class Checks
                     && function["Architectures"]!.ToJsonString() == """["arm64"]"""
                     && function["ReservedConcurrentExecutions"]!.GetValue<int>() > 0,
                 $"{name} runs on provided.al2023 and arm64 with reserved concurrency");
+            Require(function["Timeout"]!.GetValue<int>() == timeout, $"{name} times out after {timeout} seconds");
 
             var role = main.Named($"{name}Role")["Properties"]!;
             Require(role["ManagedPolicyArns"] is null && role["Policies"] is null,
@@ -204,14 +218,29 @@ internal static partial class Checks
                         == """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*","GITHUB#*"]}}""",
                     "the issuer reaches only account and link items");
             }
-            else
+            else if (name == "Sweeper")
             {
                 Require(Condition("s3:ListBucket", "StorageBucket") == """{"StringLike":{"s3:prefix":["a/*","t/*"]}}""",
                     "listing is held to the account prefixes");
             }
         }
 
-        Require(Text(main.Single("AWS::Events::Rule")["ScheduleExpression"]) == "rate(1 hour)", "the sweep is hourly");
+        string Environment(string name) =>
+            main.Named($"{name}Function")["Properties"]!["Environment"]!.ToJsonString();
+        Require(Environment("Api") == Environment("Sweeper"), "the sweep is given what the API is given");
+
+        var rule = main.Single("AWS::Events::Rule");
+        var target = rule["Targets"]!.AsArray().Single()!;
+        Require(
+            Text(rule["ScheduleExpression"]) == "rate(1 hour)"
+                && Render(target["Arn"]) == "SweeperFunction"
+                && Text(target["Input"]) == """{"source":"chord.sweep"}""",
+            "the sweep is hourly");
+
+        var served = main.OfType("AWS::ApiGatewayV2::Integration")
+            .Select(integration => Render(integration.Resource["Properties"]!["IntegrationUri"]));
+        Require(served.Order().SequenceEqual(new[] { "ApiFunction", "IssuerFunction" }),
+            "the HTTP APIs reach the issuer and the API alone");
     }
 
     private static void Apis(Template main, string issuer)

@@ -7,8 +7,8 @@ using Constructs;
 namespace Chord.Account.Infra;
 
 /// <summary>
-/// One of the two functions, with a role that holds writing to its own log group and nothing else until the
-/// stack adds to it.
+/// One of the service's functions, with a role that holds writing to its own log group and nothing else until
+/// the stack adds to it.
 /// </summary>
 internal sealed class ServiceFunction : Construct
 {

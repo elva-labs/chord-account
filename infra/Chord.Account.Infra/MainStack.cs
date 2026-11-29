@@ -45,7 +45,9 @@ internal sealed class MainStack : Stack
         var originSecret = storage.OriginSecret.SecretValue.UnsafeUnwrap();
 
         var issuer = Issuer(settings, storage, issuerUrl, originSecret);
-        var api = SyncApi(settings, storage, originSecret);
+        var syncEnvironment = SyncEnvironment(settings, storage, originSecret);
+        var api = SyncApi(settings, storage, syncEnvironment);
+        var sweeper = Sweeper(settings, storage, syncEnvironment);
 
         var issuerHttp = NewHttpApi("IssuerHttpApi", "Chord account: the issuer");
         issuerHttp.AddRoutes(new AddRoutesOptions
@@ -70,11 +72,11 @@ internal sealed class MainStack : Stack
 
         _ = new Rule(this, "Sweep", new RuleProps
         {
-            Description = "Chord account: runs the sync API's sweep",
+            Description = "Chord account: runs the sweep",
             Schedule = Schedule.Rate(Duration.Hours(1)),
             Targets = new IRuleTarget[]
             {
-                new LambdaFunction(api.Function, new LambdaFunctionProps
+                new LambdaFunction(sweeper.Function, new LambdaFunctionProps
                 {
                     Event = RuleTargetInput.FromObject(new Dictionary<string, object>
                     {
@@ -170,7 +172,9 @@ internal sealed class MainStack : Stack
         return issuer;
     }
 
-    private ServiceFunction SyncApi(Settings settings, Storage storage, string originSecret)
+    /// <summary>The sync API and the sweep are one program, and both are given the same.</summary>
+    private static Dictionary<string, string> SyncEnvironment(
+        Settings settings, Storage storage, string originSecret)
     {
         var environment = new Dictionary<string, string>
         {
@@ -184,12 +188,17 @@ internal sealed class MainStack : Stack
             environment[name] = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
 
-        // The timeout is the sweep's: API Gateway gives up on a request after 30 seconds.
+        return environment;
+    }
+
+    private ServiceFunction SyncApi(Settings settings, Storage storage, Dictionary<string, string> environment)
+    {
+        // API Gateway gives up on a request after 30 seconds.
         var api = new ServiceFunction(this, "Api", new ServiceFunctionProps(
-            "Chord account: the sync API and its sweep",
+            "Chord account: the sync API",
             CodePath(settings, "api"),
             MemorySize: 512,
-            Timeout: Duration.Minutes(5),
+            Timeout: Duration.Seconds(29),
             ReservedConcurrency: 50,
             environment));
 
@@ -201,13 +210,38 @@ internal sealed class MainStack : Stack
                 "dynamodb:UpdateItem",
             },
             new[] { storage.AccountTable.TableArn });
-        api.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
         // A presigned URL can do what its signer can.
         api.Allow(
             new[] { "s3:DeleteObject", "s3:GetObject", "s3:PutObject" },
             new[] { storage.Bucket.ArnForObjects("a/*"), storage.Bucket.ArnForObjects("t/*") });
-        // The sweep lists what an account left in the bucket.
-        api.Allow(
+
+        return api;
+    }
+
+    private ServiceFunction Sweeper(Settings settings, Storage storage, Dictionary<string, string> environment)
+    {
+        // One run at a time: the schedule is the only caller.
+        var sweeper = new ServiceFunction(this, "Sweeper", new ServiceFunctionProps(
+            "Chord account: the sweep",
+            CodePath(settings, "api"),
+            MemorySize: 512,
+            Timeout: Duration.Minutes(5),
+            ReservedConcurrency: 1,
+            environment));
+
+        sweeper.Allow(
+            new[]
+            {
+                "dynamodb:BatchWriteItem", "dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem",
+                "dynamodb:Query", "dynamodb:UpdateItem",
+            },
+            new[] { storage.AccountTable.TableArn });
+        sweeper.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
+        sweeper.Allow(
+            new[] { "s3:DeleteObject" },
+            new[] { storage.Bucket.ArnForObjects("a/*"), storage.Bucket.ArnForObjects("t/*") });
+        // Finds the objects no item names any more.
+        sweeper.Allow(
             new[] { "s3:ListBucket" },
             new[] { storage.Bucket.BucketArn },
             new Dictionary<string, object>
@@ -215,7 +249,7 @@ internal sealed class MainStack : Stack
                 ["StringLike"] = new Dictionary<string, object> { ["s3:prefix"] = new[] { "a/*", "t/*" } },
             });
 
-        return api;
+        return sweeper;
     }
 
     private static string CodePath(Settings settings, string name) =>

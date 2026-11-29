@@ -32,7 +32,7 @@ The account is one web origin, written here as `<domain>`. CloudFront routes it 
 | anything else | the static pages |
 
 - **The issuer** is an OpenID Connect provider written in .NET on OpenIddict, run as one Lambda function behind an API Gateway HTTP API. People sign in to it with GitHub. It issues the tokens Chord sends to the API, and it creates the account the first time a GitHub account signs in.
-- **The sync API** is written in Rust and run as one Lambda function behind a second HTTP API. API Gateway validates the access token before the function runs. The function stores records in DynamoDB and hands out presigned S3 URLs for transcripts and images, which Chord uploads and downloads directly.
+- **The sync API** is written in Rust and run as a Lambda function behind a second HTTP API. API Gateway validates the access token before the function runs. The function stores records in DynamoDB and hands out presigned S3 URLs for transcripts and images, which Chord uploads and downloads directly.
 - **The static pages** are what the browser shows during sign-in, and the terms and privacy pages. They are plain HTML in S3 with no script that talks to the API.
 
 Everything runs in eu-north-1, apart from the certificate and the web ACL, which CloudFront needs in us-east-1.
@@ -789,7 +789,7 @@ A write of a record is one transaction: the `META` feed position moves from `n` 
 
 ### The sweep
 
-The API function also runs every hour on a schedule. It reads the `sweep` index for items due and, for each account: raises the feed floor to the first feed item younger than 89 days, removes transcripts past the account's retention, removes segments and assets begun more than a day ago and never committed, and the objects of uploads that were replaced, and sets the next run a day later. For each deleted record that is due it deletes the item and lowers `records` by one, in one transaction on the condition that the item is still a deleted record. For each `PURGE` item it deletes the account's remaining items and objects, then the `PURGE` item.
+The sweep is a function of its own, made from the API's program, which runs every hour on a schedule. It reads the `sweep` index for items due and, for each account: raises the feed floor to the first feed item younger than 89 days, removes transcripts past the account's retention, removes segments and assets begun more than a day ago and never committed, and the objects of uploads that were replaced, and sets the next run a day later. For each deleted record that is due it deletes the item and lowers `records` by one, in one transaction on the condition that the item is still a deleted record. For each `PURGE` item it deletes the account's remaining items and objects, then the `PURGE` item.
 
 ### Other tables
 
@@ -814,19 +814,19 @@ Public access is blocked, encryption is SSE-S3, requests without TLS are refused
 The CDK app, in C#, has two stacks.
 
 - **The edge stack**, in us-east-1: the certificate for `<domain>` and the web ACL, which keeps no log, samples no request and answers a caller past one of its [limits](#limits) with 429.
-- **The main stack**, in eu-north-1: the account table and the issuer's tables, the bucket, the KMS signing key, the KMS key that wraps the Data Protection key ring, the secrets (the GitHub hash key, 32 random letters and digits whose ASCII bytes are the key, generated once and retained, the GitHub App credentials, and the origin secret), both functions and their HTTP APIs, the hourly schedule, the pages bucket and its content, the CloudFront distribution, and the Route 53 records.
+- **The main stack**, in eu-north-1: the account table and the issuer's tables, the bucket, the KMS signing key, the KMS key that wraps the Data Protection key ring, the secrets (the GitHub hash key, 32 random letters and digits whose ASCII bytes are the key, generated once and retained, the GitHub App credentials, and the origin secret), the issuer's and the API's functions and their HTTP APIs, the sweep's function and its hourly schedule, the pages bucket and its content, the CloudFront distribution, and the Route 53 records.
 
 On the pages path alone, CloudFront functions serve `/` from `index.html` and a path such as `/sign-in` from `sign-in.html`, and answer a path with no file with `404.html` and the status 404. The error answers of the issuer and the API pass through unchanged. The pages are sent with a content security policy that allows no script and nothing from another origin. Its `form-action` names the account's own origin, `https://github.com` and `http://127.0.0.1:*`, because a browser may apply it to every redirect that follows a form post, and signing in redirects to GitHub and to Chord's loopback. The icon has a policy of its own, which allows its inline style.
 
-Both functions run on `provided.al2023` on arm64. The API is a static musl binary.
+The functions run on `provided.al2023` on arm64. The API is a static musl binary, and the sweep's function is made from the same one. The sweep has five minutes to run in. The API's function has 29 seconds, since API Gateway gives up on a request after 30.
 
 The issuer is meant to be published with Native AOT, for its start time. That is an aim and not yet a fact: OpenIddict, ASP.NET Data Protection and the DynamoDB stores all lean on reflection, and the signing goes through a custom provider. Before anything else in the issuer is built on it, one thing is proved under Native AOT on Lambda: a token round trip, from pushed request to code to tokens to refresh, signed through the KMS signature provider and accepted by API Gateway's authorizer. If that cannot be made to work, the issuer is published self-contained for `provided.al2023` without AOT, which changes its cold start and nothing else in this design.
 
 In the same way, the first thing proved in the API is the presigned PUT: that S3 refuses an upload whose length or SHA-256 differs from what was signed, and accepts one that matches.
 
-CloudFront sends a secret header to both HTTP APIs, and both functions refuse a request without it. This keeps a request that did not come through CloudFront from being served. It does not keep it from arriving: each HTTP API also answers at its own `execute-api` address, which the web ACL does not cover, and on `/v1/*` the JWT authorizer runs before the function sees the header. A caller who finds that address skips the web ACL's per-address limits and is bounded by the stage throttle and the function's reserved concurrency alone. Turning the default endpoint off needs a custom domain on the API, which is as public as the address it replaces. See the open questions.
+CloudFront sends a secret header to both HTTP APIs, and the functions behind them refuse a request without it. This keeps a request that did not come through CloudFront from being served. It does not keep it from arriving: each HTTP API also answers at its own `execute-api` address, which the web ACL does not cover, and on `/v1/*` the JWT authorizer runs before the function sees the header. A caller who finds that address skips the web ACL's per-address limits and is bounded by the stage throttle and the function's reserved concurrency alone. Turning the default endpoint off needs a custom domain on the API, which is as public as the address it replaces. See the open questions.
 
-Nothing is deployed from a laptop. The Deploy workflow builds both functions and deploys both stacks from `main` once the repository's variables are set; the [deploy notes](deploy.md) list them and what the AWS account needs.
+Nothing is deployed from a laptop. The Deploy workflow builds the API and the issuer and deploys both stacks from `main` once the repository's variables are set; the [deploy notes](deploy.md) list them and what the AWS account needs.
 
 ## Threats
 
@@ -875,7 +875,7 @@ Each has the recommendation this design follows.
 11. **Keeping replaced versions.** Every write keeps a copy for 30 days. Recommendation: keep it, with Chord's two-second debounce, and revisit if storage per account grows.
 12. **Hook switches per project.** They sync, as `project-hooks` records keyed by the project's identity, and wait for approval like the other kinds that change what an agent does. The other choice is to keep them on each machine, as hook switches for a project with no identity are. Recommendation: sync them; a project's hooks are part of how the project is worked on, and the approval keeps a machine from running one it was not shown.
 13. **Which transcripts go first at the limit.** The least recently uploaded. The other choice is the oldest by when the session started, which the server cannot see. Recommendation: least recently uploaded, which is the session least recently worked in.
-14. **Reaching the APIs around CloudFront.** The `execute-api` addresses skip the web ACL, as [Deployment](#deployment) says. Recommendation: accept it with the stage throttle and reserved concurrency as the bound. If it is abused, move both functions to Lambda function URLs that only CloudFront can call, through origin access control, and check tokens in the API function in place of the API Gateway authorizer.
+14. **Reaching the APIs around CloudFront.** The `execute-api` addresses skip the web ACL, as [Deployment](#deployment) says. Recommendation: accept it with the stage throttle and reserved concurrency as the bound. If it is abused, move the issuer and the API to Lambda function URLs that only CloudFront can call, through origin access control, and check tokens in the API function in place of the API Gateway authorizer.
 15. **Mockups this design departs from.** Each needs the mockup changed:
     - Approval, frame 6, shows the account's copy of a clashing name renamed. Here the copy from the machine that is joining takes that machine's name and the account's keeps its own, as the welcome frames draw it.
     - Welcome, frame 05, lists the account's machines for the joining machine to pick from. The joining machine cannot read their names and the server must not, so it says "Open Chord on a machine that is signed in".

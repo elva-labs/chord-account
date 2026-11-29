@@ -10,7 +10,7 @@ A run builds the sync API as a static musl binary and the issuer with Native AOT
 - **The GitHub OIDC provider**, `token.actions.githubusercontent.com`, with the audience `sts.amazonaws.com`.
 - **A deploy role** that the provider can assume, described below.
 - **The CDK bootstrap**, in both `us-east-1` and `eu-north-1`. The workflow does this when started by hand with the bootstrap option ticked.
-- **A Lambda concurrency limit of at least 170** in `eu-north-1`. The two functions reserve 70, and AWS keeps 100 unreserved. A new account may have a lower limit, which is raised through Service Quotas.
+- **A Lambda concurrency limit of at least 171** in `eu-north-1`. The three functions reserve 71, and AWS keeps 100 unreserved. A new account may have a lower limit, which is raised through Service Quotas.
 
 ### The deploy role
 
@@ -97,7 +97,7 @@ Every later push to `main` that passes CI deploys.
 
 ## What the functions are given
 
-Both functions run behind an HTTP API on the `$default` stage and take their settings from environment variables. CloudFront adds the header `x-chord-origin-secret` to every request it sends to either API, and a function refuses an HTTP request whose header differs from `CHORD_ORIGIN_SECRET`.
+The functions take their settings from environment variables. The issuer and the sync API each run behind an HTTP API on the `$default` stage. CloudFront adds the header `x-chord-origin-secret` to every request it sends to either API, and a function refuses an HTTP request whose header differs from `CHORD_ORIGIN_SECRET`.
 
 ### The issuer
 
@@ -129,7 +129,9 @@ Its role allows:
 
 It has 1,024 MB, a 29 second timeout and a reserved concurrency of 20.
 
-### The sync API
+### The sync API and the sweep
+
+Both are made from the API's program and are given the same variables.
 
 | Variable | Holds |
 | --- | --- |
@@ -150,16 +152,24 @@ It has 1,024 MB, a 29 second timeout and a reserved concurrency of 20.
 | `CHORD_LIMIT_SEGMENTS_PER_HOUR` | Segments begun an hour: 240. |
 | `CHORD_LIMIT_PAIRINGS_PER_HOUR` | Pairings started an hour: 5. |
 
-Its role allows:
+The sync API's role allows:
 
 | Actions | On |
 | --- | --- |
 | `dynamodb:BatchGetItem`, `BatchWriteItem`, `ConditionCheckItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
-| `dynamodb:Query` | The `sweep` index. |
 | `s3:DeleteObject`, `GetObject`, `PutObject` | Objects under `t/` and `a/`. |
+| `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
+
+It has 512 MB, a 29 second timeout and a reserved concurrency of 50. It cannot list the bucket, so S3 answers its `HeadObject` for a missing object with 403 rather than 404.
+
+The sweep's role allows:
+
+| Actions | On |
+| --- | --- |
+| `dynamodb:BatchWriteItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
+| `dynamodb:Query` | The `sweep` index. |
+| `s3:DeleteObject` | Objects under `t/` and `a/`. |
 | `s3:ListBucket` | The bucket, for the prefixes `t/` and `a/`. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
 
-Because listing is limited to those prefixes, S3 may answer a `HeadObject` for a missing object with 403 rather than 404.
-
-It has 512 MB, a 5 minute timeout for the sweep and a reserved concurrency of 50. Once an hour EventBridge invokes it with `{"source":"chord.sweep"}`, which is how it tells the sweep from a request.
+It has 512 MB, a 5 minute timeout and a reserved concurrency of 1, and no HTTP API. Once an hour EventBridge invokes it with `{"source":"chord.sweep"}`, which is how the program tells a sweep from a request.
