@@ -813,7 +813,7 @@ Public access is blocked, encryption is SSE-S3, requests without TLS are refused
 
 The CDK app, in C#, has two stacks.
 
-- **The edge stack**, in us-east-1: the certificate for `<domain>` and the web ACL.
+- **The edge stack**, in us-east-1: the certificate for `<domain>` and the web ACL, which keeps no log, samples no request and answers a caller past one of its [limits](#limits) with 429.
 - **The main stack**, in eu-north-1: the account table and the issuer's tables, the bucket, the KMS signing key, the secrets (the GitHub hash key, generated once and retained, the GitHub App credentials, and the origin secret), both functions and their HTTP APIs, the hourly schedule, the pages bucket and its content, the CloudFront distribution, and the Route 53 records.
 
 Both functions run on `provided.al2023` on arm64. The API is a static musl binary.
