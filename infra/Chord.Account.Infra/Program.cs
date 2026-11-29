@@ -1,21 +1,24 @@
 using Amazon.CDK;
+using Chord.Account.Infra;
 
 // Two stacks: the edge stack in us-east-1, where CloudFront requires its certificate and its web ACL, and the
-// main stack in eu-north-1 with everything else. The design's deployment section says what each holds. The Deploy
-// workflow publishes the functions into ../out before it synthesises, and passes the domain as -c domain=<name>.
+// main stack in eu-north-1 with everything else. The design's deployment section says what each holds. Every synth
+// checks the templates it produced and fails when one breaks what Checks asserts.
 var app = new App();
-var account = System.Environment.GetEnvironmentVariable("CDK_DEFAULT_ACCOUNT");
+var settings = Settings.From(app);
 
-_ = new Stack(app, "ChordAccountEdge", new StackProps
+var edge = new EdgeStack(app, "ChordAccountEdge", settings, new StackProps
 {
-    Env = new Amazon.CDK.Environment { Account = account, Region = "us-east-1" },
+    Env = new Amazon.CDK.Environment { Account = settings.Account, Region = Settings.EdgeRegion },
+    CrossRegionReferences = true,
     Description = "Chord account: the certificate and web ACL CloudFront uses",
 });
 
-_ = new Stack(app, "ChordAccount", new StackProps
+_ = new MainStack(app, "ChordAccount", settings, edge, new StackProps
 {
-    Env = new Amazon.CDK.Environment { Account = account, Region = "eu-north-1" },
+    Env = new Amazon.CDK.Environment { Account = settings.Account, Region = Settings.MainRegion },
+    CrossRegionReferences = true,
     Description = "Chord account: the issuer, the sync API, their storage and the pages",
 });
 
-app.Synth();
+Checks.Run(app.Synth(), settings);

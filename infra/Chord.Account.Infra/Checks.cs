@@ -1,0 +1,430 @@
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Amazon.CDK.CXAPI;
+
+namespace Chord.Account.Infra;
+
+/// <summary>
+/// What the synthesized templates have to hold. Every synth runs these, and one that fails stops it.
+/// </summary>
+internal static partial class Checks
+{
+    private static readonly string[] IssuerGrants = Grants(
+        ("logs:CreateLogStream logs:PutLogEvents", "IssuerLogs"),
+        ("dynamodb:GetItem dynamodb:PutItem dynamodb:UpdateItem", "StorageAccountTable"),
+        ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:DeleteItem dynamodb:DescribeTable "
+            + "dynamodb:DescribeTimeToLive dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:Scan "
+            + "dynamodb:UpdateItem", "StorageOpenIddictTable"),
+        ("dynamodb:Query", "StorageOpenIddictTable/index/ApplicationId-index"),
+        ("dynamodb:Query", "StorageOpenIddictTable/index/Subject-index"),
+        ("dynamodb:PutItem dynamodb:Scan", "StorageKeyRingTable"),
+        ("kms:GetPublicKey kms:Sign", "StorageSigningKey"),
+        ("kms:Decrypt kms:Encrypt", "StorageKeyRingKey"),
+        ("secretsmanager:GetSecretValue", "StorageGitHubHashKey"),
+        ("secretsmanager:GetSecretValue", "StorageGitHubClientSecret"));
+
+    private static readonly string[] ApiGrants = Grants(
+        ("logs:CreateLogStream logs:PutLogEvents", "ApiLogs"),
+        ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:ConditionCheckItem dynamodb:DeleteItem "
+            + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTable"),
+        ("s3:DeleteObject s3:GetObject s3:PutObject", "StorageBucket/a/*"),
+        ("s3:DeleteObject s3:GetObject s3:PutObject", "StorageBucket/t/*"));
+
+    private static readonly string[] SweeperGrants = Grants(
+        ("logs:CreateLogStream logs:PutLogEvents", "SweeperLogs"),
+        ("dynamodb:BatchWriteItem dynamodb:DeleteItem dynamodb:GetItem dynamodb:PutItem dynamodb:Query "
+            + "dynamodb:UpdateItem", "StorageAccountTable"),
+        ("dynamodb:Query", "StorageAccountTable/index/sweep"),
+        ("s3:DeleteObject", "StorageBucket/a/*"),
+        ("s3:DeleteObject", "StorageBucket/t/*"),
+        ("s3:ListBucket", "StorageBucket"));
+
+    public static void Run(CloudAssembly assembly, Settings settings)
+    {
+        var stacks = assembly.Stacks.ToDictionary(stack => stack.StackName);
+        JsonNode Json(string file) => JsonNode.Parse(File.ReadAllText(Path.Combine(assembly.Directory, file)))!;
+        var artifacts = Json("manifest.json")["artifacts"]!;
+        bool In(string stack, string region) =>
+            Text(artifacts[stack]!["environment"]).EndsWith($"/{region}", StringComparison.Ordinal);
+        Require(In("ChordAccountEdge", "us-east-1"), "the edge stack is in us-east-1");
+        Require(In("ChordAccount", "eu-north-1"), "the main stack is in eu-north-1");
+
+        Template Read(string name) => new(Json(stacks[name].TemplateFile)["Resources"]!.AsObject());
+        var edge = Read("ChordAccountEdge");
+        var main = Read("ChordAccount");
+
+        Edge(edge);
+        Require(!main.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");
+        Tables(main);
+        Buckets(main);
+        Keys(main);
+        Functions(main);
+        Apis(main, $"https://{settings.Domain}/");
+        Distribution(main);
+        Records(main, $"{settings.Domain}.");
+    }
+
+    private static void Edge(Template edge)
+    {
+        var acl = edge.Single("AWS::WAFv2::WebACL");
+        Require(Text(acl["Scope"]) == "CLOUDFRONT", "the web ACL is for CloudFront");
+        var limits = acl["Rules"]!.AsArray().Select(rule =>
+        {
+            var rate = rule!["Statement"]!["RateBasedStatement"]!;
+            return $"{Text(rule["Name"])} {rate["Limit"]} {rate["EvaluationWindowSec"]} {Text(rate["AggregateKeyType"])}";
+        });
+        Require(limits.SequenceEqual(new[] { "sign-in 100 300 IP", "api 1500 300 IP" }), "the rate limits hold");
+        var sampled = Descendants(acl).OfType<JsonObject>()
+            .Where(node => node.ContainsKey("SampledRequestsEnabled"))
+            .ToList();
+        Require(
+            sampled.Count == 3 && sampled.All(node => !node["SampledRequestsEnabled"]!.GetValue<bool>()),
+            "no request is sampled");
+        Require(!edge.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");
+        Require(edge.OfType("AWS::CertificateManager::Certificate").Count() == 1, "there is one certificate");
+    }
+
+    private static void Tables(Template main)
+    {
+        var tables = main.OfType("AWS::DynamoDB::Table").ToList();
+        Require(tables.Count == 3, "there are three tables");
+        foreach (var (id, resource) in tables)
+        {
+            var table = resource["Properties"]!;
+            Require(
+                Text(resource["DeletionPolicy"]) == "Retain"
+                    && table["DeletionProtectionEnabled"]!.GetValue<bool>()
+                    && Text(table["BillingMode"]) == "PAY_PER_REQUEST",
+                $"{id} is kept, protected and billed by request");
+        }
+
+        var recovered = tables.Where(table =>
+            table.Resource["Properties"]!["PointInTimeRecoverySpecification"]?["PointInTimeRecoveryEnabled"]
+                ?.GetValue<bool>() == true);
+        Require(recovered.Select(table => Short(table.Id)).SequenceEqual(new[] { "StorageAccountTable" }),
+            "the account table, and it alone, can be restored to a point in time");
+
+        void Table(string name, string keys, string timeToLive, params string[] indexes)
+        {
+            var table = main.Named(name)["Properties"]!;
+            Require(Schema(table, table["KeySchema"]!) == keys, $"{name} has the keys {keys}");
+            Require(
+                Text(table["TimeToLiveSpecification"]?["AttributeName"]) == timeToLive,
+                $"{name} expires items by '{timeToLive}'");
+            var found = (table["GlobalSecondaryIndexes"]?.AsArray() ?? new JsonArray()).Select(index =>
+                $"{Text(index!["IndexName"])} {Schema(table, index["KeySchema"]!)} "
+                + Text(index["Projection"]!["ProjectionType"]));
+            Require(found.Order().SequenceEqual(indexes.Order()), $"{name} has its indexes");
+        }
+
+        Table("StorageAccountTable", "pk:S sk:S", "ttl", "sweep sweep_pk:S sweep_due:N KEYS_ONLY");
+        Table(
+            "StorageOpenIddictTable", "PartitionKey:S SortKey:S", "ttl",
+            "ApplicationId-index ApplicationId:S SortKey:S ALL", "Subject-index Subject:S SearchKey:S ALL");
+        Table("StorageKeyRingTable", "id:S", "");
+    }
+
+    private static void Buckets(Template main)
+    {
+        var policies = main.OfType("AWS::S3::BucketPolicy").ToList();
+        var buckets = main.OfType("AWS::S3::Bucket").ToList();
+        Require(buckets.Count == 2, "there are two buckets");
+        foreach (var (id, resource) in buckets)
+        {
+            var block = resource["Properties"]!["PublicAccessBlockConfiguration"]?.AsObject();
+            Require(block?.Count == 4 && block.All(setting => setting.Value!.GetValue<bool>()),
+                $"{id} blocks all public access");
+            Require(
+                policies.Where(policy => Render(policy.Resource["Properties"]!["Bucket"]) == Short(id))
+                    .SelectMany(policy => Statements(policy.Resource["Properties"]!))
+                    .Any(statement => Text(statement["Effect"]) == "Deny"
+                        && Text(statement["Condition"]?["Bool"]?["aws:SecureTransport"]) == "false"),
+                $"{id} refuses plain HTTP");
+        }
+
+        var rule = main.Named("StorageBucket")["Properties"]!["LifecycleConfiguration"]!["Rules"]!.AsArray().Single()!;
+        var transition = rule["Transitions"]!.AsArray().Single()!;
+        Require(
+            Text(rule["Status"]) == "Enabled"
+                && rule["ObjectSizeGreaterThan"]!.ToJsonString() == "\"131072\""
+                && Text(transition["StorageClass"]) == "STANDARD_IA"
+                && transition["TransitionInDays"]!.ToString() == "30",
+            "objects over 128 KiB move to Infrequent Access after 30 days");
+    }
+
+    private static void Keys(Template main)
+    {
+        // A replaced hash key loses every link between a GitHub account and its account here, so neither the
+        // secret's logical ID nor how it is generated may change.
+        var hash = main.Resources["StorageGitHubHashKey0924C9AE"];
+        Require(
+            hash is not null
+                && Text(hash["DeletionPolicy"]) == "Retain"
+                && Text(hash["UpdateReplacePolicy"]) == "Retain"
+                && hash["Properties"]!["GenerateSecretString"]!.ToJsonString()
+                    == """{"ExcludePunctuation":true,"PasswordLength":32}""",
+            "the GitHub hash key is generated once and retained");
+        var client = main.Named("StorageGitHubClientSecret");
+        Require(
+            Text(client["DeletionPolicy"]) == "RetainExceptOnCreate" && Text(client["UpdateReplacePolicy"]) == "Retain",
+            "the GitHub App's client secret is retained once the stack that made it stands");
+        Require(
+            Text(main.Named("StorageSigningKey")["Properties"]!["KeySpec"]) == "RSA_2048"
+                && Text(main.Named("StorageSigningKey")["Properties"]!["KeyUsage"]) == "SIGN_VERIFY",
+            "the signing key is RSA 2048");
+        foreach (var (id, key) in main.OfType("AWS::KMS::Key"))
+        {
+            Require(Text(key["DeletionPolicy"]) == "Retain", $"{id} is kept");
+            var statement = key["Properties"]!["KeyPolicy"]!["Statement"]!.AsArray().Single()!;
+            Require(
+                Text(statement["Effect"]) == "Allow"
+                    && Text(statement["Action"]) == "kms:*"
+                    && Render(statement["Principal"]?["AWS"]) == "arn:aws:iam::AWS::AccountId:root"
+                    && statement["Condition"] is null,
+                $"{id} is governed by IAM alone");
+        }
+    }
+
+    private static void Functions(Template main)
+    {
+        var expected = new[]
+        {
+            ("Issuer", IssuerGrants, 29), ("Api", ApiGrants, 29), ("Sweeper", SweeperGrants, 300),
+        };
+        Require(main.Resources.Count(resource => Short(resource.Key).EndsWith("Function", StringComparison.Ordinal)
+            && Text(resource.Value!["Type"]) == "AWS::Lambda::Function") == expected.Length, "there are three functions");
+        foreach (var (name, grants, timeout) in expected)
+        {
+            var function = main.Named($"{name}Function")["Properties"]!;
+            Require(
+                Text(function["Runtime"]) == "provided.al2023"
+                    && function["Architectures"]!.ToJsonString() == """["arm64"]"""
+                    && function["ReservedConcurrentExecutions"]!.GetValue<int>() > 0,
+                $"{name} runs on provided.al2023 and arm64 with reserved concurrency");
+            Require(function["Timeout"]!.GetValue<int>() == timeout, $"{name} times out after {timeout} seconds");
+
+            var role = main.Named($"{name}Role")["Properties"]!;
+            Require(role["ManagedPolicyArns"] is null && role["Policies"] is null,
+                $"{name}'s role has only its default policy");
+            var statements = main.OfType("AWS::IAM::Policy")
+                .Where(policy => policy.Resource["Properties"]!["Roles"]!.AsArray()
+                    .Any(attached => Render(attached) == $"{name}Role"))
+                .SelectMany(policy => Statements(policy.Resource["Properties"]!))
+                .ToList();
+            Require(statements.All(statement =>
+                    Text(statement["Effect"]) == "Allow" && statement["NotAction"] is null
+                    && statement["NotResource"] is null),
+                $"{name}'s statements only allow what they name");
+            var found = statements.SelectMany(statement =>
+                from action in Many(statement["Action"])
+                from resource in Many(statement["Resource"])
+                select $"{Render(action)} {Render(resource)}");
+            // The expected grants name every wildcard there is: the two object prefixes.
+            Require(found.Distinct().Order().SequenceEqual(grants.Order()),
+                $"{name} has exactly its grants, and has: {string.Join(", ", found)}");
+
+            string Condition(string action, string resource) => statements
+                .Single(statement => Many(statement["Action"]).Any(a => Render(a) == action)
+                    && Many(statement["Resource"]).Any(r => Render(r) == resource))["Condition"]
+                ?.ToJsonString() ?? "";
+            if (name == "Issuer")
+            {
+                Require(Condition("kms:Sign", "StorageSigningKey").Contains("RSASSA_PKCS1_V1_5_SHA_256"),
+                    "signing is RS256 only");
+                Require(
+                    Condition("dynamodb:UpdateItem", "StorageAccountTable")
+                        == """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*","GITHUB#*"]}"""
+                        + ""","Null":{"dynamodb:LeadingKeys":"false"}}""",
+                    "the issuer reaches every item in the account and link partitions, whatever the sort key");
+            }
+            else if (name == "Sweeper")
+            {
+                Require(Condition("s3:ListBucket", "StorageBucket") == """{"StringLike":{"s3:prefix":["a/*","t/*"]}}""",
+                    "listing is held to the account prefixes");
+            }
+        }
+
+        string Environment(string name) =>
+            main.Named($"{name}Function")["Properties"]!["Environment"]!.ToJsonString();
+        Require(Environment("Api") == Environment("Sweeper"), "the sweep is given what the API is given");
+
+        var rule = main.Single("AWS::Events::Rule");
+        var target = rule["Targets"]!.AsArray().Single()!;
+        Require(
+            Text(rule["ScheduleExpression"]) == "rate(1 hour)"
+                && Render(target["Arn"]) == "SweeperFunction"
+                && Text(target["Input"]) == """{"source":"chord.sweep"}""",
+            "the sweep is hourly");
+
+        var served = main.OfType("AWS::ApiGatewayV2::Integration")
+            .Select(integration => Render(integration.Resource["Properties"]!["IntegrationUri"]));
+        Require(served.Order().SequenceEqual(new[] { "ApiFunction", "IssuerFunction" }),
+            "the HTTP APIs reach the issuer and the API alone");
+    }
+
+    private static void Apis(Template main, string issuer)
+    {
+        var authorizer = main.Single("AWS::ApiGatewayV2::Authorizer");
+        Require(
+            Text(authorizer["AuthorizerType"]) == "JWT"
+                && Text(authorizer["JwtConfiguration"]!["Issuer"]) == issuer
+                && authorizer["JwtConfiguration"]!["Audience"]!.ToJsonString() == $"""["{MainStack.Audience}"]""",
+            "the authorizer takes the issuer's tokens for this API");
+
+        var routes = main.OfType("AWS::ApiGatewayV2::Route").Select(route => route.Resource["Properties"]!).ToList();
+        var sync = routes.Where(route => Render(route["ApiId"]) == "SyncHttpApi").ToList();
+        Require(
+            sync.Count > 0 && sync.All(route =>
+                Text(route["RouteKey"]).Contains(" /v1/")
+                && Text(route["AuthorizationType"]) == "JWT"
+                && route["AuthorizationScopes"]?.ToJsonString() == $"""["{MainStack.Scope}"]"""),
+            "every sync route is under /v1/ and needs a token with the scope");
+        Require(
+            routes.Except(sync).All(route => !Text(route["RouteKey"]).Contains(" /v1")),
+            "no other API routes /v1");
+
+        var stages = main.OfType("AWS::ApiGatewayV2::Stage").Select(stage => stage.Resource["Properties"]!).ToList();
+        Require(
+            stages.Count == 2 && stages.All(stage =>
+                Text(stage["DefaultRouteSettings"]?["ThrottlingRateLimit"]) == "1000"
+                && Text(stage["DefaultRouteSettings"]?["ThrottlingBurstLimit"]) == "2000"
+                && stage["AccessLogSettings"] is null),
+            "both stages are throttled at 1,000 a second with a burst of 2,000 and keep no access log");
+    }
+
+    private static void Distribution(Template main)
+    {
+        var config = main.Single("AWS::CloudFront::Distribution")["DistributionConfig"]!;
+        Require(config["Logging"] is null, "the distribution keeps no access log");
+        Require(config["CustomErrorResponses"] is null, "no error response is replaced");
+        Require(config["WebACLId"] is not null, "the distribution is behind the web ACL");
+
+        var origins = config["Origins"]!.AsArray().ToDictionary(origin => Text(origin!["Id"]), origin => origin!);
+        JsonNode Origin(JsonNode behaviour) => origins[Text(behaviour["TargetOriginId"])];
+
+        var behaviours = config["CacheBehaviors"]!.AsArray()
+            .ToDictionary(behaviour => Text(behaviour!["PathPattern"]), behaviour => behaviour!);
+        var apis = new[] { "/connect/*", "/.well-known/*", "/auth/*", "/v1/*" };
+        Require(behaviours.Keys.Order().SequenceEqual(apis.Append("/icon.svg").Order()), "the paths are routed");
+        foreach (var path in apis)
+        {
+            var origin = Origin(behaviours[path]);
+            var api = path == "/v1/*" ? "SyncHttpApi" : "IssuerHttpApi";
+            var header = origin["OriginCustomHeaders"]!.AsArray().Single()!;
+            Require(
+                Render(origin["DomainName"]).StartsWith($"{api}.execute-api.", StringComparison.Ordinal)
+                    && Text(header["HeaderName"]) == MainStack.OriginSecretHeader
+                    && Render(header["HeaderValue"]).StartsWith("{{resolve:secretsmanager:", StringComparison.Ordinal),
+                $"{path} goes to {api} with the origin secret");
+            // The managed policies CachingDisabled and AllViewerExceptHostHeader.
+            Require(
+                Text(behaviours[path]["CachePolicyId"]) == "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"
+                    && Text(behaviours[path]["OriginRequestPolicyId"]) == "b689b0a8-53d0-40ab-baf2-68738e2966ac",
+                $"{path} is not cached and is forwarded whole but for the host");
+            Require(
+                behaviours[path]["FunctionAssociations"] is null && !behaviours[path]["Compress"]!.GetValue<bool>(),
+                $"{path} answers as its API does");
+        }
+
+        var pages = config["DefaultCacheBehavior"]!;
+        Require(Origin(pages)["OriginAccessControlId"] is not null, "the pages come from their bucket");
+        var functions = pages["FunctionAssociations"]!.AsArray()
+            .Select(function => $"{Text(function!["EventType"])} {Render(function["FunctionARN"])}");
+        Require(
+            functions.Order().SequenceEqual(
+                new[] { "viewer-request WebPageRequest", "viewer-response WebPageResponse" }),
+            "the pages have their functions");
+        Require(behaviours["/icon.svg"]["FunctionAssociations"] is null, "the icon is served as it is");
+
+        void ContentSecurityPolicy(JsonNode behaviour, string name, string expected)
+        {
+            var policy = main.Named(name)["Properties"]!["ResponseHeadersPolicyConfig"]!["SecurityHeadersConfig"]!;
+            Require(
+                Render(behaviour["ResponseHeadersPolicyId"]) == name
+                    && Text(policy["ContentSecurityPolicy"]!["ContentSecurityPolicy"]) == expected,
+                $"{name} sends the content security policy {expected}");
+        }
+
+        // Spelled out here, so that a change to a policy is made twice.
+        ContentSecurityPolicy(pages, "WebPagesHeaders",
+            "default-src 'none'; style-src 'self'; img-src 'self'; "
+            + "form-action 'self' https://github.com http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'");
+        ContentSecurityPolicy(behaviours["/icon.svg"], "WebIconHeaders",
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
+    }
+
+    private static void Records(Template main, string name)
+    {
+        var records = main.OfType("AWS::Route53::RecordSet").Select(record => record.Resource["Properties"]!).ToList();
+        Require(
+            records.Select(record => Text(record["Type"])).Order().SequenceEqual(new[] { "A", "AAAA" })
+                && records.All(record =>
+                    Text(record["Name"]) == name
+                    && Render(record["AliasTarget"]?["DNSName"]) == "WebDistribution"),
+            "the domain has an A and an AAAA record for the distribution");
+    }
+
+    private static void Require(bool holds, string what)
+    {
+        if (!holds)
+        {
+            throw new InvalidOperationException($"Check failed: {what}.");
+        }
+    }
+
+    private static string[] Grants(params (string Actions, string Resource)[] grants) =>
+        grants.SelectMany(grant => grant.Actions.Split(' ').Select(action => $"{action} {grant.Resource}")).ToArray();
+
+    private static string Text(JsonNode? node) => node?.ToString() ?? "";
+
+    /// <summary>A value with each reference replaced by the logical ID it names, without CDK's hash.</summary>
+    private static string Render(JsonNode? node) => node switch
+    {
+        JsonObject o when o["Ref"] is { } name => Short(Text(name)),
+        JsonObject o when o["Fn::GetAtt"] is JsonArray attribute => Short(Text(attribute[0])),
+        JsonObject o when o["Fn::Join"] is JsonArray join =>
+            string.Join(Text(join[0]), join[1]!.AsArray().Select(Render)),
+        _ => Text(node),
+    };
+
+    private static string Short(string logicalId) => Hash().Replace(logicalId, "");
+
+    private static string Schema(JsonNode table, JsonNode keys) => string.Join(' ', keys.AsArray().Select(key =>
+    {
+        var name = Text(key!["AttributeName"]);
+        var type = table["AttributeDefinitions"]!.AsArray()
+            .Single(attribute => Text(attribute!["AttributeName"]) == name)!["AttributeType"];
+        return $"{name}:{Text(type)}";
+    }));
+
+    private static IEnumerable<JsonNode> Statements(JsonNode properties) =>
+        properties["PolicyDocument"]!["Statement"]!.AsArray().Select(statement => statement!);
+
+    private static IEnumerable<JsonNode?> Many(JsonNode? node) => node is JsonArray many ? many : new[] { node };
+
+    private static IEnumerable<JsonNode> Descendants(JsonNode node)
+    {
+        var children = node switch
+        {
+            JsonObject o => o.Select(child => child.Value),
+            JsonArray a => a,
+            _ => Enumerable.Empty<JsonNode?>(),
+        };
+        return children.OfType<JsonNode>().SelectMany(Descendants).Prepend(node);
+    }
+
+    [GeneratedRegex("[0-9A-F]{8}$")]
+    private static partial Regex Hash();
+
+    private sealed record Template(JsonObject Resources)
+    {
+        public IEnumerable<(string Id, JsonNode Resource)> OfType(string type) => Resources
+            .Where(resource => Text(resource.Value!["Type"]) == type)
+            .Select(resource => (resource.Key, resource.Value!));
+
+        public JsonNode Single(string type) => OfType(type).Single().Resource["Properties"]!;
+
+        public JsonNode Named(string name) =>
+            Resources.Single(resource => Short(resource.Key) == name).Value!;
+    }
+}
