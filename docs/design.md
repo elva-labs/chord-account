@@ -781,7 +781,7 @@ The four items both functions read are fixed attribute by attribute, since each 
 | `removed_at` | N | |
 | `ttl` | N | `removed_at` plus 31 days, a day longer than a refresh token lives, so no token of the device outlives the mark |
 
-An account is created by the issuer in one `TransactWriteItems`: a put of `LINK` on the condition `attribute_not_exists(pk)`, and a put of `META` with the values above. When the condition fails, another sign-in for the same GitHub account got there first; the issuer reads `LINK` and uses that account. The link and the account therefore exist together or not at all, and one GitHub account never gets two.
+An account is created by the issuer in one `TransactWriteItems`: a put of `LINK` on the condition `attribute_not_exists(pk)`, and a put of `META` with `created`, `github_hash`, every number the API writes at 0, `schemas` and `settings` empty, `sweep_pk = SWEEP` and `sweep_due` a day after creation. The terms are written after it, in the update above. When the condition fails, another sign-in for the same GitHub account got there first; the issuer reads `LINK` and uses that account. The link and the account therefore exist together or not at all, and one GitHub account never gets two.
 
 DynamoDB removes an expired item some time after its `ttl`, up to a few days. Nothing relies on the removal: every read of a `REVOKED`, `PAIRING`, `HIST` or `RATE` item ignores one whose `ttl` has passed, and a `REVOKED` item read late only refuses a token that has expired anyway.
 
