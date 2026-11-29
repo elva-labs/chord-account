@@ -1,0 +1,227 @@
+using Amazon.CDK;
+using Amazon.CDK.AWS.Apigatewayv2;
+using Amazon.CDK.AWS.Events;
+using Amazon.CDK.AWS.Events.Targets;
+using Amazon.CDK.AwsApigatewayv2Authorizers;
+using Amazon.CDK.AwsApigatewayv2Integrations;
+using Constructs;
+using HttpMethod = Amazon.CDK.AWS.Apigatewayv2.HttpMethod;
+
+namespace Chord.Account.Infra;
+
+/// <summary>The issuer, the sync API, their storage, the pages and what puts them under one domain.</summary>
+internal sealed class MainStack : Stack
+{
+    public const string OriginSecretHeader = "x-chord-origin-secret";
+    public const string Audience = "chord-account-api";
+    public const string Scope = "chord.sync";
+
+    /// <summary>
+    /// The limits of an account and the Chord that may sync, given to the API as environment variables.
+    /// </summary>
+    private static readonly Dictionary<string, long> Limits = new()
+    {
+        ["CHORD_LIMIT_RECORDS"] = 1_000_000,
+        ["CHORD_LIMIT_RECORD_BYTES"] = 256L * 1024,
+        ["CHORD_LIMIT_TOTAL_RECORD_BYTES"] = 4L * 1024 * 1024 * 1024,
+        ["CHORD_LIMIT_STORAGE_BYTES"] = 1024L * 1024 * 1024,
+        ["CHORD_LIMIT_SEGMENT_BYTES"] = 16L * 1024 * 1024,
+        ["CHORD_LIMIT_ASSETS"] = 32,
+        ["CHORD_LIMIT_ASSET_BYTES"] = 8L * 1024 * 1024,
+        ["CHORD_LIMIT_TOTAL_ASSET_BYTES"] = 256L * 1024 * 1024,
+        ["CHORD_LIMIT_DEVICES"] = 20,
+        ["CHORD_LIMIT_WRITES_PER_HOUR"] = 1_200,
+        ["CHORD_LIMIT_SEGMENTS_PER_HOUR"] = 240,
+        ["CHORD_LIMIT_PAIRINGS_PER_HOUR"] = 5,
+    };
+
+    public MainStack(Construct scope, string id, Settings settings, IStackProps props)
+        : base(scope, id, props)
+    {
+        var storage = new Storage(this, "Storage");
+        // The value of the `iss` claim, which the authorizer compares as it stands.
+        var issuerUrl = $"https://{settings.Domain}/";
+        // Resolved by CloudFormation, so the value is in no template.
+        var originSecret = storage.OriginSecret.SecretValue.UnsafeUnwrap();
+
+        var issuer = Issuer(settings, storage, issuerUrl, originSecret);
+        var api = SyncApi(settings, storage, originSecret);
+
+        var issuerHttp = NewHttpApi("IssuerHttpApi", "Chord account: the issuer");
+        issuerHttp.AddRoutes(new AddRoutesOptions
+        {
+            Path = "/{proxy+}",
+            Methods = new[] { HttpMethod.ANY },
+            Integration = new HttpLambdaIntegration("Issuer", issuer.Function),
+        });
+
+        var syncHttp = NewHttpApi("SyncHttpApi", "Chord account: the sync API");
+        syncHttp.AddRoutes(new AddRoutesOptions
+        {
+            Path = "/v1/{proxy+}",
+            Methods = new[] { HttpMethod.ANY },
+            Integration = new HttpLambdaIntegration("Sync", api.Function),
+            Authorizer = new HttpJwtAuthorizer("Tokens", issuerUrl, new HttpJwtAuthorizerProps
+            {
+                JwtAudience = new[] { Audience },
+            }),
+            AuthorizationScopes = new[] { Scope },
+        });
+
+        _ = new Rule(this, "Sweep", new RuleProps
+        {
+            Description = "Chord account: runs the sync API's sweep",
+            Schedule = Schedule.Rate(Duration.Hours(1)),
+            Targets = new IRuleTarget[]
+            {
+                new LambdaFunction(api.Function, new LambdaFunctionProps
+                {
+                    Event = RuleTargetInput.FromObject(new Dictionary<string, object>
+                    {
+                        ["source"] = "chord.sweep",
+                    }),
+                }),
+            },
+        });
+    }
+
+    private ServiceFunction Issuer(Settings settings, Storage storage, string issuerUrl, string originSecret)
+    {
+        var issuer = new ServiceFunction(this, "Issuer", new ServiceFunctionProps(
+            "Chord account: the issuer",
+            CodePath(settings, "issuer"),
+            MemorySize: 1024,
+            Timeout: Duration.Seconds(29),
+            ReservedConcurrency: 20,
+            new Dictionary<string, string>
+            {
+                ["CHORD_ISSUER"] = issuerUrl,
+                ["CHORD_ORIGIN_SECRET"] = originSecret,
+                ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
+                ["CHORD_OPENIDDICT_TABLE"] = storage.OpenIddictTable.TableName,
+                ["CHORD_KEY_RING_TABLE"] = storage.KeyRingTable.TableName,
+                ["CHORD_KEY_RING_KEY_ARN"] = storage.KeyRingKey.KeyArn,
+                ["CHORD_SIGNING_KEY_ARN"] = storage.SigningKey.KeyArn,
+                ["CHORD_GITHUB_CLIENT_ID"] = settings.GitHubClientId,
+                ["CHORD_GITHUB_CLIENT_SECRET_ARN"] = storage.GitHubClientSecret.Ref,
+                ["CHORD_GITHUB_HASH_KEY_ARN"] = storage.GitHubHashKey.SecretArn,
+            }));
+
+        // Reads LINK, META and REVOKED, creates an account in a transaction of two puts, and updates META.
+        issuer.Allow(
+            new[] { "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem" },
+            new[] { storage.AccountTable.TableArn },
+            new Dictionary<string, object>
+            {
+                ["ForAllValues:StringLike"] = new Dictionary<string, object>
+                {
+                    ["dynamodb:LeadingKeys"] = new[] { "ACCOUNT#*", "GITHUB#*" },
+                },
+            });
+        // What the OpenIddict stores call. The package describes the table when it starts.
+        issuer.Allow(
+            new[]
+            {
+                "dynamodb:BatchGetItem", "dynamodb:BatchWriteItem", "dynamodb:DeleteItem",
+                "dynamodb:DescribeTable", "dynamodb:DescribeTimeToLive", "dynamodb:GetItem", "dynamodb:PutItem",
+                "dynamodb:Query", "dynamodb:Scan", "dynamodb:UpdateItem",
+            },
+            new[] { storage.OpenIddictTable.TableArn });
+        issuer.Allow(
+            new[] { "dynamodb:Query" },
+            new[]
+            {
+                $"{storage.OpenIddictTable.TableArn}/index/ApplicationId-index",
+                $"{storage.OpenIddictTable.TableArn}/index/Subject-index",
+            });
+        issuer.Allow(
+            new[] { "dynamodb:PutItem", "dynamodb:Scan" },
+            new[] { storage.KeyRingTable.TableArn });
+        issuer.Allow(new[] { "kms:GetPublicKey" }, new[] { storage.SigningKey.KeyArn });
+        issuer.Allow(
+            new[] { "kms:Sign" },
+            new[] { storage.SigningKey.KeyArn },
+            new Dictionary<string, object>
+            {
+                ["StringEquals"] = new Dictionary<string, object>
+                {
+                    ["kms:SigningAlgorithm"] = "RSASSA_PKCS1_V1_5_SHA_256",
+                },
+            });
+        issuer.Allow(new[] { "kms:Decrypt", "kms:Encrypt" }, new[] { storage.KeyRingKey.KeyArn });
+        issuer.Allow(
+            new[] { "secretsmanager:GetSecretValue" },
+            new[] { storage.GitHubHashKey.SecretArn, storage.GitHubClientSecret.Ref });
+
+        return issuer;
+    }
+
+    private ServiceFunction SyncApi(Settings settings, Storage storage, string originSecret)
+    {
+        var environment = new Dictionary<string, string>
+        {
+            ["CHORD_ORIGIN_SECRET"] = originSecret,
+            ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
+            ["CHORD_BUCKET"] = storage.Bucket.BucketName,
+            ["CHORD_MIN_VERSION"] = settings.MinChordVersion,
+        };
+        foreach (var (name, value) in Limits)
+        {
+            environment[name] = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        // The timeout is the sweep's: API Gateway gives up on a request after 30 seconds.
+        var api = new ServiceFunction(this, "Api", new ServiceFunctionProps(
+            "Chord account: the sync API and its sweep",
+            CodePath(settings, "api"),
+            MemorySize: 512,
+            Timeout: Duration.Minutes(5),
+            ReservedConcurrency: 50,
+            environment));
+
+        api.Allow(
+            new[]
+            {
+                "dynamodb:BatchGetItem", "dynamodb:BatchWriteItem", "dynamodb:ConditionCheckItem",
+                "dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query",
+                "dynamodb:UpdateItem",
+            },
+            new[] { storage.AccountTable.TableArn });
+        api.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
+        // A presigned URL can do what its signer can.
+        api.Allow(
+            new[] { "s3:DeleteObject", "s3:GetObject", "s3:PutObject" },
+            new[] { storage.Bucket.ArnForObjects("a/*"), storage.Bucket.ArnForObjects("t/*") });
+        // The sweep lists what an account left in the bucket.
+        api.Allow(
+            new[] { "s3:ListBucket" },
+            new[] { storage.Bucket.BucketArn },
+            new Dictionary<string, object>
+            {
+                ["StringLike"] = new Dictionary<string, object> { ["s3:prefix"] = new[] { "a/*", "t/*" } },
+            });
+
+        return api;
+    }
+
+    private static string CodePath(Settings settings, string name) =>
+        settings.IsPlaceholder ? "placeholder" : $"../out/{name}";
+
+    private HttpApi NewHttpApi(string id, string description)
+    {
+        var api = new HttpApi(this, id, new HttpApiProps
+        {
+            ApiName = $"{StackName}-{id}",
+            Description = description,
+            CreateDefaultStage = false,
+        });
+        // No access log: it would keep IP addresses.
+        api.AddStage("Stage", new HttpStageOptions
+        {
+            StageName = "$default",
+            AutoDeploy = true,
+            Throttle = new ThrottleSettings { BurstLimit = 2000, RateLimit = 1000 },
+        });
+        return api;
+    }
+}
