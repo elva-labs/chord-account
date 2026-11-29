@@ -1,12 +1,12 @@
 # Deploying
 
-The Deploy workflow is the only way this service is deployed. It runs when CI has passed on `main`, and when started by hand from the Actions tab. Until the three required variables below are set, every job in it is skipped and the run succeeds without touching AWS.
+The Deploy workflow is the only way this service is deployed. It runs when CI has passed on `main`, and when started by hand from the Actions tab. Until `AWS_DEPLOY_ROLE_ARN`, `AWS_ACCOUNT_ID` and `ACCOUNT_DOMAIN` are set, every job in it is skipped and the run succeeds without touching AWS. A run that deploys also needs `GH_APP_CLIENT_ID`.
 
 A run builds the sync API as a static musl binary and the issuer with Native AOT, both on an arm64 runner, then deploys the edge stack and the main stack with the CDK. The design's deployment section says what each stack holds.
 
 ## What the AWS account needs
 
-- **A public Route 53 hosted zone** for the domain the service runs on, or for a domain it is under. The main stack adds the domain's records to it, and the edge stack validates the certificate through it.
+- **A public Route 53 hosted zone** for the domain the service runs on, or for a domain it is under. The main stack adds the domain's records to it, and the edge stack validates the certificate through it. It must hold no A or AAAA record for the domain already, or the first deploy fails.
 - **The GitHub OIDC provider**, `token.actions.githubusercontent.com`, with the audience `sts.amazonaws.com`.
 - **A deploy role** that the provider can assume, described below.
 - **The CDK bootstrap**, in both `us-east-1` and `eu-north-1`. The workflow does this when started by hand with the bootstrap option ticked.
@@ -69,7 +69,7 @@ Repository variables, set under Settings, Secrets and variables, Actions, on the
 | `AWS_ACCOUNT_ID` | yes | The 12-digit AWS account id. |
 | `ACCOUNT_DOMAIN` | yes | The domain the service runs on, such as `account.example.com`. |
 | `ACCOUNT_HOSTED_ZONE` | no | The hosted zone's name, when it is a parent of the domain. It defaults to the domain. |
-| `GH_APP_CLIENT_ID` | no | The GitHub App's client id. Sign-in with GitHub needs it. |
+| `GH_APP_CLIENT_ID` | yes | The GitHub App's client id. The CDK app refuses a domain without it. |
 
 One secret, on the `prod` environment:
 
@@ -91,13 +91,41 @@ Sign-in uses a GitHub App with no permissions. Its callback URL is `https://<dom
 4. Detach `AdministratorAccess` from the deploy role.
 5. Confirm that `https://<domain>/.well-known/openid-configuration` answers.
 
-API Gateway reads the issuer's discovery document when it creates the sync API's authorizer, so on the first deploy the issuer has to serve it as soon as the distribution and the DNS records exist, before the GitHub App's client secret has been written.
+A deployment that is to serve needs an issuer that serves its discovery document and signing keys and that refuses a request without the origin secret. The sync API's authorizer fetches the signing keys when it authorizes a request and caches them for up to two hours, so every request under `/v1/` is answered 401 until the issuer serves them at the domain.
 
 Every later push to `main` that passes CI deploys.
 
+## Changing the domain
+
+Set `ACCOUNT_DOMAIN`, and `ACCOUNT_HOSTED_ZONE` if the zone changes, change the GitHub App's callback URL, and run the workflow. The issuer's URL changes with the domain. The edge stack makes a new certificate before the main stack moves the distribution to it, so removing the old certificate may fail while the distribution still uses it. The main stack reads the certificate's ARN and the web ACL's through weak references, when it is itself updated. Afterwards, delete any certificate for the old domain left in `us-east-1`.
+
+## The origin secret
+
+Its value is in no template, but anyone who can read a function's configuration (`lambda:GetFunctionConfiguration`) or the distribution's (`cloudfront:GetDistributionConfig`) sees it. To rotate it, replace the secret in the CDK app, for instance by giving it a new construct id, and deploy, which updates the functions and the distribution together. Requests may be refused while that deploy runs. Writing a new value into the existing secret is not a rotation: CloudFormation reads the value only when it creates or updates a resource that holds it, so the two sides could come to differ.
+
+## What outlives the stack
+
+The tables, the bucket for transcripts and assets, the KMS keys, the GitHub hash key and the client secret are retained when the main stack is deleted. The account table also has point-in-time recovery: it can be restored, as a new table, to any moment in the last 35 days, and deleted items stay in that history for as long. A re-created stack makes new, empty ones, without any existing account, unless the retained resources are imported into it, as `cdk import` does.
+
+The client secret has a fixed name, so creating the stack again fails while a secret of that name exists. If it is scheduled for deletion, restore it first:
+
+```sh
+aws secretsmanager restore-secret --region eu-north-1 --secret-id chord-account/github-app-client-secret
+```
+
+Then either import it into the stack with CloudFormation's resource import, identified by its ARN, or delete it and run the workflow, which writes the value from the `prod` environment into the new secret:
+
+```sh
+aws secretsmanager delete-secret --region eu-north-1 --secret-id chord-account/github-app-client-secret --force-delete-without-recovery
+```
+
+## Idle cost
+
+AWS WAF charges $5.00 a month for the web ACL and $1.00 a month for each of its two rules, and $0.60 per million requests. From 1 February 2027 its pricing model changes to about $7.30 a month for a protected resource, with web ACLs and rules free. The two KMS keys and three secrets add a few dollars a month.
+
 ## What the functions are given
 
-The functions take their settings from environment variables. The issuer and the sync API each run behind an HTTP API on the `$default` stage. CloudFront adds the header `x-chord-origin-secret` to every request it sends to either API, and a function refuses an HTTP request whose header differs from `CHORD_ORIGIN_SECRET`.
+The functions take their settings from environment variables. The issuer and the sync API each run behind an HTTP API on the `$default` stage. CloudFront adds the header `x-chord-origin-secret` to every request it sends to either API, and the function behind it has to refuse an HTTP request whose header differs from `CHORD_ORIGIN_SECRET`.
 
 ### The issuer
 
@@ -110,7 +138,7 @@ The functions take their settings from environment variables. The issuer and the
 | `CHORD_KEY_RING_TABLE` | The name of the Data Protection key ring's table, keyed by the string `id`. |
 | `CHORD_KEY_RING_KEY_ARN` | The KMS key that wraps the key ring. |
 | `CHORD_SIGNING_KEY_ARN` | The RSA 2048 KMS key that signs tokens. |
-| `CHORD_GITHUB_CLIENT_ID` | The GitHub App's client id. Empty when `GH_APP_CLIENT_ID` is not set. |
+| `CHORD_GITHUB_CLIENT_ID` | The GitHub App's client id. |
 | `CHORD_GITHUB_CLIENT_SECRET_ARN` | The secret holding the GitHub App's client secret. It has no value until the workflow writes one. |
 | `CHORD_GITHUB_HASH_KEY_ARN` | The secret holding the GitHub hash key: 32 letters and digits, whose ASCII bytes are the HMAC key. |
 
@@ -118,7 +146,7 @@ Its role allows:
 
 | Actions | On |
 | --- | --- |
-| `dynamodb:GetItem`, `PutItem`, `UpdateItem` | The account table, items whose `pk` begins `ACCOUNT#` or `GITHUB#`. |
+| `dynamodb:GetItem`, `PutItem`, `UpdateItem` | The account table: every item in the partitions whose `pk` begins `ACCOUNT#` or `GITHUB#`, whatever its sort key. |
 | `dynamodb:BatchGetItem`, `BatchWriteItem`, `DeleteItem`, `DescribeTable`, `DescribeTimeToLive`, `GetItem`, `PutItem`, `Query`, `Scan`, `UpdateItem` | The OpenIddict table. |
 | `dynamodb:Query` | The OpenIddict table's two indexes. |
 | `dynamodb:PutItem`, `Scan` | The key ring's table. |
@@ -160,7 +188,7 @@ The sync API's role allows:
 | `s3:DeleteObject`, `GetObject`, `PutObject` | Objects under `t/` and `a/`. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
 
-It has 512 MB, a 29 second timeout and a reserved concurrency of 50. It cannot list the bucket, so S3 answers its `HeadObject` for a missing object with 403 rather than 404.
+It has 512 MB, a 29 second timeout and a reserved concurrency of 50. It reads an uploaded object's size and checksum with `HeadObject` and `ChecksumMode=ENABLED`, which needs `s3:GetObject` alone; it is not allowed `GetObjectAttributes`. It cannot list the bucket, so S3 answers its `HeadObject` for a missing object with 403 rather than 404.
 
 The sweep's role allows:
 
