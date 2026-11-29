@@ -48,9 +48,9 @@ internal sealed class SecretsManagerSecrets(IssuerSettings settings, Lazy<IAmazo
 
         // 32 letters and digits, whose ASCII bytes are the key.
         var value = await ReadAsync(settings.GitHubHashKeyArn, cancellationToken);
-        if (value.Length != 32 || !Ascii.IsValid(value))
+        if (value.Length != 32 || !value.All(char.IsAsciiLetterOrDigit))
         {
-            throw new InvalidOperationException("The GitHub hash key is 32 ASCII characters.");
+            throw new InvalidOperationException("The GitHub hash key is 32 letters and digits.");
         }
 
         return _hashKey = Encoding.ASCII.GetBytes(value);
