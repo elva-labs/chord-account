@@ -1,0 +1,782 @@
+//! The API against DynamoDB Local, driven with HTTP API events. Each test
+//! makes a table of its own. The tests do nothing when
+//! `AWS_ENDPOINT_URL_DYNAMODB` is unset.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use aws_sdk_dynamodb::types::{
+    AttributeDefinition, AttributeValue, BillingMode, GlobalSecondaryIndex, KeySchemaElement,
+    KeyType, Projection, ProjectionType, ScalarAttributeType,
+};
+use chord_account_api::{App, Clock, Config, handle};
+use chord_account_wire::{
+    AccountKeys, AnswerPairing, Bytes, Change, Changes, CreateKeys, DeviceCertificate, DeviceList,
+    ErrorBody, ErrorCode, FinishPairing, HistoryList, Id, Key, Keyring, Pairing, PairingList,
+    PairingOutcome, PairingState, Platform, PutRecord, RecordPage, RegisterDevice, RotateKeys,
+    RotationStatement, SealedAccountKey, SealedKeyFor, Signature, StartPairing, WriteResult,
+};
+use ed25519_dalek::{Signer, SigningKey};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+const NOW: u64 = 1_800_000_000;
+const SECRET: &str = "the-origin-secret";
+const VERSION: &str = "1.4.0";
+
+static TABLES: AtomicU32 = AtomicU32::new(0);
+
+/// An account on a table of its own, with the account's signing key.
+struct Account {
+    app: App,
+    id: Id,
+    aspk: SigningKey,
+}
+
+/// A response's status and its JSON body, `null` when it has none.
+struct Answer {
+    status: u16,
+    body: Value,
+}
+
+impl Answer {
+    fn ok<T: DeserializeOwned>(self, status: u16) -> T {
+        assert_eq!(self.status, status, "{}", self.body);
+        serde_json::from_value(self.body).expect("the body is the endpoint's type")
+    }
+
+    fn error(self, status: u16, code: ErrorCode) -> ErrorBody {
+        assert_eq!(self.status, status, "{}", self.body);
+        let body: ErrorBody = serde_json::from_value(self.body).expect("an error body");
+        assert_eq!(body.error, code, "{}", body.message);
+        body
+    }
+}
+
+/// A new account, or `None` when there is no DynamoDB Local to test against.
+async fn account(limits: &[(&str, &str)]) -> Option<Account> {
+    if std::env::var_os("AWS_ENDPOINT_URL_DYNAMODB").is_none() {
+        eprintln!("AWS_ENDPOINT_URL_DYNAMODB is unset; skipping");
+        return None;
+    }
+    let sdk = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+    let db = aws_sdk_dynamodb::Client::new(&sdk);
+    let table = format!(
+        "chord-api-test-{}-{}",
+        std::process::id(),
+        TABLES.fetch_add(1, Ordering::SeqCst)
+    );
+    create_table(&db, &table).await;
+
+    let mut env: HashMap<String, String> = limits
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    env.insert("CHORD_ACCOUNT_TABLE".into(), table.clone());
+    env.insert("CHORD_ORIGIN_SECRET".into(), SECRET.into());
+    env.insert("CHORD_MIN_VERSION".into(), "1.0.0".into());
+    let config = Config::from_lookup(|name| env.get(name).cloned()).expect("the config reads");
+
+    let id = Id::from([0xA0; 16]);
+    // The `META` item as the issuer writes it when it creates an account.
+    let number = |value: u64| AttributeValue::N(value.to_string());
+    db.put_item()
+        .table_name(&table)
+        .item("pk", AttributeValue::S(format!("ACCOUNT#{id}")))
+        .item("sk", AttributeValue::S("META".into()))
+        .item("created", number(NOW - 3600))
+        .item("github_hash", AttributeValue::S("hash".into()))
+        .item("signed_out_at", number(0))
+        .item("feed", number(0))
+        .item("feed_floor", number(0))
+        .item("devices_version", number(0))
+        .item("records", number(0))
+        .item("record_bytes", number(0))
+        .item("transcript_bytes", number(0))
+        .item("assets", number(0))
+        .item("asset_bytes", number(0))
+        .item("devices", number(0))
+        .item("schemas", AttributeValue::M(HashMap::new()))
+        .item("settings", AttributeValue::M(HashMap::new()))
+        .item("sweep_pk", AttributeValue::S("SWEEP".into()))
+        .item("sweep_due", number(NOW - 3600 + 86_400))
+        .send()
+        .await
+        .expect("the META item is written");
+
+    Some(Account {
+        app: App {
+            db,
+            config,
+            clock: Clock::fixed(NOW),
+        },
+        id,
+        aspk: SigningKey::from_bytes(&[7; 32]),
+    })
+}
+
+async fn create_table(db: &aws_sdk_dynamodb::Client, table: &str) {
+    let attribute = |name: &str, kind| {
+        AttributeDefinition::builder()
+            .attribute_name(name)
+            .attribute_type(kind)
+            .build()
+            .unwrap()
+    };
+    let key = |name: &str, kind| {
+        KeySchemaElement::builder()
+            .attribute_name(name)
+            .key_type(kind)
+            .build()
+            .unwrap()
+    };
+    db.create_table()
+        .table_name(table)
+        .billing_mode(BillingMode::PayPerRequest)
+        .attribute_definitions(attribute("pk", ScalarAttributeType::S))
+        .attribute_definitions(attribute("sk", ScalarAttributeType::S))
+        .attribute_definitions(attribute("sweep_pk", ScalarAttributeType::S))
+        .attribute_definitions(attribute("sweep_due", ScalarAttributeType::N))
+        .key_schema(key("pk", KeyType::Hash))
+        .key_schema(key("sk", KeyType::Range))
+        .global_secondary_indexes(
+            GlobalSecondaryIndex::builder()
+                .index_name("sweep")
+                .key_schema(key("sweep_pk", KeyType::Hash))
+                .key_schema(key("sweep_due", KeyType::Range))
+                .projection(
+                    Projection::builder()
+                        .projection_type(ProjectionType::KeysOnly)
+                        .build(),
+                )
+                .build()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .expect("the table is created");
+}
+
+impl Account {
+    /// Sends a request as `device`. The path may carry a query.
+    async fn call(&self, device: Id, method: &str, path: &str, body: Option<Value>) -> Answer {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let query: HashMap<&str, &str> = query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .collect();
+        let event = json!({
+            "version": "2.0",
+            "rawPath": path,
+            "headers": {
+                "x-chord-origin-secret": SECRET,
+                "chord-version": VERSION,
+                "content-type": "application/json",
+            },
+            "queryStringParameters": query,
+            "requestContext": {
+                "http": {"method": method},
+                "authorizer": {"jwt": {"claims": {
+                    "sub": self.id.to_string(),
+                    "did": device.to_string(),
+                    "auth_time": NOW.to_string(),
+                }}},
+            },
+            "body": body.map(|body| body.to_string()),
+            "isBase64Encoded": false,
+        });
+        let response = handle(&self.app, event).await;
+        let status = response["statusCode"].as_u64().expect("a status") as u16;
+        let body = response["body"].as_str().expect("a body");
+        Answer {
+            status,
+            body: if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_str(body).expect("the body is JSON")
+            },
+        }
+    }
+
+    async fn get(&self, device: Id, path: &str) -> Answer {
+        self.call(device, "GET", path, None).await
+    }
+
+    async fn send(
+        &self,
+        device: Id,
+        method: &str,
+        path: &str,
+        body: impl serde::Serialize,
+    ) -> Answer {
+        let body = serde_json::to_value(body).unwrap();
+        self.call(device, method, path, Some(body)).await
+    }
+
+    fn certificate(&self, signer: &SigningKey, device: Id) -> DeviceCertificate {
+        let mut certificate = DeviceCertificate {
+            account_id: self.id,
+            device_id: device,
+            dsk: device_key(device, 1),
+            dxk: device_key(device, 2),
+            created: self.app.clock.now(),
+            signature: Signature::from([0; 64]),
+        };
+        certificate.signature =
+            Signature::from(signer.sign(&certificate.signing_bytes()).to_bytes());
+        certificate
+    }
+
+    fn registration(&self, device: Id) -> RegisterDevice {
+        RegisterDevice {
+            certificate: self.certificate(&self.aspk, device),
+            platform: Platform::Macos,
+            chord_version: VERSION.into(),
+            label: Bytes::from(b"a sealed label".to_vec()),
+        }
+    }
+
+    /// The first machine sets the account's keys up with its device.
+    async fn first_machine(&self, device: Id) {
+        let keys = CreateKeys {
+            aspk: Key::from(self.aspk.verifying_key().to_bytes()),
+            keyring: keyring(1),
+            device: self.registration(device),
+        };
+        self.send(device, "PUT", "/v1/account/keys", keys)
+            .await
+            .ok::<chord_account_wire::Device>(201);
+    }
+
+    async fn register(&self, device: Id) {
+        self.send(device, "POST", "/v1/devices", self.registration(device))
+            .await
+            .ok::<chord_account_wire::Device>(201);
+    }
+
+    async fn put_record(&self, device: Id, id: &str, if_version: u64, body: Vec<u8>) -> Answer {
+        let record = PutRecord {
+            if_version,
+            schema: 1,
+            body: Bytes::from(body),
+        };
+        self.send(device, "PUT", &format!("/v1/records/note/{id}"), record)
+            .await
+    }
+
+    async fn start_pairing(&self, joiner: Id, pairing: Id) -> Answer {
+        let start = StartPairing {
+            pairing_id: pairing,
+            msg_a: Bytes::from(b"msg a".to_vec()),
+            platform: Platform::Linux,
+            chord_version: VERSION.into(),
+        };
+        self.send(joiner, "POST", "/v1/pairings", start).await
+    }
+
+    async fn answer_pairing(&self, approver: Id, pairing: Id) -> Answer {
+        let answer = AnswerPairing {
+            msg_b: Bytes::from(b"msg b".to_vec()),
+            sealed: Bytes::from(b"sealed".to_vec()),
+        };
+        self.send(
+            approver,
+            "POST",
+            &format!("/v1/pairings/{pairing}/answer"),
+            answer,
+        )
+        .await
+    }
+
+    async fn finish_pairing(&self, joiner: Id, pairing: Id, outcome: PairingOutcome) -> Answer {
+        self.send(
+            joiner,
+            "POST",
+            &format!("/v1/pairings/{pairing}/finish"),
+            FinishPairing { outcome },
+        )
+        .await
+    }
+}
+
+fn device_key(device: Id, salt: u8) -> Key {
+    let mut key = [salt; 32];
+    key[..16].copy_from_slice(device.as_bytes());
+    Key::from(key)
+}
+
+fn keyring(epoch: u32) -> Keyring {
+    Keyring {
+        latest: epoch,
+        wrapped: Bytes::from(vec![epoch as u8; 48]),
+        older: Vec::new(),
+    }
+}
+
+fn device(n: u8) -> Id {
+    Id::from([n; 16])
+}
+
+#[tokio::test]
+async fn conflicts() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+
+    let written: WriteResult = account.put_record(a, "x", 0, b"one".to_vec()).await.ok(200);
+    assert_eq!(written.version, 1);
+    let conflict = account
+        .put_record(a, "x", 0, b"two".to_vec())
+        .await
+        .error(409, ErrorCode::VersionConflict);
+    let current = conflict.current.expect("the conflict carries the record");
+    assert_eq!(current.version, 1);
+    assert_eq!(current.body, Some(Bytes::from(b"one".to_vec())));
+
+    account
+        .call(a, "DELETE", "/v1/records/note/x?if_version=5", None)
+        .await
+        .error(409, ErrorCode::VersionConflict);
+    let deleted: WriteResult = account
+        .call(a, "DELETE", "/v1/records/note/x?if_version=1", None)
+        .await
+        .ok(200);
+    assert_eq!(deleted.version, 2);
+
+    let newer = PutRecord {
+        if_version: 0,
+        schema: 2,
+        body: Bytes::from(b"v2".to_vec()),
+    };
+    account
+        .send(a, "PUT", "/v1/records/note/y", newer)
+        .await
+        .ok::<WriteResult>(200);
+    let older = PutRecord {
+        if_version: 1,
+        schema: 1,
+        body: Bytes::from(b"v1".to_vec()),
+    };
+    account
+        .send(a, "PUT", "/v1/records/note/y", older)
+        .await
+        .error(409, ErrorCode::SchemaNewer);
+
+    let again = CreateKeys {
+        aspk: Key::from(account.aspk.verifying_key().to_bytes()),
+        keyring: keyring(1),
+        device: account.registration(a),
+    };
+    account
+        .send(a, "PUT", "/v1/account/keys", again)
+        .await
+        .error(409, ErrorCode::KeysExist);
+
+    let pairing = device(50);
+    account
+        .start_pairing(device(9), pairing)
+        .await
+        .ok::<Pairing>(201);
+    account
+        .start_pairing(device(9), pairing)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+}
+
+#[tokio::test]
+async fn the_quota_at_its_edge() {
+    let limits = [
+        ("CHORD_LIMIT_RECORDS", "2"),
+        ("CHORD_LIMIT_RECORD_BYTES", "100"),
+        ("CHORD_LIMIT_TOTAL_RECORD_BYTES", "150"),
+    ];
+    let Some(account) = account(&limits).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+
+    account
+        .put_record(a, "a", 0, vec![1; 101])
+        .await
+        .error(413, ErrorCode::TooLarge);
+    account
+        .put_record(a, "a", 0, vec![1; 100])
+        .await
+        .ok::<WriteResult>(200);
+    account
+        .put_record(a, "b", 0, vec![2; 51])
+        .await
+        .error(413, ErrorCode::QuotaExceeded);
+    account
+        .put_record(a, "b", 0, vec![2; 50])
+        .await
+        .ok::<WriteResult>(200);
+    // Two records: one more is refused, however small.
+    account
+        .put_record(a, "c", 0, Vec::new())
+        .await
+        .error(413, ErrorCode::QuotaExceeded);
+
+    // Writes to records that exist, and deletes, go on.
+    account
+        .put_record(a, "a", 1, vec![1; 90])
+        .await
+        .ok::<WriteResult>(200);
+    account
+        .put_record(a, "a", 2, vec![1; 100])
+        .await
+        .ok::<WriteResult>(200);
+    account
+        .call(a, "DELETE", "/v1/records/note/b?if_version=1", None)
+        .await
+        .ok::<WriteResult>(200);
+    // A deleted record counts until the sweep removes it.
+    account
+        .put_record(a, "c", 0, Vec::new())
+        .await
+        .error(413, ErrorCode::QuotaExceeded);
+    account
+        .put_record(a, "b", 2, vec![2; 50])
+        .await
+        .ok::<WriteResult>(200);
+}
+
+#[tokio::test]
+async fn a_removed_device() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+
+    account
+        .get(c, "/v1/records")
+        .await
+        .error(403, ErrorCode::DeviceRequired);
+
+    let devices: DeviceList = account.get(b, "/v1/devices").await.ok(200);
+    assert_eq!(devices.devices.len(), 2);
+    let since = devices.version;
+
+    let removed = account
+        .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+
+    account
+        .get(b, "/v1/account")
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+    account
+        .send(b, "POST", "/v1/devices", account.registration(b))
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    let devices: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+    assert_eq!(devices.devices.len(), 1);
+    assert_eq!(devices.devices[0].id, a);
+    assert!(devices.version > since);
+
+    let changes: Changes = account.get(a, "/v1/changes?since=0").await.ok(200);
+    assert!(changes.changes.iter().any(|change| matches!(
+        change,
+        Change::Device { device_id, removed: true, .. } if *device_id == b
+    )));
+}
+
+#[tokio::test]
+async fn a_pairing_through_every_state() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+
+    // Pending, answered, joined.
+    let (joiner, pairing) = (device(2), device(102));
+    let started: Pairing = account.start_pairing(joiner, pairing).await.ok(201);
+    assert_eq!(started.state, PairingState::Pending);
+    let open: PairingList = account.get(a, "/v1/pairings").await.ok(200);
+    assert_eq!(open.pairings.len(), 1);
+    let answered: Pairing = account.answer_pairing(a, pairing).await.ok(200);
+    assert_eq!(answered.state, PairingState::Answered);
+    let seen: Pairing = account
+        .get(joiner, &format!("/v1/pairings/{pairing}"))
+        .await
+        .ok(200);
+    assert_eq!(seen.state, PairingState::Answered);
+    assert_eq!(seen.approver_device_id, Some(a));
+    assert_eq!(seen.sealed, Some(Bytes::from(b"sealed".to_vec())));
+    account
+        .finish_pairing(joiner, pairing, PairingOutcome::Joined)
+        .await
+        .error(403, ErrorCode::DeviceRequired);
+    account.register(joiner).await;
+    let joined: Pairing = account
+        .finish_pairing(joiner, pairing, PairingOutcome::Joined)
+        .await
+        .ok(200);
+    assert_eq!(joined.state, PairingState::Joined);
+    account
+        .finish_pairing(joiner, pairing, PairingOutcome::Joined)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+
+    // Mismatch.
+    let (joiner, pairing) = (device(3), device(103));
+    account
+        .start_pairing(joiner, pairing)
+        .await
+        .ok::<Pairing>(201);
+    account.answer_pairing(a, pairing).await.ok::<Pairing>(200);
+    let mismatch: Pairing = account
+        .finish_pairing(joiner, pairing, PairingOutcome::Mismatch)
+        .await
+        .ok(200);
+    assert_eq!(mismatch.state, PairingState::Mismatch);
+
+    // Declined after the joiner registered: it is removed.
+    let (joiner, pairing) = (device(4), device(104));
+    account
+        .start_pairing(joiner, pairing)
+        .await
+        .ok::<Pairing>(201);
+    account.answer_pairing(a, pairing).await.ok::<Pairing>(200);
+    account.register(joiner).await;
+    let declined: Pairing = account
+        .call(a, "POST", &format!("/v1/pairings/{pairing}/decline"), None)
+        .await
+        .ok(200);
+    assert_eq!(declined.state, PairingState::Declined);
+    account
+        .get(joiner, "/v1/account")
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    // Declined before the joiner registered.
+    let (joiner, pairing) = (device(5), device(105));
+    account
+        .start_pairing(joiner, pairing)
+        .await
+        .ok::<Pairing>(201);
+    account
+        .call(a, "POST", &format!("/v1/pairings/{pairing}/decline"), None)
+        .await
+        .ok::<Pairing>(200);
+    account
+        .get(joiner, &format!("/v1/pairings/{pairing}"))
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    let devices: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+    let ids: HashSet<Id> = devices.devices.iter().map(|device| device.id).collect();
+    assert_eq!(ids, HashSet::from([a, device(2)]));
+
+    // Expired: ten minutes pass with no answer.
+    let (joiner, pairing) = (device(6), device(106));
+    account
+        .start_pairing(joiner, pairing)
+        .await
+        .ok::<Pairing>(201);
+    account.app.clock.advance(11 * 60);
+    account
+        .answer_pairing(a, pairing)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+    let expired: Pairing = account
+        .get(joiner, &format!("/v1/pairings/{pairing}"))
+        .await
+        .ok(200);
+    assert_eq!(expired.state, PairingState::Expired);
+
+    let open: PairingList = account.get(a, "/v1/pairings").await.ok(200);
+    assert!(open.pairings.is_empty());
+}
+
+#[tokio::test]
+async fn a_rotation_with_a_stale_devices_version() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+    let read: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+    // A device registers after the rotating one read the list.
+    account.register(c).await;
+
+    let new_aspk = SigningKey::from_bytes(&[8; 32]);
+    let rotation = |devices_version| {
+        let mut statement = RotationStatement {
+            account_id: account.id,
+            from_epoch: 1,
+            to_epoch: 2,
+            aspk: Key::from(new_aspk.verifying_key().to_bytes()),
+            created: account.app.clock.now(),
+            signature: Signature::from([0; 64]),
+        };
+        statement.signature =
+            Signature::from(account.aspk.sign(&statement.signing_bytes()).to_bytes());
+        RotateKeys {
+            statement,
+            keyring: keyring(2),
+            certificates: vec![
+                account.certificate(&new_aspk, a),
+                account.certificate(&new_aspk, b),
+            ],
+            sealed: vec![SealedKeyFor {
+                device_id: b,
+                key: SealedAccountKey {
+                    epoch: 2,
+                    enc: Bytes::from(vec![3; 32]),
+                    ciphertext: Bytes::from(vec![4; 48]),
+                },
+            }],
+            devices_version,
+        }
+    };
+
+    account
+        .send(a, "POST", "/v1/account/keys/rotate", rotation(read.version))
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+    let keys: AccountKeys = account.get(a, "/v1/account/keys").await.ok(200);
+    assert_eq!(keys.keyring.latest, 1);
+
+    // With the list read again, the rotation keeps a and b and drops c.
+    let read: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+    assert_eq!(read.devices.len(), 3);
+    account
+        .send(a, "POST", "/v1/account/keys/rotate", rotation(read.version))
+        .await
+        .ok::<AccountKeys>(200);
+
+    let keys: AccountKeys = account
+        .get(b, "/v1/account/keys?after_epoch=1")
+        .await
+        .ok(200);
+    assert_eq!(keys.keyring.latest, 2);
+    assert_eq!(keys.aspk, Key::from(new_aspk.verifying_key().to_bytes()));
+    assert_eq!(keys.rotations.len(), 1);
+    assert_eq!(keys.rotations[0].to_epoch, 2);
+
+    let sealed: SealedAccountKey = account.get(b, "/v1/devices/me/sealed-key").await.ok(200);
+    assert_eq!(sealed.epoch, 2);
+    assert_eq!(sealed.enc, Bytes::from(vec![3; 32]));
+    account
+        .get(c, "/v1/account")
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    let devices: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+    assert_eq!(devices.devices.len(), 2);
+    let new_key = new_aspk.verifying_key();
+    for device in &devices.devices {
+        let signature =
+            ed25519_dalek::Signature::from_bytes(device.certificate.signature.as_bytes());
+        new_key
+            .verify_strict(&device.certificate.signing_bytes(), &signature)
+            .expect("each device kept holds a certificate from the new key");
+    }
+}
+
+#[tokio::test]
+async fn a_feed_page_cut_by_bytes() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+
+    const RECORDS: usize = 20;
+    const BODY: usize = 256 * 1024;
+    for n in 0..RECORDS {
+        account
+            .put_record(a, &format!("r{n:02}"), 0, vec![n as u8; BODY])
+            .await
+            .ok::<WriteResult>(200);
+    }
+    // r00 changes twice more, so the feed holds it three times.
+    account
+        .put_record(a, "r00", 1, vec![0; 16])
+        .await
+        .ok::<WriteResult>(200);
+    account
+        .put_record(a, "r00", 2, vec![0; 8])
+        .await
+        .ok::<WriteResult>(200);
+
+    let mut since = 0;
+    let mut pages = 0;
+    let mut seen = Vec::new();
+    loop {
+        let changes: Changes = account
+            .get(a, &format!("/v1/changes?since={since}"))
+            .await
+            .ok(200);
+        pages += 1;
+        assert!(
+            changes.changes.len() < RECORDS,
+            "a page holds at most 4 MiB"
+        );
+        for change in changes.changes {
+            if let Change::Record { record, .. } = change {
+                seen.push((record.id.clone(), record.version));
+            }
+        }
+        assert!(changes.next_since > since);
+        since = changes.next_since;
+        if !changes.more {
+            break;
+        }
+    }
+    assert!(pages >= 2);
+    let ids: HashSet<&str> = seen.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(seen.len(), RECORDS, "each record once");
+    assert_eq!(ids.len(), RECORDS);
+    assert!(seen.contains(&("r00".to_owned(), 3)));
+
+    // The listing pages by bytes too, and keeps the feed it began at.
+    let mut after: Option<String> = None;
+    let mut listed = 0;
+    let mut feeds = HashSet::new();
+    let mut pages = 0;
+    loop {
+        let path = match &after {
+            Some(cursor) => format!("/v1/records?after={cursor}"),
+            None => "/v1/records".to_owned(),
+        };
+        let page: RecordPage = account.get(a, &path).await.ok(200);
+        pages += 1;
+        listed += page.records.len();
+        feeds.insert(page.feed);
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert!(pages >= 2);
+    assert_eq!(listed, RECORDS);
+    assert_eq!(feeds.len(), 1);
+
+    // History holds r00's two replaced versions, one to a page.
+    let first: HistoryList = account
+        .get(a, "/v1/history?kind=note&id=r00&limit=1")
+        .await
+        .ok(200);
+    assert_eq!(first.entries.len(), 1);
+    let cursor = first.next.expect("a second page");
+    let second: HistoryList = account
+        .get(
+            a,
+            &format!("/v1/history?kind=note&id=r00&limit=1&cursor={cursor}"),
+        )
+        .await
+        .ok(200);
+    assert_eq!(second.entries.len(), 1);
+    assert!(second.next.is_none());
+}
