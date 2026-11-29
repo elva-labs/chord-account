@@ -25,12 +25,17 @@ internal sealed record Settings(
         var domain = Context(app, "domain");
         var isPlaceholder = domain is null;
         domain ??= "account.example.invalid";
+        var gitHubClientId = Context(app, "githubClientId");
+        if (gitHubClientId is null && !isPlaceholder)
+        {
+            throw new InvalidOperationException("A domain needs the githubClientId context value: sign-in is by GitHub.");
+        }
 
         return new Settings(
             domain,
             Context(app, "hostedZone") ?? domain,
             Environment("CDK_DEFAULT_ACCOUNT"),
-            Context(app, "githubClientId") ?? "",
+            gitHubClientId ?? "",
             Context(app, "minChordVersion") ?? "0.0.0",
             isPlaceholder);
     }

@@ -89,8 +89,8 @@ internal sealed class MainStack : Stack
         var web = new Web(this, "Web", new WebProps(
             settings.Domain, settings.Zone(this), edge, issuerHttp, syncHttp, originSecret));
 
-        // API Gateway reads the issuer's discovery document when it creates the authorizer, so the issuer has to
-        // answer at the domain by then.
+        // Ordering only: the authorizer follows the domain its issuer answers at. It fetches the issuer's signing
+        // keys when it authorizes a request.
         foreach (var authorizer in syncHttp.Node.FindAll().OfType<CfnAuthorizer>())
         {
             authorizer.Node.AddDependency(issuerHttp);
@@ -133,6 +133,8 @@ internal sealed class MainStack : Stack
                 {
                     ["dynamodb:LeadingKeys"] = new[] { "ACCOUNT#*", "GITHUB#*" },
                 },
+                // ForAllValues holds for a request that names no key at all.
+                ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
             });
         // What the OpenIddict stores call. The package describes the table when it starts.
         issuer.Allow(

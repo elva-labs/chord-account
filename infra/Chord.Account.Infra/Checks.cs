@@ -61,6 +61,7 @@ internal static partial class Checks
         Functions(main);
         Apis(main, $"https://{settings.Domain}/");
         Distribution(main);
+        Records(main, $"{settings.Domain}.");
     }
 
     private static void Edge(Template edge)
@@ -174,6 +175,13 @@ internal static partial class Checks
         foreach (var (id, key) in main.OfType("AWS::KMS::Key"))
         {
             Require(Text(key["DeletionPolicy"]) == "Retain", $"{id} is kept");
+            var statement = key["Properties"]!["KeyPolicy"]!["Statement"]!.AsArray().Single()!;
+            Require(
+                Text(statement["Effect"]) == "Allow"
+                    && Text(statement["Action"]) == "kms:*"
+                    && Render(statement["Principal"]?["AWS"]) == "arn:aws:iam::AWS::AccountId:root"
+                    && statement["Condition"] is null,
+                $"{id} is governed by IAM alone");
         }
     }
 
@@ -225,8 +233,9 @@ internal static partial class Checks
                     "signing is RS256 only");
                 Require(
                     Condition("dynamodb:UpdateItem", "StorageAccountTable")
-                        == """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*","GITHUB#*"]}}""",
-                    "the issuer reaches only account and link items");
+                        == """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*","GITHUB#*"]}"""
+                        + ""","Null":{"dynamodb:LeadingKeys":"false"}}""",
+                    "the issuer reaches every item in the account and link partitions, whatever the sort key");
             }
             else if (name == "Sweeper")
             {
@@ -277,10 +286,10 @@ internal static partial class Checks
         var stages = main.OfType("AWS::ApiGatewayV2::Stage").Select(stage => stage.Resource["Properties"]!).ToList();
         Require(
             stages.Count == 2 && stages.All(stage =>
-                stage["DefaultRouteSettings"]?["ThrottlingRateLimit"] is not null
-                && stage["DefaultRouteSettings"]?["ThrottlingBurstLimit"] is not null
+                Text(stage["DefaultRouteSettings"]?["ThrottlingRateLimit"]) == "1000"
+                && Text(stage["DefaultRouteSettings"]?["ThrottlingBurstLimit"]) == "2000"
                 && stage["AccessLogSettings"] is null),
-            "both stages are throttled and keep no access log");
+            "both stages are throttled at 1,000 a second with a burst of 2,000 and keep no access log");
     }
 
     private static void Distribution(Template main)
@@ -307,23 +316,52 @@ internal static partial class Checks
                     && Text(header["HeaderName"]) == MainStack.OriginSecretHeader
                     && Render(header["HeaderValue"]).StartsWith("{{resolve:secretsmanager:", StringComparison.Ordinal),
                 $"{path} goes to {api} with the origin secret");
-            Require(behaviours[path]["FunctionAssociations"] is null, $"{path} answers as its API does");
+            // The managed policies CachingDisabled and AllViewerExceptHostHeader.
+            Require(
+                Text(behaviours[path]["CachePolicyId"]) == "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"
+                    && Text(behaviours[path]["OriginRequestPolicyId"]) == "b689b0a8-53d0-40ab-baf2-68738e2966ac",
+                $"{path} is not cached and is forwarded whole but for the host");
+            Require(
+                behaviours[path]["FunctionAssociations"] is null && !behaviours[path]["Compress"]!.GetValue<bool>(),
+                $"{path} answers as its API does");
         }
 
         var pages = config["DefaultCacheBehavior"]!;
         Require(Origin(pages)["OriginAccessControlId"] is not null, "the pages come from their bucket");
-        Require(pages["FunctionAssociations"]!.AsArray().Count == 2, "the pages have their functions");
-
-        var policy = main.Named("WebPagesHeaders");
-        Require(Render(pages["ResponseHeadersPolicyId"]) == "WebPagesHeaders", "the pages have their headers");
-        var csp = Text(policy["Properties"]!["ResponseHeadersPolicyConfig"]!["SecurityHeadersConfig"]!
-            ["ContentSecurityPolicy"]!["ContentSecurityPolicy"]);
-        var directives = csp.Split("; ");
+        var functions = pages["FunctionAssociations"]!.AsArray()
+            .Select(function => $"{Text(function!["EventType"])} {Render(function["FunctionARN"])}");
         Require(
-            directives.Contains("default-src 'none'")
-                && directives.Contains("form-action 'self' https://github.com http://127.0.0.1:*")
-                && !csp.Contains("script-src") && !csp.Contains("unsafe"),
-            "the pages run no script and take nothing from elsewhere");
+            functions.Order().SequenceEqual(
+                new[] { "viewer-request WebPageRequest", "viewer-response WebPageResponse" }),
+            "the pages have their functions");
+        Require(behaviours["/icon.svg"]["FunctionAssociations"] is null, "the icon is served as it is");
+
+        void ContentSecurityPolicy(JsonNode behaviour, string name, string expected)
+        {
+            var policy = main.Named(name)["Properties"]!["ResponseHeadersPolicyConfig"]!["SecurityHeadersConfig"]!;
+            Require(
+                Render(behaviour["ResponseHeadersPolicyId"]) == name
+                    && Text(policy["ContentSecurityPolicy"]!["ContentSecurityPolicy"]) == expected,
+                $"{name} sends the content security policy {expected}");
+        }
+
+        // Spelled out here, so that a change to a policy is made twice.
+        ContentSecurityPolicy(pages, "WebPagesHeaders",
+            "default-src 'none'; style-src 'self'; img-src 'self'; "
+            + "form-action 'self' https://github.com http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'");
+        ContentSecurityPolicy(behaviours["/icon.svg"], "WebIconHeaders",
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
+    }
+
+    private static void Records(Template main, string name)
+    {
+        var records = main.OfType("AWS::Route53::RecordSet").Select(record => record.Resource["Properties"]!).ToList();
+        Require(
+            records.Select(record => Text(record["Type"])).Order().SequenceEqual(new[] { "A", "AAAA" })
+                && records.All(record =>
+                    Text(record["Name"]) == name
+                    && Render(record["AliasTarget"]?["DNSName"]) == "WebDistribution"),
+            "the domain has an A and an AAAA record for the distribution");
     }
 
     private static void Require(bool holds, string what)

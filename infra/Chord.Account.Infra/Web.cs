@@ -59,6 +59,7 @@ internal sealed class Web : Construct
                 }),
             AllowedMethods = AllowedMethods.ALLOW_ALL,
             CachePolicy = CachePolicy.CACHING_DISABLED,
+            Compress = false,
             // API Gateway answers only to its own host name.
             OriginRequestPolicy = OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
             ViewerProtocolPolicy = ViewerProtocolPolicy.HTTPS_ONLY,
