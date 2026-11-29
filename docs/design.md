@@ -820,7 +820,7 @@ On the pages path alone, CloudFront functions serve `/` from `index.html` and a 
 
 The functions run on `provided.al2023` on arm64. The API is a static musl binary, and the sweep's function is made from the same one. The sweep has five minutes to run in. The API's function has 29 seconds, since API Gateway gives up on a request after 30.
 
-The issuer is meant to be published with Native AOT, for its start time. That is an aim and not yet a fact: OpenIddict, ASP.NET Data Protection and the DynamoDB stores all lean on reflection, and the signing goes through a custom provider. Before anything else in the issuer is built on it, one thing is proved under Native AOT on Lambda: a token round trip, from pushed request to code to tokens to refresh, signed through the KMS signature provider and accepted by API Gateway's authorizer. If that cannot be made to work, the issuer is published self-contained for `provided.al2023` without AOT, which changes its cold start and nothing else in this design.
+The issuer is published with Native AOT for `provided.al2023`, for its start time. OpenIddict, ASP.NET Data Protection and the DynamoDB stores lean on reflection, and the signing goes through a custom provider, yet the publish gives no trim or AOT warnings, and the binary runs a token round trip under the Lambda runtime emulator: pushed request, sign-in, code, tokens signed through the KMS signature provider, and refresh. That API Gateway's authorizer accepts those tokens is shown at the first deployment.
 
 In the same way, the first thing proved in the API is the presigned PUT: that S3 refuses an upload whose length or SHA-256 differs from what was signed, and accepts one that matches.
 
