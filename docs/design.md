@@ -670,7 +670,7 @@ Every change to an account gets the next number in the account's feed: a record 
 
 `GET /v1/changes?since=<n>` returns the changes after `n` in order, with the current form of each changed record inline, each record once, up to `limit` (default 200, at most 500) and up to 4 MiB of response, whichever comes first, since a Lambda response is at most 6 MB. A page can hold fewer changes than were asked for. A change to a record that the sweep has since removed is left out, so a page can hold none and still move the position on. `more` says whether there are more. Each change has a `type`, one of `record`, `device`, `keys`, `pairing`, `transcript` and `account`; a Chord skips types it does not know. A `transcript` change names the session whose transcript was removed, whether by the limit, the retention or the user. The feed keeps 90 days; an older `since` gets `410 cursor_expired`, and Chord lists every record again.
 
-A new machine lists the records with `GET /v1/records`, in pages bounded by count and by bytes in the same way, which also returns the feed position when the listing began, and follows the feed from there.
+A new machine lists the records with `GET /v1/records`, in pages bounded by count and by bytes in the same way, which also returns the feed position when the listing began, and follows the feed from there. A page of this listing or of the history reads at most 4,000 items and 32 queries, counting the items a reset left that it passes over, so a page can hold few records or none and still carry a cursor; the listing ends at the page without one.
 
 `GET /v1/history` returns the entries of the account, of a kind or of one record in the order of their sort keys, by kind, then id, then version. It is paged in the same way: up to `limit` entries (default 500, at most 500) and up to 4 MiB, with `next` an opaque cursor that is passed back as `cursor` and is absent on the last page.
 
@@ -700,11 +700,12 @@ Per account:
 | record writes and deletes | 1,200 an hour |
 | segments begun | 240 an hour |
 | pairings started | 5 an hour |
+| resets | 2 an hour |
 | a request body | 1 MiB |
 
 The records limit is set where notes and the session list never meet it. Each session is two records, its own and its notes. Fifty sessions a day for ten years is 182,500 sessions and 365,000 records, and at a few KiB a record that is under 2 GiB. A deleted record counts until the sweep removes it, 90 days after its deletion. At the limit, a write that creates a record is refused with `413 quota_exceeded`, while writes to records that exist and deletes go on, so nothing already synced stops syncing. Chord keeps what it could not send on the machine, says that the account is full and what holds the most, and sends it once there is room.
 
-The API counts writes, segments and pairings in hourly counters on the account and answers `429 rate_limited` past them.
+The API counts writes, segments, pairings and resets in hourly counters on the account and answers `429 rate_limited` past them. The counters of records, bytes and assets say what the account holds now; what a reset left is counted nowhere until the sweep removes it, and the limit on resets bounds how much of it there can be.
 
 Some fields have limits of their own, in bytes: a device's label 1,024, a Chord version 64, a SPAKE2 message 64, the account key sealed in a pairing 256, and each part of an account key sealed in a rotation 256. The limit on registered devices can be set no higher than 32, because a reset removes every device in one transaction, and a DynamoDB transaction holds 100 items.
 
@@ -739,7 +740,7 @@ Last seen is written at most once an hour per device.
 
 A deleted `REC` item carries no `ttl`. It carries `sweep_pk = SWEEP` and a `sweep_due` 90 days after the deletion, and the sweep removes it, because the `records` counter has to go down in the same transaction and DynamoDB's own expiry changes no counter.
 
-`REC`, `HIST`, `FEED`, `ROTATION`, `PAIRING`, `TRANSCRIPT`, `SEG` and `ASSET` items carry `gen` N, the account's `generation` when the item was written. A reset raises `generation` by one and removes none of these items itself. From then on an item whose `gen` is below the account's `generation` is absent to every read, and a write that finds one where it would put a new item writes over it and counts it as nothing. The cutoff is a generation and not a time or a feed position, because neither tells an item written before the reset from one written just after it: the two can fall in the same second, and a new item can take the sort key of an old one, as a record written again under its id does, or the next account key's `ROTATION#2`. Every one of these items is written in a transaction conditioned on the feed position in `META`, and the reset moves that position, so a write prepared before the reset cannot commit after it without reading `META`, and with it the new generation, again.
+`REC`, `HIST`, `FEED`, `ROTATION`, `PAIRING`, `TRANSCRIPT`, `SEG` and `ASSET` items carry `gen` N, the account's `generation` when the item was written, and one without `gen` counts as generation 0. A reset raises `generation` by one and removes none of these items itself. From then on an item whose `gen` is below the account's `generation` is absent to every read, and a write that finds one where it would put a new item writes over it and counts it as nothing. The cutoff is a generation and not a time or a feed position, because neither tells an item written before the reset from one written just after it: the two can fall in the same second, and a new item can take the sort key of an old one, as a record written again under its id does, or the next account key's `ROTATION#2`. Every one of these items is written in a transaction conditioned on the feed position in `META`, and the reset moves that position, so a write prepared before the reset cannot commit after it without reading `META`, and with it the new generation, again.
 
 The four items both functions read are fixed attribute by attribute, since each function is written against them separately. `S` is a string, `N` a number, `B` bytes and `M` a map; times are seconds since 1970.
 
