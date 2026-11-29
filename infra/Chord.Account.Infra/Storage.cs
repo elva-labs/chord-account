@@ -1,0 +1,137 @@
+using Amazon.CDK;
+using Amazon.CDK.AWS.DynamoDB;
+using Amazon.CDK.AWS.KMS;
+using Amazon.CDK.AWS.S3;
+using Amazon.CDK.AWS.SecretsManager;
+using Constructs;
+using Attribute = Amazon.CDK.AWS.DynamoDB.Attribute;
+
+namespace Chord.Account.Infra;
+
+/// <summary>Everything that holds data or keys. All of it outlives the stack.</summary>
+internal sealed class Storage : Construct
+{
+    public const string GitHubClientSecretName = "chord-account/github-app-client-secret";
+
+    public Storage(Construct scope, string id)
+        : base(scope, id)
+    {
+        AccountTable = NewTable("AccountTable", "pk", "sk", "ttl");
+        // Keys only: an item's other attributes change on every write, and the sweep reads the item itself.
+        AccountTable.AddGlobalSecondaryIndex(new GlobalSecondaryIndexProps
+        {
+            IndexName = "sweep",
+            PartitionKey = Text("sweep_pk"),
+            SortKey = new Attribute { Name = "sweep_due", Type = AttributeType.NUMBER },
+            ProjectionType = ProjectionType.KEYS_ONLY,
+        });
+
+        // The key schema and indexes of Community.OpenIddict.AmazonDynamoDB 4.
+        OpenIddictTable = NewTable("OpenIddictTable", "PartitionKey", "SortKey", "ttl");
+        OpenIddictTable.AddGlobalSecondaryIndex(new GlobalSecondaryIndexProps
+        {
+            IndexName = "ApplicationId-index",
+            PartitionKey = Text("ApplicationId"),
+            SortKey = Text("SortKey"),
+        });
+        OpenIddictTable.AddGlobalSecondaryIndex(new GlobalSecondaryIndexProps
+        {
+            IndexName = "Subject-index",
+            PartitionKey = Text("Subject"),
+            SortKey = Text("SearchKey"),
+        });
+
+        KeyRingTable = NewTable("KeyRingTable", "id");
+
+        Bucket = new Bucket(this, "Bucket", new BucketProps
+        {
+            BlockPublicAccess = BlockPublicAccess.BLOCK_ALL,
+            Encryption = BucketEncryption.S3_MANAGED,
+            EnforceSSL = true,
+            RemovalPolicy = RemovalPolicy.RETAIN,
+            LifecycleRules = new ILifecycleRule[]
+            {
+                new LifecycleRule
+                {
+                    ObjectSizeGreaterThan = 128 * 1024,
+                    Transitions = new ITransition[]
+                    {
+                        new Transition
+                        {
+                            StorageClass = StorageClass.INFREQUENT_ACCESS,
+                            TransitionAfter = Duration.Days(30),
+                        },
+                    },
+                },
+            },
+        });
+
+        SigningKey = new Key(this, "SigningKey", new KeyProps
+        {
+            Description = "Chord account: signs the issuer's tokens",
+            KeySpec = KeySpec.RSA_2048,
+            KeyUsage = KeyUsage.SIGN_VERIFY,
+            RemovalPolicy = RemovalPolicy.RETAIN,
+        });
+
+        KeyRingKey = new Key(this, "KeyRingKey", new KeyProps
+        {
+            Description = "Chord account: wraps the issuer's Data Protection key ring",
+            EnableKeyRotation = true,
+            RemovalPolicy = RemovalPolicy.RETAIN,
+        });
+
+        // Every account's GitHub link depends on this value. CloudFormation generates a new one when these
+        // settings or the logical id change, so neither may.
+        GitHubHashKey = new Secret(this, "GitHubHashKey", new SecretProps
+        {
+            Description = "Chord account: the key of the GitHub id hash",
+            GenerateSecretString = new SecretStringGenerator { PasswordLength = 32, ExcludePunctuation = true },
+            RemovalPolicy = RemovalPolicy.RETAIN,
+        });
+
+        // Created without a value: the Deploy workflow writes it.
+        GitHubClientSecret = new CfnSecret(this, "GitHubClientSecret", new CfnSecretProps
+        {
+            Name = GitHubClientSecretName,
+            Description = "Chord account: the GitHub App's client secret",
+        });
+
+        OriginSecret = new Secret(this, "OriginSecret", new SecretProps
+        {
+            Description = "Chord account: the header CloudFront proves itself to the functions with",
+            GenerateSecretString = new SecretStringGenerator { PasswordLength = 64, ExcludePunctuation = true },
+        });
+    }
+
+    public Table AccountTable { get; }
+
+    public Table OpenIddictTable { get; }
+
+    public Table KeyRingTable { get; }
+
+    public Bucket Bucket { get; }
+
+    public Key SigningKey { get; }
+
+    public Key KeyRingKey { get; }
+
+    public Secret GitHubHashKey { get; }
+
+    public CfnSecret GitHubClientSecret { get; }
+
+    public Secret OriginSecret { get; }
+
+    private static Attribute Text(string name) => new() { Name = name, Type = AttributeType.STRING };
+
+    private Table NewTable(string id, string partitionKey, string? sortKey = null, string? ttl = null) =>
+        new(this, id, new TableProps
+        {
+            PartitionKey = Text(partitionKey),
+            SortKey = sortKey is null ? null : Text(sortKey),
+            TimeToLiveAttribute = ttl,
+            BillingMode = BillingMode.PAY_PER_REQUEST,
+            DeletionProtection = true,
+            RemovalPolicy = RemovalPolicy.RETAIN,
+        });
+}

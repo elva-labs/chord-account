@@ -708,7 +708,7 @@ In front of that are three coarser bounds. CloudFront's web ACL limits each IP a
 
 ### The account table
 
-The API and the issuer share one DynamoDB table with a string partition key `pk`, a string sort key `sk`, a time to live attribute `ttl`, and one global secondary index, `sweep`, on `sweep_pk` and `sweep_due`. Numbers in sort keys are zero-padded to 20 digits so they sort.
+The API and the issuer share one DynamoDB table with a string partition key `pk`, a string sort key `sk`, a time to live attribute `ttl`, and one global secondary index, `sweep`, on `sweep_pk` and `sweep_due`, which projects the keys only. Numbers in sort keys are zero-padded to 20 digits so they sort.
 
 | `pk` | `sk` | Holds | Expires |
 |---|---|---|---|
@@ -793,8 +793,8 @@ The API function also runs every hour on a schedule. It reads the `sweep` index 
 
 ### Other tables
 
-- **The issuer's OpenIddict tables**, with the key schema and indexes the `Community.OpenIddict.AmazonDynamoDB` package defines, holding applications, scopes, authorizations and token entries.
-- **The issuer's key table**, holding the Data Protection key ring, readable only by the issuer.
+- **The issuer's OpenIddict table**, with the key schema and indexes the `Community.OpenIddict.AmazonDynamoDB` package defines, holding applications, scopes, authorizations and token entries.
+- **The issuer's key table**, keyed by a string `id`, holding the Data Protection key ring, readable only by the issuer.
 
 ### S3
 
@@ -814,7 +814,7 @@ Public access is blocked, encryption is SSE-S3, requests without TLS are refused
 The CDK app, in C#, has two stacks.
 
 - **The edge stack**, in us-east-1: the certificate for `<domain>` and the web ACL, which keeps no log, samples no request and answers a caller past one of its [limits](#limits) with 429.
-- **The main stack**, in eu-north-1: the account table and the issuer's tables, the bucket, the KMS signing key, the secrets (the GitHub hash key, generated once and retained, the GitHub App credentials, and the origin secret), both functions and their HTTP APIs, the hourly schedule, the pages bucket and its content, the CloudFront distribution, and the Route 53 records.
+- **The main stack**, in eu-north-1: the account table and the issuer's tables, the bucket, the KMS signing key, the KMS key that wraps the Data Protection key ring, the secrets (the GitHub hash key, 32 random letters and digits whose ASCII bytes are the key, generated once and retained, the GitHub App credentials, and the origin secret), both functions and their HTTP APIs, the hourly schedule, the pages bucket and its content, the CloudFront distribution, and the Route 53 records.
 
 Both functions run on `provided.al2023` on arm64. The API is a static musl binary.
 
