@@ -8,9 +8,11 @@ use crate::{Bytes, DeviceCertificate, Id, Key, RegisterDevice, Signature};
 pub struct Keyring {
     /// The number of the newest epoch.
     pub latest: u32,
-    /// The newest epoch key, as an envelope under the key-encryption key.
+    /// The newest epoch key, as an envelope under the wrap key derived from
+    /// the key-encryption key.
     pub wrapped: Bytes,
-    /// Every earlier epoch key, each as an envelope under the newest.
+    /// Every earlier epoch key, each as an envelope under the wrap key
+    /// derived from the newest epoch key.
     #[serde(default)]
     pub older: Vec<OlderKey>,
 }

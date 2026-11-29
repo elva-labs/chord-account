@@ -568,6 +568,35 @@ fn pairings() {
 }
 
 #[test]
+fn sessions() {
+    pin(
+        &SessionGit {
+            branch: Some("storage-meter".into()),
+            commit: "9f2c1e7a".repeat(5),
+            dirty: true,
+            upstream: Some("7d20b55c".repeat(5)),
+            worktree: Some(".worktrees/storage-meter".into()),
+        },
+        r#"{"branch":"storage-meter","commit":"9f2c1e7a9f2c1e7a9f2c1e7a9f2c1e7a9f2c1e7a","dirty":true,"upstream":"7d20b55c7d20b55c7d20b55c7d20b55c7d20b55c","worktree":".worktrees/storage-meter"}"#,
+    );
+    let bare = SessionGit {
+        branch: None,
+        commit: "9f2c1e7a".repeat(5),
+        dirty: false,
+        upstream: None,
+        worktree: None,
+    };
+    pin(
+        &bare,
+        r#"{"commit":"9f2c1e7a9f2c1e7a9f2c1e7a9f2c1e7a9f2c1e7a","dirty":false}"#,
+    );
+    reads(
+        r#"{"commit":"9f2c1e7a9f2c1e7a9f2c1e7a9f2c1e7a9f2c1e7a"}"#,
+        &bare,
+    );
+}
+
+#[test]
 fn transcripts_and_assets() {
     pin(
         &BeginSegment {
@@ -576,8 +605,20 @@ fn transcripts_and_assets() {
             sha256: bytes("body"),
             epoch: 2,
             base: false,
+            more: false,
         },
-        r#"{"seq":5,"size":2048,"sha256":"Ym9keQ","epoch":2,"base":false}"#,
+        r#"{"seq":5,"size":2048,"sha256":"Ym9keQ","epoch":2,"base":false,"more":false}"#,
+    );
+    reads(
+        r#"{"seq":5,"size":2048,"sha256":"Ym9keQ","epoch":2}"#,
+        &BeginSegment {
+            seq: 5,
+            size: 2048,
+            sha256: bytes("body"),
+            epoch: 2,
+            base: false,
+            more: false,
+        },
     );
     pin(
         &Upload {
@@ -603,10 +644,10 @@ fn transcripts_and_assets() {
         sha256: bytes("body"),
         epoch: 2,
         base: true,
+        more: true,
         committed: 1_764_316_800,
     };
-    let segment_json =
-        r#"{"seq":1,"size":2048,"sha256":"Ym9keQ","epoch":2,"base":true,"committed":1764316800}"#;
+    let segment_json = r#"{"seq":1,"size":2048,"sha256":"Ym9keQ","epoch":2,"base":true,"more":true,"committed":1764316800}"#;
     pin(&segment, segment_json);
     let transcript = Transcript {
         session_id: id(3),

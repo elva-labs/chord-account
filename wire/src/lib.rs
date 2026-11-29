@@ -14,6 +14,7 @@ mod error;
 mod keys;
 mod pairings;
 mod records;
+mod sessions;
 mod signing;
 mod transcripts;
 
@@ -33,6 +34,7 @@ pub use records::{
     HistoryEntry, HistoryList, HistoryReason, PutRecord, Record, RecordPage, WriteResult,
     is_valid_kind, is_valid_record_id,
 };
+pub use sessions::SessionGit;
 pub use transcripts::{
     Asset, AssetList, BeginAsset, BeginSegment, CommitResult, Download, EvictResult,
     EvictTranscripts, Segment, Transcript, TranscriptList, Upload,

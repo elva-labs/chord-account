@@ -16,9 +16,14 @@ pub struct BeginSegment {
     /// expects.
     pub sha256: Bytes,
     pub epoch: u32,
-    /// Whether it holds the whole session rather than a change.
+    /// Whether it is part of a base, which holds the whole session rather
+    /// than a change.
     #[serde(default)]
     pub base: bool,
+    /// Whether more of the base follows in the next segment. A base is
+    /// complete at its first segment without it.
+    #[serde(default)]
+    pub more: bool,
 }
 
 /// A presigned PUT. The request sends every header here, unchanged.
@@ -46,6 +51,8 @@ pub struct Segment {
     pub epoch: u32,
     #[serde(default)]
     pub base: bool,
+    #[serde(default)]
+    pub more: bool,
     pub committed: u64,
 }
 
