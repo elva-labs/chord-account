@@ -38,6 +38,9 @@ internal sealed class Web : Construct
             BlockPublicAccess = BlockPublicAccess.BLOCK_ALL,
             Encryption = BucketEncryption.S3_MANAGED,
             EnforceSSL = true,
+            // Every deploy fills it from the repository.
+            RemovalPolicy = RemovalPolicy.DESTROY,
+            AutoDeleteObjects = true,
         });
         var pagesOrigin = S3BucketOrigin.WithOriginAccessControl(pages);
         var (pageRequest, pageResponse) = PageFunctions();

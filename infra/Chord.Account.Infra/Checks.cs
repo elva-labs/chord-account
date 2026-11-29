@@ -97,6 +97,12 @@ internal static partial class Checks
                 $"{id} is kept, protected and billed by request");
         }
 
+        var recovered = tables.Where(table =>
+            table.Resource["Properties"]!["PointInTimeRecoverySpecification"]?["PointInTimeRecoveryEnabled"]
+                ?.GetValue<bool>() == true);
+        Require(recovered.Select(table => Short(table.Id)).SequenceEqual(new[] { "StorageAccountTable" }),
+            "the account table, and it alone, can be restored to a point in time");
+
         void Table(string name, string keys, string timeToLive, params string[] indexes)
         {
             var table = main.Named(name)["Properties"]!;
@@ -139,7 +145,7 @@ internal static partial class Checks
         var transition = rule["Transitions"]!.AsArray().Single()!;
         Require(
             Text(rule["Status"]) == "Enabled"
-                && rule["ObjectSizeGreaterThan"]!.ToString() == "131072"
+                && rule["ObjectSizeGreaterThan"]!.ToJsonString() == "\"131072\""
                 && Text(transition["StorageClass"]) == "STANDARD_IA"
                 && transition["TransitionInDays"]!.ToString() == "30",
             "objects over 128 KiB move to Infrequent Access after 30 days");
@@ -157,6 +163,10 @@ internal static partial class Checks
                 && hash["Properties"]!["GenerateSecretString"]!.ToJsonString()
                     == """{"ExcludePunctuation":true,"PasswordLength":32}""",
             "the GitHub hash key is generated once and retained");
+        var client = main.Named("StorageGitHubClientSecret");
+        Require(
+            Text(client["DeletionPolicy"]) == "Retain" && Text(client["UpdateReplacePolicy"]) == "Retain",
+            "the GitHub App's client secret is retained");
         Require(
             Text(main.Named("StorageSigningKey")["Properties"]!["KeySpec"]) == "RSA_2048"
                 && Text(main.Named("StorageSigningKey")["Properties"]!["KeyUsage"]) == "SIGN_VERIFY",

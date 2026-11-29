@@ -8,7 +8,10 @@ using Attribute = Amazon.CDK.AWS.DynamoDB.Attribute;
 
 namespace Chord.Account.Infra;
 
-/// <summary>Everything that holds data or keys. All of it outlives the stack.</summary>
+/// <summary>
+/// Everything that holds data or keys. All of it outlives the stack but the origin secret, which a new stack
+/// generates afresh.
+/// </summary>
 internal sealed class Storage : Construct
 {
     public const string GitHubClientSecretName = "chord-account/github-app-client-secret";
@@ -16,7 +19,7 @@ internal sealed class Storage : Construct
     public Storage(Construct scope, string id)
         : base(scope, id)
     {
-        AccountTable = NewTable("AccountTable", "pk", "sk", "ttl");
+        AccountTable = NewTable("AccountTable", "pk", "sk", "ttl", pointInTimeRecovery: true);
         // Keys only: an item's other attributes change on every write, and the sweep reads the item itself.
         AccountTable.AddGlobalSecondaryIndex(new GlobalSecondaryIndexProps
         {
@@ -65,6 +68,9 @@ internal sealed class Storage : Construct
                 },
             },
         });
+        // CloudFormation types this property as a string.
+        ((CfnBucket)Bucket.Node.DefaultChild!).AddPropertyOverride(
+            "LifecycleConfiguration.Rules.0.ObjectSizeGreaterThan", "131072");
 
         SigningKey = new Key(this, "SigningKey", new KeyProps
         {
@@ -96,6 +102,7 @@ internal sealed class Storage : Construct
             Name = GitHubClientSecretName,
             Description = "Chord account: the GitHub App's client secret",
         });
+        GitHubClientSecret.ApplyRemovalPolicy(RemovalPolicy.RETAIN);
 
         OriginSecret = new Secret(this, "OriginSecret", new SecretProps
         {
@@ -124,7 +131,9 @@ internal sealed class Storage : Construct
 
     private static Attribute Text(string name) => new() { Name = name, Type = AttributeType.STRING };
 
-    private Table NewTable(string id, string partitionKey, string? sortKey = null, string? ttl = null) =>
+    private Table NewTable(
+        string id, string partitionKey, string? sortKey = null, string? ttl = null,
+        bool pointInTimeRecovery = false) =>
         new(this, id, new TableProps
         {
             PartitionKey = Text(partitionKey),
@@ -132,6 +141,9 @@ internal sealed class Storage : Construct
             TimeToLiveAttribute = ttl,
             BillingMode = BillingMode.PAY_PER_REQUEST,
             DeletionProtection = true,
+            PointInTimeRecoverySpecification = pointInTimeRecovery
+                ? new PointInTimeRecoverySpecification { PointInTimeRecoveryEnabled = true }
+                : null,
             RemovalPolicy = RemovalPolicy.RETAIN,
         });
 }

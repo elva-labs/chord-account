@@ -708,7 +708,7 @@ In front of that are three coarser bounds. CloudFront's web ACL limits each IP a
 
 ### The account table
 
-The API and the issuer share one DynamoDB table with a string partition key `pk`, a string sort key `sk`, a time to live attribute `ttl`, and one global secondary index, `sweep`, on `sweep_pk` and `sweep_due`, which projects the keys only. Numbers in sort keys are zero-padded to 20 digits so they sort.
+The API and the issuer share one DynamoDB table with a string partition key `pk`, a string sort key `sk`, a time to live attribute `ttl`, and one global secondary index, `sweep`, on `sweep_pk` and `sweep_due`, which projects the keys only. Numbers in sort keys are zero-padded to 20 digits so they sort. Point-in-time recovery is on for it, so it can be restored to any moment in the last 35 days, and what is deleted from it stays in that history for as long.
 
 | `pk` | `sk` | Holds | Expires |
 |---|---|---|---|
