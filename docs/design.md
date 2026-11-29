@@ -630,7 +630,7 @@ The body of each request and response is a type in the wire crate, named after t
 | `GET /v1/records/<kind>/<id>` | | `Record` |
 | `PUT /v1/records/<kind>/<id>` | `PutRecord`: the version replaced, schema, body | `WriteResult`: version, feed position |
 | `DELETE /v1/records/<kind>/<id>?if_version=<n>` | | `WriteResult` |
-| `GET /v1/history?kind=&id=` | | `HistoryList` |
+| `GET /v1/history?kind=&id=&limit=&cursor=` | | `HistoryList`: entries, the next page's cursor |
 | `GET /v1/history/<kind>/<id>/<version>` | | `Record` |
 | `GET /v1/changes?since=<n>&limit=` | | `Changes` |
 
@@ -671,6 +671,8 @@ Every change to an account gets the next number in the account's feed: a record 
 `GET /v1/changes?since=<n>` returns the changes after `n` in order, with the current form of each changed record inline, each record once, up to `limit` (default 200, at most 500) and up to 4 MiB of response, whichever comes first, since a Lambda response is at most 6 MB. A page holds at least one change and can hold fewer than were asked for. `more` says whether there are more. Each change has a `type`, one of `record`, `device`, `keys`, `pairing`, `transcript` and `account`; a Chord skips types it does not know. A `transcript` change names the session whose transcript was removed, whether by the limit, the retention or the user. The feed keeps 90 days; an older `since` gets `410 cursor_expired`, and Chord lists every record again.
 
 A new machine lists the records with `GET /v1/records`, in pages bounded by count and by bytes in the same way, which also returns the feed position when the listing began, and follows the feed from there.
+
+`GET /v1/history` returns the entries of the account, of a kind or of one record in the order of their sort keys, by kind, then id, then version. It is paged in the same way: up to `limit` entries (default 500, at most 500) and up to 4 MiB, with `next` an opaque cursor that is passed back as `cursor` and is absent on the last page.
 
 Chord reads the feed at launch, when its window gains focus (at most every five seconds), every five minutes, after its own writes, and every three seconds while a pairing is pending or answered.
 
@@ -889,4 +891,4 @@ Each has the recommendation this design follows.
 15. **Removals the rotating machine did not make.** A machine removed on a third machine, kept in the list by a lying server and missed by the user in the confirmation, is sealed the new key. Closing this needs removals the account signs, so that every machine can verify the device list as it verifies a certificate. Recommendation: accept it for now, with the confirmation as the guard, and add signed removals before the first paid plan.
 16. **What a machine keeps of a deleted account.** After the account is deleted elsewhere, a machine still holds that account's key and local copies. Recommendation: keep them until the user signs the machine out, as for any removed machine, since the local data is theirs and the key opens nothing on the server any more.
 17. **What the export leaves out.** The GitHub hash, the rate counters and the marks of removed devices are returned by no endpoint. Recommendation: leave the counters and marks out, as they expire within a month and say nothing the device list and the account do not, and decide with whoever answers for data protection whether the hash has to be given on request.
-18. **Listings without pages.** `GET /v1/transcripts` and `GET /v1/history` return their lists whole, and an account with many thousands of sessions could pass the response limit. Recommendation: give both a cursor before launch.
+18. **Listings without pages.** `GET /v1/history` is paged with a cursor. `GET /v1/transcripts` still returns its list whole, and an account with many thousands of sessions could pass the response limit. Recommendation: page it the same way when transcripts are built.

@@ -2,9 +2,12 @@
 //! routed to.
 
 mod account;
+mod changes;
 mod devices;
+mod history;
 mod keys;
 mod later;
+mod records;
 
 use chord_account_wire::{CHORD_VERSION_HEADER, Id};
 
@@ -188,13 +191,13 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         UpdateDevice => devices::update_me(&context).await,
         RemoveMe => devices::remove(&context, context.caller.device_id()).await,
         RemoveDevice => devices::remove(&context, parse_id(path[1])?).await,
-        ListRecords => later::not_served(),
-        GetRecord => later::not_served(),
-        PutRecord => later::not_served(),
-        DeleteRecord => later::not_served(),
-        ListHistory => later::not_served(),
-        GetHistory => later::not_served(),
-        Changes => later::not_served(),
+        ListRecords => records::list(&context).await,
+        GetRecord => records::get(&context, path[1], path[2]).await,
+        PutRecord => records::put(&context, path[1], path[2]).await,
+        DeleteRecord => records::delete(&context, path[1], path[2]).await,
+        ListHistory => history::list(&context).await,
+        GetHistory => history::get(&context, path[1], path[2], path[3]).await,
+        Changes => changes::get(&context).await,
         StartPairing => later::not_served(),
         ListPairings => later::not_served(),
         GetPairing => later::not_served(),
