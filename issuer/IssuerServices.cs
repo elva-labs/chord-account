@@ -26,9 +26,9 @@ internal static class IssuerServices
         _ = services.AddSingleton(provider => IssuerSettings.From(provider.GetRequiredService<IConfiguration>()));
         _ = services.AddSingleton(TimeProvider.System);
 
-        // The clients read the region and credentials from the function's environment. KMS and Secrets Manager
-        // are reached only when a key or a secret is first used, so discovery is served before the GitHub App's
-        // client secret has a value.
+        // The clients read the region and credentials from the function's environment. KMS is reached at start
+        // for the signing key's public half, and otherwise, like Secrets Manager, only when a key or a secret is
+        // first used, so discovery is served before the GitHub App's client secret has a value.
         _ = services.AddSingleton<IAmazonDynamoDB>(_ => new AmazonDynamoDBClient());
         _ = services.AddSingleton(_ => new Lazy<IAmazonKeyManagementService>(() => new AmazonKeyManagementServiceClient()));
         _ = services.AddSingleton(_ => new Lazy<IAmazonSecretsManager>(() => new AmazonSecretsManagerClient()));
@@ -58,7 +58,7 @@ internal static class IssuerServices
         _ = services.AddOptions<OpenIddictDynamoDbOptions>()
             .Configure<IssuerSettings>((options, settings) => options.DefaultTableName = settings.OpenIddictTable);
 
-        // The signing key's public half is read from KMS when the server's options are first built.
+        // The signing key's public half has been read by SigningKeyLoader before the server's options are built.
         _ = services.AddOptions<OpenIddictServerOptions>()
             .Configure<IssuerSettings, IRsaSigner>((options, settings, signer) =>
             {
@@ -66,6 +66,7 @@ internal static class IssuerServices
                 options.SigningCredentials.Add(SignerCredentials.Create(signer));
             });
 
+        _ = services.AddHostedService<SigningKeyLoader>();
         _ = services.AddHostedService<ClientRegistration>();
         return services;
     }

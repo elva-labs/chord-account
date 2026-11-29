@@ -241,7 +241,7 @@ No email, login, name, avatar or IP address is written to a table or a log.
 
 Without leeway, a machine that loses the response to a refresh is signed out at its next one, since the token it still holds has been used. Chord takes that as an ordinary sign-in: the account key stays in the keychain, so signing in again needs no pairing.
 
-The signing key is an RSA_2048 key in KMS used with RSASSA_PKCS1_V1_5_SHA_256. Its private half never leaves KMS. The issuer is given signing credentials whose key is the public half, read with `GetPublicKey`, and whose crypto provider factory returns a signature provider that calls KMS `Sign`; the same public half is published in the JWKS. Every token signed is one call to KMS, so the KMS request quota for `Sign` bounds how fast the issuer can issue, and the issuer's rate limits are set below it.
+The signing key is an RSA_2048 key in KMS used with RSASSA_PKCS1_V1_5_SHA_256. Its private half never leaves KMS. The issuer is given signing credentials whose key is the public half, read with `GetPublicKey` when the issuer starts (a read that fails three times fails the start, and Lambda starts another instance), and whose crypto provider factory returns a signature provider that calls KMS `Sign`; the same public half is published in the JWKS. Every token signed is one call to KMS, so the KMS request quota for `Sign` bounds how fast the issuer can issue, and the issuer's rate limits are set below it.
 
 The device id is minted by the issuer at authorize and carried through every refresh. A machine never chooses its own device id, so a token cannot claim to be a device it is not. A machine that signs in again gets a new device id; if it still holds the account key it registers the new id itself and removes the old one.
 

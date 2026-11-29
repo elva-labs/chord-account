@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using Amazon.DynamoDBv2;
 using Amazon.DynamoDBv2.Model;
+using Amazon.KeyManagementService;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -43,6 +44,9 @@ public sealed class IssuerFactory : WebApplicationFactory<Program>, IAsyncLifeti
     public string? ClientSecret { get; init; } = GitHubClientSecret;
 
     internal FakeGitHub GitHub { get; } = new();
+
+    /// <summary>A KMS that holds the signing key, or null to sign with a key in memory.</summary>
+    public IAmazonKeyManagementService? Kms { get; init; }
 
     public IAmazonDynamoDB DynamoDb { get; } = new AmazonDynamoDBClient();
 
@@ -115,7 +119,15 @@ public sealed class IssuerFactory : WebApplicationFactory<Program>, IAsyncLifeti
 
         _ = builder.ConfigureTestServices(services =>
         {
-            _ = services.AddSingleton<IRsaSigner, LocalRsaSigner>();
+            if (Kms is null)
+            {
+                _ = services.AddSingleton<IRsaSigner, LocalRsaSigner>();
+            }
+            else
+            {
+                _ = services.AddSingleton(new Lazy<IAmazonKeyManagementService>(Kms));
+            }
+
             _ = services.AddSingleton<IKeyRingWrapper, LocalKeyRingWrapper>();
             _ = services.AddSingleton<IIssuerSecrets>(new FakeSecrets(ClientSecret));
             _ = services.AddSingleton(DynamoDb);

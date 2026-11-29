@@ -11,7 +11,6 @@ namespace Chord.Account.Issuer;
 internal sealed class DeviceHints(IssuerSettings settings, IRsaSigner signer, AccountStore accounts)
 {
     private readonly JsonWebTokenHandler _handler = new() { MapInboundClaims = false };
-    private readonly Lazy<SecurityKey> _key = new(() => new RsaSecurityKey(signer.PublicKey));
 
     /// <summary>Whether the hint is a current access token of this issuer, checked when the request is pushed.</summary>
     public async Task<bool> IsCurrentAsync(string? token) => await ValidateAsync(token, validateLifetime: true) is not null;
@@ -45,7 +44,7 @@ internal sealed class DeviceHints(IssuerSettings settings, IRsaSigner signer, Ac
             ValidAudience = Design.Resource,
             ValidTypes = [JsonWebTokenTypes.AccessToken],
             ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
-            IssuerSigningKey = _key.Value,
+            IssuerSigningKey = new RsaSecurityKey(signer.PublicKey),
             ValidateLifetime = validateLifetime,
             RequireExpirationTime = true,
         });
