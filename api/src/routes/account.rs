@@ -1,0 +1,205 @@
+//! The account: its usage and settings, signing out everywhere, a reset and
+//! the deletion.
+
+use aws_sdk_dynamodb::types::{AttributeValue, Delete, Put, TransactWriteItem};
+use chord_account_wire::Id;
+use chord_account_wire::{Account, AccountSettings, ErrorCode, Usage};
+
+use super::Context;
+use crate::error::{ApiError, Result};
+use crate::feed::{self, FeedChange, MetaUpdate, Write};
+use crate::http::Response;
+use crate::rate;
+use crate::store::{self, Expr, KEYS, LINK, META, PURGE, SWEEP};
+
+/// A deletion needs a sign-in at most this old.
+const SIGN_IN_AGE: u64 = 600;
+
+pub fn get(ctx: &Context<'_>) -> Result<Response> {
+    let meta = &ctx.caller.meta;
+    Response::ok(&Account {
+        id: ctx.account(),
+        created: meta.created,
+        terms_version: meta.terms_version.clone(),
+        terms_accepted: meta.terms_at,
+        usage: Usage {
+            records: meta.records,
+            record_bytes: meta.record_bytes,
+            storage_bytes: meta.transcript_bytes,
+            assets: meta.assets,
+            asset_bytes: meta.asset_bytes,
+            devices: meta.devices,
+        },
+        limits: ctx.app.config.limits.to_wire(),
+        settings: meta.settings.clone(),
+        feed: meta.feed,
+    })
+}
+
+pub async fn put_settings(ctx: &Context<'_>) -> Result<Response> {
+    let settings: AccountSettings = ctx.request.json()?;
+    let account = ctx.account();
+    let caller = ctx.caller.device_id();
+    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |_| {
+        let mut write = Write::new(settings.clone());
+        write.needs_device(ctx.app, &account, &caller)?;
+        write.meta = MetaUpdate::default().set("settings", store::settings_attr(&settings));
+        write.changes.push(FeedChange::Account);
+        Ok(write)
+    })
+    .await?;
+    Response::ok(&committed.value)
+}
+
+/// Removes every device and refuses every token issued before now.
+pub async fn sign_out_everywhere(ctx: &Context<'_>) -> Result<Response> {
+    let account = ctx.account();
+    let now = ctx.now();
+    let caller = ctx.caller.device_id();
+    feed::write(ctx.app, &account, &ctx.caller.meta, async |_| {
+        let (mut write, removed) = remove_devices(ctx, None).await?;
+        if !removed.contains(&caller) {
+            return Err(feed::device_removed());
+        }
+        write.meta = write.meta.set("signed_out_at", store::n(now));
+        Ok(write)
+    })
+    .await?;
+    Ok(Response::no_content())
+}
+
+/// A write that removes every device and marks each removed but `spare`,
+/// and the devices it removes.
+async fn remove_devices(ctx: &Context<'_>, spare: Option<Id>) -> Result<(Write<()>, Vec<Id>)> {
+    let account = ctx.account();
+    let now = ctx.now();
+    let devices = store::load_devices(ctx.app, &account).await?;
+    let mut write = Write::new(());
+    for device in &devices {
+        write.items.push(feed::delete_existing(
+            ctx.app,
+            store::key(store::pk(&account), store::device_sk(&device.id)),
+        )?);
+        if spare != Some(device.id) {
+            write.items.push(feed::put(
+                ctx.app,
+                store::revoked_item(&account, &device.id, now),
+            )?);
+        }
+        write.changes.push(FeedChange::Device {
+            id: device.id,
+            removed: true,
+        });
+    }
+    write.meta = MetaUpdate::default()
+        .add("devices", -(devices.len() as i64))
+        .add("devices_version", 1);
+    Ok((write, devices.iter().map(|device| device.id).collect()))
+}
+
+/// Empties the account in one write: the devices and the keys go, the
+/// counters return to zero, and the account moves to its next generation, so
+/// everything it held reads as absent and is left to the sweep under a
+/// `RESET` marker. The account, its link, its counters of this hour and its
+/// marks of removed devices stay. The caller's device is removed and not
+/// marked, so the machine goes on as the account's first.
+pub async fn reset(ctx: &Context<'_>) -> Result<Response> {
+    let account = ctx.account();
+    let caller = ctx.caller.device_id();
+    let now = ctx.now();
+    rate::count(
+        ctx.app,
+        &account,
+        rate::RESETS,
+        ctx.app.config.limits.resets_per_hour,
+    )
+    .await?;
+    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
+        let (mut write, _) = remove_devices(ctx, Some(caller)).await?;
+        let pk = store::pk(&account);
+        write
+            .items
+            .push(feed::delete(ctx.app, store::key(&pk, KEYS))?);
+        let generation = meta.generation + 1;
+        let mut marker = store::key(&pk, store::reset_sk(generation));
+        marker.insert("gen".into(), store::n(generation));
+        marker.insert("sweep_pk".into(), store::s(SWEEP));
+        marker.insert("sweep_due".into(), store::n(now));
+        write.items.push(feed::put(ctx.app, marker)?);
+        let zero = || store::n(0);
+        write.meta = write
+            .meta
+            .set("records", zero())
+            .set("record_bytes", zero())
+            .set("transcript_bytes", zero())
+            .set("assets", zero())
+            .set("asset_bytes", zero())
+            .set("schemas", AttributeValue::M(Default::default()))
+            // The account's change is the first the feed holds after it.
+            .set("feed_floor", store::n(meta.feed + 1))
+            .add("generation", 1);
+        write.changes = vec![FeedChange::Account];
+        write.resets = true;
+        Ok(write)
+    })
+    .await?;
+    tracing::info!(feed = committed.feed, "account reset");
+    Ok(Response::no_content())
+}
+
+/// Deletes the link, the account and its keys at once, and queues the rest
+/// for the sweep.
+pub async fn delete(ctx: &Context<'_>) -> Result<Response> {
+    if ctx.caller.claims.auth_time + SIGN_IN_AGE < ctx.now() {
+        return Err(ApiError::new(
+            ErrorCode::SignInRequired,
+            "Deleting the account needs a sign-in from the last ten minutes.",
+        ));
+    }
+    let account = ctx.account();
+    let app = ctx.app;
+    let table = &app.config.table;
+    let pk = store::pk(&account);
+
+    let mut expr = Expr::default();
+    let pk_name = expr.name("pk");
+    let mut items = vec![
+        TransactWriteItem::builder()
+            .delete(
+                Delete::builder()
+                    .table_name(table)
+                    .set_key(Some(store::key(&pk, META)))
+                    .condition_expression(format!("attribute_exists({pk_name})"))
+                    .set_expression_attribute_names(expr.names())
+                    .build()?,
+            )
+            .build(),
+    ];
+    items.push(feed::delete(app, store::key(&pk, KEYS))?);
+    let github_hash = &ctx.caller.meta.github_hash;
+    if !github_hash.is_empty() {
+        items.push(feed::delete(
+            app,
+            store::key(store::link_pk(github_hash), LINK),
+        )?);
+    }
+    let mut purge = store::key(store::purge_pk(&account), PURGE);
+    purge.insert("sweep_pk".into(), store::s(SWEEP));
+    purge.insert("sweep_due".into(), store::n(ctx.now()));
+    items.push(
+        TransactWriteItem::builder()
+            .put(
+                Put::builder()
+                    .table_name(table)
+                    .set_item(Some(purge))
+                    .build()?,
+            )
+            .build(),
+    );
+    app.db
+        .transact_write_items()
+        .set_transact_items(Some(items))
+        .send()
+        .await?;
+    Ok(Response::no_content())
+}

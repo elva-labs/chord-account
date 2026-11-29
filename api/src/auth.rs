@@ -1,0 +1,115 @@
+//! The checks every request's token passes after the JWT authorizer's: the
+//! account exists, it was not signed out everywhere since the sign-in, and
+//! the device was not removed.
+
+use chord_account_wire::{ErrorCode, Id};
+
+use crate::App;
+use crate::error::{ApiError, Result};
+use crate::feed;
+use crate::http::Claims;
+use crate::store::{self, Attrs, Expr, Item, META, Meta, StoredDevice};
+
+/// Last seen is written at most once an hour.
+const LAST_SEEN_EVERY: u64 = 3600;
+
+/// Who is calling, as the table knows them when the request began.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    pub claims: Claims,
+    pub meta: Meta,
+    /// The caller's device, when it is registered.
+    pub device: Option<StoredDevice>,
+}
+
+impl Caller {
+    pub fn account(&self) -> Id {
+        self.claims.sub
+    }
+
+    pub fn device_id(&self) -> Id {
+        self.claims.did
+    }
+
+    /// The caller's device, or `403 device_required`.
+    pub fn device(&self) -> Result<&StoredDevice> {
+        self.device.as_ref().ok_or_else(ApiError::device_required)
+    }
+}
+
+pub async fn authenticate(app: &App, claims: Claims) -> Result<Caller> {
+    let now = app.clock.now();
+    let pk = store::pk(&claims.sub);
+    let items = store::batch_get(
+        app,
+        vec![
+            store::key(&pk, META),
+            store::key(&pk, store::revoked_sk(&claims.did)),
+            store::key(&pk, store::device_sk(&claims.did)),
+        ],
+    )
+    .await?;
+    let find = |sk: &str| -> Option<&Item> {
+        items
+            .iter()
+            .find(|item| item.str("sk").is_ok_and(|found| found == sk))
+    };
+    let meta = find(META)
+        .map(Meta::from_item)
+        .transpose()?
+        .ok_or_else(ApiError::unauthorized)?;
+    if claims.auth_time < meta.signed_out_at {
+        return Err(ApiError::new(
+            ErrorCode::SignedOut,
+            "The account was signed out everywhere after this sign-in.",
+        ));
+    }
+    if let Some(revoked) = find(&store::revoked_sk(&claims.did))
+        && !revoked.expired(now)?
+    {
+        return Err(feed::device_removed());
+    }
+    let mut device = find(&store::device_sk(&claims.did))
+        .map(StoredDevice::from_item)
+        .transpose()?;
+    if let Some(device) = &mut device
+        && now >= device.last_seen + LAST_SEEN_EVERY
+    {
+        touch(app, &claims, now).await;
+        device.last_seen = now;
+    }
+    Ok(Caller {
+        claims,
+        meta,
+        device,
+    })
+}
+
+/// Writes the device's last seen. A failure is logged and the request goes
+/// on, since the time is only shown.
+async fn touch(app: &App, claims: &Claims, now: u64) {
+    let mut expr = Expr::default();
+    let pk = expr.name("pk");
+    let last_seen = expr.name("last_seen");
+    let value = expr.value(store::n(now));
+    let result = app
+        .db
+        .update_item()
+        .table_name(&app.config.table)
+        .set_key(Some(store::key(
+            store::pk(&claims.sub),
+            store::device_sk(&claims.did),
+        )))
+        .update_expression(format!("SET {last_seen} = {value}"))
+        .condition_expression(format!("attribute_exists({pk})"))
+        .set_expression_attribute_names(expr.names())
+        .set_expression_attribute_values(expr.values())
+        .send()
+        .await;
+    if let Err(error) = result {
+        tracing::warn!(
+            error = %aws_sdk_dynamodb::error::DisplayErrorContext(error),
+            "last seen was not written"
+        );
+    }
+}

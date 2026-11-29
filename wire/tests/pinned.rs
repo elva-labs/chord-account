@@ -411,10 +411,18 @@ fn records() {
                 at: 1_764_316_800,
                 expires: 1_766_908_800,
             }],
+            next: None,
         },
         &format!(
             r#"{{"entries":[{{"kind":"look","id":"main","version":7,"schema":2,"updated_by":"{DEVICE}","reason":"replaced","at":1764316800,"expires":1766908800}}]}}"#
         ),
+    );
+    pin(
+        &HistoryList {
+            entries: vec![],
+            next: Some("c3".into()),
+        },
+        r#"{"entries":[],"next":"c3"}"#,
     );
     for (reason, name) in [
         (HistoryReason::Replaced, "replaced"),
@@ -834,7 +842,13 @@ fn defaulted_fields_may_be_absent() {
             expires: 2,
         },
     );
-    reads("{}", &HistoryList { entries: vec![] });
+    reads(
+        "{}",
+        &HistoryList {
+            entries: vec![],
+            next: None,
+        },
+    );
     reads(
         r#"{"next_since":0}"#,
         &Changes {

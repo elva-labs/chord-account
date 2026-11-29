@@ -1,0 +1,224 @@
+//! The function's settings, read from the environment the CDK app gives it.
+
+use chord_account_wire::Limits;
+
+/// The per-account limits, with the design's values when a variable is unset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountLimits {
+    pub records: u64,
+    pub record_bytes: u64,
+    pub total_record_bytes: u64,
+    pub storage_bytes: u64,
+    pub segment_bytes: u64,
+    pub assets: u32,
+    pub asset_bytes: u64,
+    pub total_asset_bytes: u64,
+    pub devices: u32,
+    pub writes_per_hour: u64,
+    pub segments_per_hour: u64,
+    pub pairings_per_hour: u64,
+    pub resets_per_hour: u64,
+}
+
+impl Default for AccountLimits {
+    fn default() -> Self {
+        Self {
+            records: 1_000_000,
+            record_bytes: 256 * 1024,
+            total_record_bytes: 4 << 30,
+            storage_bytes: 1 << 30,
+            segment_bytes: 16 << 20,
+            assets: 32,
+            asset_bytes: 8 << 20,
+            total_asset_bytes: 256 << 20,
+            devices: 20,
+            writes_per_hour: 1_200,
+            segments_per_hour: 240,
+            pairings_per_hour: 5,
+            resets_per_hour: 2,
+        }
+    }
+}
+
+impl AccountLimits {
+    /// The limits as `GET /v1/account` reports them.
+    pub fn to_wire(&self) -> Limits {
+        Limits {
+            records: self.records,
+            record_bytes: self.record_bytes,
+            total_record_bytes: self.total_record_bytes,
+            storage_bytes: self.storage_bytes,
+            segment_bytes: self.segment_bytes,
+            assets: self.assets,
+            asset_bytes: self.asset_bytes,
+            devices: self.devices,
+        }
+    }
+}
+
+/// The most devices an account may be allowed. Removing every device, or
+/// rotating the keys with every device left out, writes three items for each
+/// in one transaction, which holds 100.
+pub const MAX_DEVICES: u32 = 32;
+
+/// A request body is at most 1 MiB.
+pub const REQUEST_BYTES: usize = 1 << 20;
+
+/// The items one page of a listing reads at most.
+pub const READ_ITEMS: usize = 4_000;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// The value CloudFront sends in `x-chord-origin-secret`. A request is
+    /// refused when it is empty.
+    pub origin_secret: String,
+    pub table: String,
+    pub bucket: String,
+    pub min_version: String,
+    pub limits: AccountLimits,
+    /// The items one page of a listing reads at most, those it skips
+    /// included.
+    pub read_items: usize,
+}
+
+#[derive(Debug)]
+pub struct ConfigError(pub String);
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl Config {
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Reads the settings through `lookup`, which returns a variable's value.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let defaults = AccountLimits::default();
+        let number = |name: &str, default: u64| -> Result<u64, ConfigError> {
+            match lookup(name).filter(|value| !value.is_empty()) {
+                None => Ok(default),
+                Some(value) => value
+                    .parse()
+                    .map_err(|_| ConfigError(format!("{name} is not a whole number: {value}"))),
+            }
+        };
+        let small = |name: &str, default: u32| -> Result<u32, ConfigError> {
+            let value = number(name, u64::from(default))?;
+            u32::try_from(value).map_err(|_| ConfigError(format!("{name} is too large: {value}")))
+        };
+        let limits = AccountLimits {
+            records: number("CHORD_LIMIT_RECORDS", defaults.records)?,
+            record_bytes: number("CHORD_LIMIT_RECORD_BYTES", defaults.record_bytes)?,
+            total_record_bytes: number(
+                "CHORD_LIMIT_TOTAL_RECORD_BYTES",
+                defaults.total_record_bytes,
+            )?,
+            storage_bytes: number("CHORD_LIMIT_STORAGE_BYTES", defaults.storage_bytes)?,
+            segment_bytes: number("CHORD_LIMIT_SEGMENT_BYTES", defaults.segment_bytes)?,
+            assets: small("CHORD_LIMIT_ASSETS", defaults.assets)?,
+            asset_bytes: number("CHORD_LIMIT_ASSET_BYTES", defaults.asset_bytes)?,
+            total_asset_bytes: number("CHORD_LIMIT_TOTAL_ASSET_BYTES", defaults.total_asset_bytes)?,
+            devices: small("CHORD_LIMIT_DEVICES", defaults.devices)?,
+            writes_per_hour: number("CHORD_LIMIT_WRITES_PER_HOUR", defaults.writes_per_hour)?,
+            segments_per_hour: number("CHORD_LIMIT_SEGMENTS_PER_HOUR", defaults.segments_per_hour)?,
+            pairings_per_hour: number("CHORD_LIMIT_PAIRINGS_PER_HOUR", defaults.pairings_per_hour)?,
+            resets_per_hour: number("CHORD_LIMIT_RESETS_PER_HOUR", defaults.resets_per_hour)?,
+        };
+        if limits.devices > MAX_DEVICES {
+            return Err(ConfigError(format!(
+                "CHORD_LIMIT_DEVICES is over {MAX_DEVICES}: {}",
+                limits.devices
+            )));
+        }
+        let min_version = lookup("CHORD_MIN_VERSION")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "0.0.0".to_owned());
+        if crate::version::parse(&min_version).is_none() {
+            return Err(ConfigError(format!(
+                "CHORD_MIN_VERSION is not a version: {min_version}"
+            )));
+        }
+        let table = lookup("CHORD_ACCOUNT_TABLE")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ConfigError("CHORD_ACCOUNT_TABLE is not set".to_owned()))?;
+        Ok(Self {
+            origin_secret: lookup("CHORD_ORIGIN_SECRET").unwrap_or_default(),
+            table,
+            bucket: lookup("CHORD_BUCKET").unwrap_or_default(),
+            min_version,
+            limits,
+            read_items: READ_ITEMS,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn config(vars: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        Config::from_lookup(|name| vars.get(name).cloned())
+    }
+
+    #[test]
+    fn unset_limits_take_the_design_values() {
+        let config = config(&[("CHORD_ACCOUNT_TABLE", "t")]).unwrap();
+        assert_eq!(config.limits, AccountLimits::default());
+        assert_eq!(config.limits.total_record_bytes, 4_294_967_296);
+        assert_eq!(config.limits.total_asset_bytes, 268_435_456);
+        assert_eq!(config.limits.resets_per_hour, 2);
+        assert_eq!(config.read_items, 4_000);
+        assert_eq!(config.min_version, "0.0.0");
+        assert_eq!(config.origin_secret, "");
+    }
+
+    #[test]
+    fn set_limits_are_read() {
+        let config = config(&[
+            ("CHORD_ACCOUNT_TABLE", "t"),
+            ("CHORD_LIMIT_RECORDS", "7"),
+            ("CHORD_LIMIT_DEVICES", "3"),
+            ("CHORD_LIMIT_PAIRINGS_PER_HOUR", "2"),
+            ("CHORD_LIMIT_RESETS_PER_HOUR", "9"),
+            ("CHORD_MIN_VERSION", "1.4.0"),
+        ])
+        .unwrap();
+        assert_eq!(config.limits.records, 7);
+        assert_eq!(config.limits.devices, 3);
+        assert_eq!(config.limits.pairings_per_hour, 2);
+        assert_eq!(config.limits.resets_per_hour, 9);
+        assert_eq!(config.min_version, "1.4.0");
+    }
+
+    #[test]
+    fn a_bad_value_is_an_error() {
+        assert!(
+            config(&[
+                ("CHORD_ACCOUNT_TABLE", "t"),
+                ("CHORD_LIMIT_RECORDS", "many")
+            ])
+            .is_err()
+        );
+        assert!(config(&[("CHORD_ACCOUNT_TABLE", "t"), ("CHORD_MIN_VERSION", "new")]).is_err());
+        assert!(config(&[]).is_err());
+    }
+
+    #[test]
+    fn the_device_limit_is_what_one_transaction_removes() {
+        let devices =
+            |value| config(&[("CHORD_ACCOUNT_TABLE", "t"), ("CHORD_LIMIT_DEVICES", value)]);
+        assert_eq!(devices("32").unwrap().limits.devices, 32);
+        assert!(devices("33").is_err());
+    }
+}

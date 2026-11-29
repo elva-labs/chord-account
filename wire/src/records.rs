@@ -106,4 +106,7 @@ pub enum HistoryReason {
 pub struct HistoryList {
     #[serde(default)]
     pub entries: Vec<HistoryEntry>,
+    /// The cursor of the next page, absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
