@@ -1,6 +1,6 @@
 //! The API against DynamoDB Local, driven with HTTP API events. Each test
-//! makes a table of its own. The tests do nothing when
-//! `AWS_ENDPOINT_URL_DYNAMODB` is unset.
+//! makes a table of its own. Without `AWS_ENDPOINT_URL_DYNAMODB` the tests
+//! do nothing, and fail where `CI` is set.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -11,10 +11,11 @@ use aws_sdk_dynamodb::types::{
 };
 use chord_account_api::{App, Clock, Config, handle};
 use chord_account_wire::{
-    AccountKeys, AnswerPairing, Bytes, Change, Changes, CreateKeys, DeviceCertificate, DeviceList,
-    ErrorBody, ErrorCode, FinishPairing, HistoryList, Id, Key, Keyring, Pairing, PairingList,
-    PairingOutcome, PairingState, Platform, PutRecord, RecordPage, RegisterDevice, RotateKeys,
-    RotationStatement, SealedAccountKey, SealedKeyFor, Signature, StartPairing, WriteResult,
+    AccountKeys, AccountSettings, AnswerPairing, Bytes, Change, Changes, CreateKeys,
+    DeviceCertificate, DeviceList, ErrorBody, ErrorCode, FinishPairing, HistoryList, Id, Key,
+    Keyring, Pairing, PairingList, PairingOutcome, PairingState, Platform, PutRecord, RecordPage,
+    RegisterDevice, RotateKeys, RotationStatement, SealedAccountKey, SealedKeyFor, Signature,
+    StartPairing, UpdateDevice, WriteResult,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use serde::de::DeserializeOwned;
@@ -56,6 +57,10 @@ impl Answer {
 /// A new account, or `None` when there is no DynamoDB Local to test against.
 async fn account(limits: &[(&str, &str)]) -> Option<Account> {
     if std::env::var_os("AWS_ENDPOINT_URL_DYNAMODB").is_none() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "AWS_ENDPOINT_URL_DYNAMODB is unset, so CI would test nothing"
+        );
         eprintln!("AWS_ENDPOINT_URL_DYNAMODB is unset; skipping");
         return None;
     }
@@ -160,12 +165,18 @@ async fn create_table(db: &aws_sdk_dynamodb::Client, table: &str) {
 impl Account {
     /// Sends a request as `device`. The path may carry a query.
     async fn call(&self, device: Id, method: &str, path: &str, body: Option<Value>) -> Answer {
+        self.answer(self.event(device, method, path, body)).await
+    }
+
+    /// The event of a request from `device`, signed in when the account was
+    /// set up.
+    fn event(&self, device: Id, method: &str, path: &str, body: Option<Value>) -> Value {
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let query: HashMap<&str, &str> = query
             .split('&')
             .filter_map(|pair| pair.split_once('='))
             .collect();
-        let event = json!({
+        json!({
             "version": "2.0",
             "rawPath": path,
             "headers": {
@@ -184,7 +195,18 @@ impl Account {
             },
             "body": body.map(|body| body.to_string()),
             "isBase64Encoded": false,
-        });
+        })
+    }
+
+    /// A request from `device` whose sign-in was at `auth_time`.
+    async fn call_signed_in(&self, device: Id, auth_time: u64, method: &str, path: &str) -> Answer {
+        let mut event = self.event(device, method, path, None);
+        event["requestContext"]["authorizer"]["jwt"]["claims"]["auth_time"] =
+            json!(auth_time.to_string());
+        self.answer(event).await
+    }
+
+    async fn answer(&self, event: Value) -> Answer {
         let response = handle(&self.app, event).await;
         let status = response["statusCode"].as_u64().expect("a status") as u16;
         let body = response["body"].as_str().expect("a body");
@@ -211,6 +233,25 @@ impl Account {
     ) -> Answer {
         let body = serde_json::to_value(body).unwrap();
         self.call(device, method, path, Some(body)).await
+    }
+
+    /// An item of the account as the table holds it.
+    async fn item(&self, pk: &str, sk: &str) -> Option<HashMap<String, AttributeValue>> {
+        self.app
+            .db
+            .get_item()
+            .table_name(&self.app.config.table)
+            .key("pk", AttributeValue::S(pk.to_owned()))
+            .key("sk", AttributeValue::S(sk.to_owned()))
+            .consistent_read(true)
+            .send()
+            .await
+            .expect("the item is read")
+            .item
+    }
+
+    fn pk(&self) -> String {
+        format!("ACCOUNT#{}", self.id)
     }
 
     fn certificate(&self, signer: &SigningKey, device: Id) -> DeviceCertificate {
@@ -650,6 +691,26 @@ async fn a_rotation_with_a_stale_devices_version() {
     // With the list read again, the rotation keeps a and b and drops c.
     let read: DeviceList = account.get(a, "/v1/devices").await.ok(200);
     assert_eq!(read.devices.len(), 3);
+
+    // A key sealed to the device left out, or two to one device, is refused.
+    let mut left_out = rotation(read.version);
+    left_out.sealed[0].device_id = c;
+    account
+        .send(a, "POST", "/v1/account/keys/rotate", left_out)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    let mut twice = rotation(read.version);
+    twice.sealed.push(twice.sealed[0].clone());
+    account
+        .send(a, "POST", "/v1/account/keys/rotate", twice)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    let mut large = rotation(read.version);
+    large.sealed[0].key.ciphertext = Bytes::from(vec![4; 257]);
+    account
+        .send(a, "POST", "/v1/account/keys/rotate", large)
+        .await
+        .error(413, ErrorCode::TooLarge);
     account
         .send(a, "POST", "/v1/account/keys/rotate", rotation(read.version))
         .await
@@ -682,6 +743,18 @@ async fn a_rotation_with_a_stale_devices_version() {
             .verify_strict(&device.certificate.signing_bytes(), &signature)
             .expect("each device kept holds a certificate from the new key");
     }
+
+    let changes: Changes = account.get(a, "/v1/changes?since=0").await.ok(200);
+    assert!(
+        changes
+            .changes
+            .iter()
+            .any(|change| matches!(change, Change::Keys { epoch: 2, .. }))
+    );
+    assert!(changes.changes.iter().any(|change| matches!(
+        change,
+        Change::Device { device_id, removed: true, .. } if *device_id == c
+    )));
 }
 
 #[tokio::test]
@@ -755,7 +828,14 @@ async fn a_feed_page_cut_by_bytes() {
         listed += page.records.len();
         feeds.insert(page.feed);
         match page.next {
-            Some(next) => after = Some(next),
+            Some(next) => {
+                // A cursor of this listing is none of another kind's.
+                account
+                    .get(a, &format!("/v1/records?kind=other&after={next}"))
+                    .await
+                    .error(400, ErrorCode::BadRequest);
+                after = Some(next);
+            }
             None => break,
         }
     }
@@ -779,4 +859,475 @@ async fn a_feed_page_cut_by_bytes() {
         .ok(200);
     assert_eq!(second.entries.len(), 1);
     assert!(second.next.is_none());
+
+    // A version kept for thirty days is gone from the listing after them.
+    account.app.clock.advance(31 * 86_400);
+    let late: HistoryList = account
+        .call_signed_in(
+            a,
+            account.app.clock.now(),
+            "GET",
+            "/v1/history?kind=note&id=r00",
+        )
+        .await
+        .ok(200);
+    assert!(late.entries.is_empty());
+}
+
+#[tokio::test]
+async fn a_reset() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.register(b).await;
+    for id in ["x", "y"] {
+        account
+            .put_record(a, id, 0, b"before".to_vec())
+            .await
+            .ok::<WriteResult>(200);
+    }
+    account
+        .put_record(a, "x", 1, b"before, again".to_vec())
+        .await
+        .ok::<WriteResult>(200);
+    let pairing = device(100);
+    account
+        .start_pairing(device(3), pairing)
+        .await
+        .ok::<Pairing>(201);
+    let before: chord_account_wire::Account = account.get(a, "/v1/account").await.ok(200);
+    assert_eq!(before.usage.records, 2);
+
+    let reset = account.call(a, "POST", "/v1/account/reset", None).await;
+    assert_eq!(reset.status, 204, "{}", reset.body);
+
+    // The account is empty at once: no keys, no devices, nothing counted.
+    let after: chord_account_wire::Account = account.get(a, "/v1/account").await.ok(200);
+    assert_eq!(after.usage.records, 0);
+    assert_eq!(after.usage.record_bytes, 0);
+    assert_eq!(after.usage.devices, 0);
+    assert_eq!(after.feed, before.feed + 1);
+    account
+        .get(a, "/v1/account/keys")
+        .await
+        .error(404, ErrorCode::NoKeys);
+    account
+        .get(a, "/v1/records")
+        .await
+        .error(403, ErrorCode::DeviceRequired);
+    account
+        .get(b, "/v1/account")
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    // The request removed nothing else: what the account held stays in the
+    // table for the sweep, under a marker that carries the cutoff.
+    let pk = account.pk();
+    let stale = account.item(&pk, "REC#note#y").await.expect("y stays");
+    assert_eq!(stale.get("gen"), Some(&AttributeValue::N("0".into())));
+    let marker = account
+        .item(&pk, "RESET#00000000000000000001")
+        .await
+        .expect("the reset's marker");
+    assert_eq!(marker.get("gen"), Some(&AttributeValue::N("1".into())));
+    assert_eq!(
+        marker.get("sweep_pk"),
+        Some(&AttributeValue::S("SWEEP".into()))
+    );
+    assert_eq!(
+        marker.get("sweep_due"),
+        Some(&AttributeValue::N(NOW.to_string()))
+    );
+
+    // The machine goes on as the account's first, and what it writes is of
+    // the new generation.
+    account.first_machine(a).await;
+    let listed: RecordPage = account.get(a, "/v1/records").await.ok(200);
+    assert!(listed.records.is_empty());
+    account
+        .get(a, "/v1/records/note/x")
+        .await
+        .error(404, ErrorCode::NotFound);
+    let history: HistoryList = account.get(a, "/v1/history?kind=note&id=x").await.ok(200);
+    assert!(history.entries.is_empty());
+    let open: PairingList = account.get(a, "/v1/pairings").await.ok(200);
+    assert!(open.pairings.is_empty());
+    account
+        .start_pairing(device(3), pairing)
+        .await
+        .ok::<Pairing>(201);
+
+    account
+        .put_record(a, "x", 3, b"after".to_vec())
+        .await
+        .error(409, ErrorCode::VersionConflict);
+    let written: WriteResult = account
+        .put_record(a, "x", 0, b"after".to_vec())
+        .await
+        .ok(200);
+    assert_eq!(written.version, 1);
+    let fresh = account.item(&pk, "REC#note#x").await.expect("x is written");
+    assert_eq!(fresh.get("gen"), Some(&AttributeValue::N("1".into())));
+    let history: HistoryList = account.get(a, "/v1/history?kind=note&id=x").await.ok(200);
+    assert!(history.entries.is_empty());
+    let listed: RecordPage = account.get(a, "/v1/records").await.ok(200);
+    assert_eq!(listed.records.len(), 1);
+    let usage: chord_account_wire::Account = account.get(a, "/v1/account").await.ok(200);
+    assert_eq!(usage.usage.records, 1);
+    assert_eq!(usage.usage.devices, 1);
+
+    // The feed begins again at the reset.
+    account
+        .get(a, "/v1/changes?since=0")
+        .await
+        .error(410, ErrorCode::CursorExpired);
+    let changes: Changes = account
+        .get(a, &format!("/v1/changes?since={}", before.feed))
+        .await
+        .ok(200);
+    assert!(matches!(changes.changes[0], Change::Account { feed } if feed == after.feed));
+    assert!(changes.changes.iter().any(|change| matches!(
+        change,
+        Change::Record { record, .. } if record.id == "x" && record.version == 1
+    )));
+}
+
+#[tokio::test]
+async fn signed_out_everywhere() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+
+    let signed_out = account
+        .call(a, "POST", "/v1/account/sign-out-everywhere", None)
+        .await;
+    assert_eq!(signed_out.status, 204, "{}", signed_out.body);
+
+    // A sign-in of that second or before is refused, whatever the device.
+    for device in [a, b, c] {
+        account
+            .get(device, "/v1/account")
+            .await
+            .error(401, ErrorCode::SignedOut);
+    }
+    // After a new sign-in the old devices stay removed, and a new one is not
+    // registered.
+    account
+        .call_signed_in(a, NOW + 1, "GET", "/v1/account")
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+    let seen: chord_account_wire::Account = account
+        .call_signed_in(c, NOW + 1, "GET", "/v1/account")
+        .await
+        .ok(200);
+    assert_eq!(seen.usage.devices, 0);
+    account
+        .call_signed_in(c, NOW + 1, "GET", "/v1/devices")
+        .await
+        .error(403, ErrorCode::DeviceRequired);
+    // The keys stay, so the new device registers under them.
+    let keys: AccountKeys = account
+        .call_signed_in(c, NOW + 1, "GET", "/v1/account/keys")
+        .await
+        .ok(200);
+    assert_eq!(keys.keyring.latest, 1);
+}
+
+#[tokio::test]
+async fn a_deleted_account() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    account
+        .put_record(a, "x", 0, b"one".to_vec())
+        .await
+        .ok::<WriteResult>(200);
+
+    // The sign-in is older than ten minutes.
+    account.app.clock.advance(11 * 60);
+    account
+        .call(a, "DELETE", "/v1/account", None)
+        .await
+        .error(403, ErrorCode::SignInRequired);
+    let fresh = account.app.clock.now() - 60;
+    let deleted = account
+        .call_signed_in(a, fresh, "DELETE", "/v1/account")
+        .await;
+    assert_eq!(deleted.status, 204, "{}", deleted.body);
+
+    account
+        .call_signed_in(a, fresh, "GET", "/v1/account")
+        .await
+        .error(401, ErrorCode::Unauthorized);
+    let pk = account.pk();
+    assert!(account.item(&pk, "META").await.is_none());
+    assert!(account.item(&pk, "KEYS").await.is_none());
+    // What the account held is left to the sweep under the PURGE item.
+    assert!(account.item(&pk, "REC#note#x").await.is_some());
+    let purge = account
+        .item(&format!("PURGE#{}", account.id), "PURGE")
+        .await
+        .expect("the PURGE item");
+    assert_eq!(
+        purge.get("sweep_pk"),
+        Some(&AttributeValue::S("SWEEP".into()))
+    );
+}
+
+#[tokio::test]
+async fn refused_before_the_account_is_read() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+
+    let mut event = account.event(a, "GET", "/v1/account", None);
+    event["headers"]["x-chord-origin-secret"] = json!("another secret");
+    account
+        .answer(event)
+        .await
+        .error(401, ErrorCode::Unauthorized);
+    let mut event = account.event(a, "GET", "/v1/account", None);
+    event["headers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("x-chord-origin-secret");
+    account
+        .answer(event)
+        .await
+        .error(401, ErrorCode::Unauthorized);
+
+    let mut event = account.event(a, "GET", "/v1/account", None);
+    event["headers"]["chord-version"] = json!("0.9.9");
+    account
+        .answer(event)
+        .await
+        .error(426, ErrorCode::UpgradeRequired);
+    let mut event = account.event(a, "GET", "/v1/account", None);
+    event["headers"]["chord-version"] = json!("soon");
+    account
+        .answer(event)
+        .await
+        .error(400, ErrorCode::BadRequest);
+
+    let mut event = account.event(a, "PUT", "/v1/records/note/x", None);
+    event["body"] = json!("x".repeat((1 << 20) + 1));
+    account.answer(event).await.error(413, ErrorCode::TooLarge);
+
+    account
+        .get(a, "/v1/transcripts")
+        .await
+        .error(404, ErrorCode::NotFound);
+    account
+        .get(a, "/v1/nothing")
+        .await
+        .error(404, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn the_feed_and_the_hour() {
+    let Some(account) = account(&[("CHORD_LIMIT_WRITES_PER_HOUR", "2")]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+
+    let written: WriteResult = account.put_record(a, "x", 0, b"one".to_vec()).await.ok(200);
+    // The record is gone from the table, as after the sweep: its change has
+    // nothing to show, and the page still moves past it.
+    account
+        .app
+        .db
+        .delete_item()
+        .table_name(&account.app.config.table)
+        .key("pk", AttributeValue::S(account.pk()))
+        .key("sk", AttributeValue::S("REC#note#x".into()))
+        .send()
+        .await
+        .expect("the record is deleted");
+    let changes: Changes = account
+        .get(a, &format!("/v1/changes?since={}", written.feed - 1))
+        .await
+        .ok(200);
+    assert!(changes.changes.is_empty());
+    assert_eq!(changes.next_since, written.feed);
+    assert!(!changes.more);
+    let changes: Changes = account
+        .get(a, &format!("/v1/changes?since={}", written.feed))
+        .await
+        .ok(200);
+    assert!(changes.changes.is_empty());
+    account
+        .get(a, &format!("/v1/changes?since={}", written.feed + 1))
+        .await
+        .error(400, ErrorCode::BadRequest);
+
+    account
+        .put_record(a, "y", 0, b"two".to_vec())
+        .await
+        .ok::<WriteResult>(200);
+    let limited = account
+        .put_record(a, "z", 0, b"three".to_vec())
+        .await
+        .error(429, ErrorCode::RateLimited);
+    assert!(limited.retry_after.is_some_and(|seconds| seconds <= 3600));
+    account
+        .call(a, "DELETE", "/v1/records/note/y?if_version=1", None)
+        .await
+        .error(429, ErrorCode::RateLimited);
+    // The next hour counts from nothing.
+    account.app.clock.advance(3600);
+    account
+        .put_record(a, "z", 0, b"three".to_vec())
+        .await
+        .ok::<WriteResult>(200);
+}
+
+#[tokio::test]
+async fn a_device_and_its_sizes() {
+    let Some(account) = account(&[("CHORD_LIMIT_DEVICES", "2")]).await else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+
+    let update = UpdateDevice {
+        chord_version: Some("1.5.0".into()),
+        label: Some(Bytes::from(b"another label".to_vec())),
+    };
+    let updated: chord_account_wire::Device = account
+        .send(a, "PATCH", "/v1/devices/me", update)
+        .await
+        .ok(200);
+    assert_eq!(updated.chord_version, "1.5.0");
+    assert_eq!(updated.label, Bytes::from(b"another label".to_vec()));
+    assert!(updated.current);
+    let large = UpdateDevice {
+        chord_version: None,
+        label: Some(Bytes::from(vec![1; 1025])),
+    };
+    account
+        .send(a, "PATCH", "/v1/devices/me", large)
+        .await
+        .error(413, ErrorCode::TooLarge);
+    let mut registration = account.registration(b);
+    registration.label = Bytes::from(vec![1; 1025]);
+    account
+        .send(b, "POST", "/v1/devices", registration)
+        .await
+        .error(413, ErrorCode::TooLarge);
+    let mut registration = account.registration(b);
+    registration.chord_version = "1".repeat(65);
+    account
+        .send(b, "POST", "/v1/devices", registration)
+        .await
+        .error(413, ErrorCode::TooLarge);
+
+    let settings = AccountSettings {
+        transcript_retention_days: Some(30),
+    };
+    let set: AccountSettings = account
+        .send(a, "PUT", "/v1/account/settings", settings.clone())
+        .await
+        .ok(200);
+    assert_eq!(set, settings);
+
+    account.register(b).await;
+    account
+        .send(c, "POST", "/v1/devices", account.registration(c))
+        .await
+        .error(413, ErrorCode::QuotaExceeded);
+    // A device removes itself, and its token is of no more use.
+    let removed = account.call(b, "DELETE", "/v1/devices/me", None).await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    account
+        .get(b, "/v1/account")
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+    account
+        .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
+        .await
+        .error(404, ErrorCode::NotFound);
+    account.register(c).await;
+}
+
+#[tokio::test]
+async fn a_pairing_at_its_edges() {
+    let Some(account) = account(&[("CHORD_LIMIT_PAIRINGS_PER_HOUR", "2")]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let (joiner, other, pairing) = (device(2), device(3), device(102));
+
+    let large = StartPairing {
+        pairing_id: pairing,
+        msg_a: Bytes::from(vec![1; 65]),
+        platform: Platform::Linux,
+        chord_version: VERSION.into(),
+    };
+    account
+        .send(joiner, "POST", "/v1/pairings", large)
+        .await
+        .error(413, ErrorCode::TooLarge);
+
+    account
+        .start_pairing(joiner, pairing)
+        .await
+        .ok::<Pairing>(201);
+    let large = AnswerPairing {
+        msg_b: Bytes::from(b"msg b".to_vec()),
+        sealed: Bytes::from(vec![1; 257]),
+    };
+    account
+        .send(a, "POST", &format!("/v1/pairings/{pairing}/answer"), large)
+        .await
+        .error(413, ErrorCode::TooLarge);
+    account.answer_pairing(a, pairing).await.ok::<Pairing>(200);
+
+    // Only the device that started a pairing sees its answer or finishes it.
+    account
+        .get(other, &format!("/v1/pairings/{pairing}"))
+        .await
+        .error(403, ErrorCode::DeviceRequired);
+    account
+        .finish_pairing(other, pairing, PairingOutcome::Mismatch)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+    account
+        .finish_pairing(a, pairing, PairingOutcome::Joined)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+
+    // A pairing past its ten minutes is kept a day as expired, and its id is
+    // free after that.
+    account.app.clock.advance(11 * 60);
+    account
+        .start_pairing(other, pairing)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+    account.app.clock.advance(86_400);
+    let again: Pairing = account.start_pairing(other, pairing).await.ok(201);
+    assert_eq!(again.state, PairingState::Pending);
+    account
+        .get(joiner, &format!("/v1/pairings/{pairing}"))
+        .await
+        .error(403, ErrorCode::DeviceRequired);
+
+    account
+        .start_pairing(device(4), device(104))
+        .await
+        .ok::<Pairing>(201);
+    account
+        .start_pairing(device(5), device(105))
+        .await
+        .error(429, ErrorCode::RateLimited);
 }
