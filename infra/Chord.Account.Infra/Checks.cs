@@ -166,8 +166,8 @@ internal static partial class Checks
             "the GitHub hash key is generated once and retained");
         var client = main.Named("StorageGitHubClientSecret");
         Require(
-            Text(client["DeletionPolicy"]) == "Retain" && Text(client["UpdateReplacePolicy"]) == "Retain",
-            "the GitHub App's client secret is retained");
+            Text(client["DeletionPolicy"]) == "RetainExceptOnCreate" && Text(client["UpdateReplacePolicy"]) == "Retain",
+            "the GitHub App's client secret is retained once the stack that made it stands");
         Require(
             Text(main.Named("StorageSigningKey")["Properties"]!["KeySpec"]) == "RSA_2048"
                 && Text(main.Named("StorageSigningKey")["Properties"]!["KeyUsage"]) == "SIGN_VERIFY",

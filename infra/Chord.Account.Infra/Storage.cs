@@ -102,7 +102,7 @@ internal sealed class Storage : Construct
             Name = GitHubClientSecretName,
             Description = "Chord account: the GitHub App's client secret",
         });
-        GitHubClientSecret.ApplyRemovalPolicy(RemovalPolicy.RETAIN);
+        GitHubClientSecret.ApplyRemovalPolicy(RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE);
 
         OriginSecret = new Secret(this, "OriginSecret", new SecretProps
         {

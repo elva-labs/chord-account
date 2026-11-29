@@ -107,7 +107,7 @@ Its value is in no template, but anyone who can read a function's configuration 
 
 The tables, the bucket for transcripts and assets, the KMS keys, the GitHub hash key and the client secret are retained when the main stack is deleted. The account table also has point-in-time recovery: it can be restored, as a new table, to any moment in the last 35 days, and deleted items stay in that history for as long. A re-created stack makes new, empty ones, without any existing account, unless the retained resources are imported into it, as `cdk import` does.
 
-The client secret has a fixed name, so creating the stack again fails while a secret of that name exists. If it is scheduled for deletion, restore it first:
+The client secret has a fixed name, so creating the stack again fails while a secret of that name exists. It is kept from the moment the stack that made it stands: when the stack's first creation fails and rolls back, the secret is deleted with it, so a second attempt does not meet the name. If it is scheduled for deletion, restore it first:
 
 ```sh
 aws secretsmanager restore-secret --region eu-north-1 --secret-id chord-account/github-app-client-secret
