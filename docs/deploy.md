@@ -147,7 +147,7 @@ Its role allows:
 | Actions | On |
 | --- | --- |
 | `dynamodb:GetItem`, `PutItem`, `UpdateItem` | The account table: every item in the partitions whose `pk` begins `ACCOUNT#` or `GITHUB#`, whatever its sort key. |
-| `dynamodb:BatchGetItem`, `BatchWriteItem`, `DeleteItem`, `DescribeTable`, `DescribeTimeToLive`, `GetItem`, `PutItem`, `Query`, `Scan`, `UpdateItem` | The OpenIddict table. |
+| `dynamodb:BatchGetItem`, `BatchWriteItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The OpenIddict table. |
 | `dynamodb:Query` | The OpenIddict table's two indexes. |
 | `dynamodb:PutItem`, `Scan` | The key ring's table. |
 | `kms:GetPublicKey`, and `kms:Sign` with `RSASSA_PKCS1_V1_5_SHA_256` | The signing key. |

@@ -12,9 +12,8 @@ internal static partial class Checks
     private static readonly string[] IssuerGrants = Grants(
         ("logs:CreateLogStream logs:PutLogEvents", "IssuerLogs"),
         ("dynamodb:GetItem dynamodb:PutItem dynamodb:UpdateItem", "StorageAccountTable"),
-        ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:DeleteItem dynamodb:DescribeTable "
-            + "dynamodb:DescribeTimeToLive dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:Scan "
-            + "dynamodb:UpdateItem", "StorageOpenIddictTable"),
+        ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:DeleteItem dynamodb:GetItem dynamodb:PutItem "
+            + "dynamodb:Query dynamodb:UpdateItem", "StorageOpenIddictTable"),
         ("dynamodb:Query", "StorageOpenIddictTable/index/ApplicationId-index"),
         ("dynamodb:Query", "StorageOpenIddictTable/index/Subject-index"),
         ("dynamodb:PutItem dynamodb:Scan", "StorageKeyRingTable"),

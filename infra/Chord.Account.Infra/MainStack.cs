@@ -136,13 +136,13 @@ internal sealed class MainStack : Stack
                 // ForAllValues holds for a request that names no key at all.
                 ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
             });
-        // What the OpenIddict stores call. The package describes the table when it starts.
+        // What the OpenIddict stores call while serving requests. The issuer neither sets the table up nor prunes it,
+        // which are the only callers of DescribeTable, DescribeTimeToLive and Scan.
         issuer.Allow(
             new[]
             {
-                "dynamodb:BatchGetItem", "dynamodb:BatchWriteItem", "dynamodb:DeleteItem",
-                "dynamodb:DescribeTable", "dynamodb:DescribeTimeToLive", "dynamodb:GetItem", "dynamodb:PutItem",
-                "dynamodb:Query", "dynamodb:Scan", "dynamodb:UpdateItem",
+                "dynamodb:BatchGetItem", "dynamodb:BatchWriteItem", "dynamodb:DeleteItem", "dynamodb:GetItem",
+                "dynamodb:PutItem", "dynamodb:Query", "dynamodb:UpdateItem",
             },
             new[] { storage.OpenIddictTable.TableArn });
         issuer.Allow(
