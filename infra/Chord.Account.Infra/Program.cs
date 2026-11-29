@@ -2,7 +2,8 @@ using Amazon.CDK;
 using Chord.Account.Infra;
 
 // Two stacks: the edge stack in us-east-1, where CloudFront requires its certificate and its web ACL, and the
-// main stack in eu-north-1 with everything else. The design's deployment section says what each holds.
+// main stack in eu-north-1 with everything else. The design's deployment section says what each holds. Every synth
+// checks the templates it produced and fails when one breaks what Checks asserts.
 var app = new App();
 var settings = Settings.From(app);
 
@@ -20,4 +21,4 @@ _ = new MainStack(app, "ChordAccount", settings, edge, new StackProps
     Description = "Chord account: the issuer, the sync API, their storage and the pages",
 });
 
-app.Synth();
+Checks.Run(app.Synth(), settings);
