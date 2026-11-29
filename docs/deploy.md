@@ -10,6 +10,7 @@ A run builds the sync API as a static musl binary and the issuer with Native AOT
 - **The GitHub OIDC provider**, `token.actions.githubusercontent.com`, with the audience `sts.amazonaws.com`.
 - **A deploy role** that the provider can assume, described below.
 - **The CDK bootstrap**, in both `us-east-1` and `eu-north-1`. The workflow does this when started by hand with the bootstrap option ticked.
+- **A Lambda concurrency limit of at least 170** in `eu-north-1`. The two functions reserve 70, and AWS keeps 100 unreserved. A new account may have a lower limit, which is raised through Service Quotas.
 
 ### The deploy role
 
@@ -76,7 +77,7 @@ One secret, on the `prod` environment:
 | --- | --- |
 | `GH_APP_CLIENT_SECRET` | A client secret of the GitHub App. |
 
-The CDK app receives the domain, the hosted zone and the client id as context values named `domain`, `hostedZone` and `githubClientId`. The client secret never passes through the CDK or CloudFormation. The main stack creates an empty Secrets Manager secret named `chord-account/github-app-client-secret`, and after each deploy the workflow writes the environment secret into it. When that secret does not exist yet, the step is skipped.
+The CDK app receives the domain, the hosted zone and the client id as context values named `domain`, `hostedZone` and `githubClientId`. A fourth, `minChordVersion`, sets the oldest Chord that may sync; it is `0.0.0` when not given, and the workflow does not pass it. Without `domain`, `npx cdk synth` uses a placeholder domain and stand-ins for the functions, so it needs nothing built. The client secret never passes through the CDK or CloudFormation. The main stack creates an empty Secrets Manager secret named `chord-account/github-app-client-secret`, and after each deploy the workflow writes the environment secret into it. When that secret does not exist yet, the step is skipped.
 
 ## The GitHub App
 
@@ -88,5 +89,77 @@ Sign-in uses a GitHub App with no permissions. Its callback URL is `https://<dom
 2. Create the `prod` environment and set the variables and the secret above.
 3. Start the Deploy workflow by hand with the bootstrap option ticked. It bootstraps both regions and then deploys.
 4. Detach `AdministratorAccess` from the deploy role.
+5. Confirm that `https://<domain>/.well-known/openid-configuration` answers.
+
+API Gateway reads the issuer's discovery document when it creates the sync API's authorizer, so on the first deploy the issuer has to serve it as soon as the distribution and the DNS records exist, before the GitHub App's client secret has been written.
 
 Every later push to `main` that passes CI deploys.
+
+## What the functions are given
+
+Both functions run behind an HTTP API on the `$default` stage and take their settings from environment variables. CloudFront adds the header `x-chord-origin-secret` to every request it sends to either API, and a function refuses an HTTP request whose header differs from `CHORD_ORIGIN_SECRET`.
+
+### The issuer
+
+| Variable | Holds |
+| --- | --- |
+| `CHORD_ISSUER` | The issuer's URL, `https://<domain>/` with the trailing slash. It is the `iss` claim as the authorizer compares it. |
+| `CHORD_ORIGIN_SECRET` | The expected value of `x-chord-origin-secret`. |
+| `CHORD_ACCOUNT_TABLE` | The account table's name. |
+| `CHORD_OPENIDDICT_TABLE` | The OpenIddict table's name. |
+| `CHORD_KEY_RING_TABLE` | The name of the Data Protection key ring's table, keyed by the string `id`. |
+| `CHORD_KEY_RING_KEY_ARN` | The KMS key that wraps the key ring. |
+| `CHORD_SIGNING_KEY_ARN` | The RSA 2048 KMS key that signs tokens. |
+| `CHORD_GITHUB_CLIENT_ID` | The GitHub App's client id. Empty when `GH_APP_CLIENT_ID` is not set. |
+| `CHORD_GITHUB_CLIENT_SECRET_ARN` | The secret holding the GitHub App's client secret. It has no value until the workflow writes one. |
+| `CHORD_GITHUB_HASH_KEY_ARN` | The secret holding the GitHub hash key: 32 letters and digits, whose ASCII bytes are the HMAC key. |
+
+Its role allows:
+
+| Actions | On |
+| --- | --- |
+| `dynamodb:GetItem`, `PutItem`, `UpdateItem` | The account table, items whose `pk` begins `ACCOUNT#` or `GITHUB#`. |
+| `dynamodb:BatchGetItem`, `BatchWriteItem`, `DeleteItem`, `DescribeTable`, `DescribeTimeToLive`, `GetItem`, `PutItem`, `Query`, `Scan`, `UpdateItem` | The OpenIddict table. |
+| `dynamodb:Query` | The OpenIddict table's two indexes. |
+| `dynamodb:PutItem`, `Scan` | The key ring's table. |
+| `kms:GetPublicKey`, and `kms:Sign` with `RSASSA_PKCS1_V1_5_SHA_256` | The signing key. |
+| `kms:Decrypt`, `Encrypt` | The key ring's key. |
+| `secretsmanager:GetSecretValue` | The hash key and the client secret. |
+| `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
+
+It has 1,024 MB, a 29 second timeout and a reserved concurrency of 20.
+
+### The sync API
+
+| Variable | Holds |
+| --- | --- |
+| `CHORD_ORIGIN_SECRET` | The expected value of `x-chord-origin-secret`. |
+| `CHORD_ACCOUNT_TABLE` | The account table's name. Its `sweep` index projects the keys only. |
+| `CHORD_BUCKET` | The bucket for transcripts and assets. |
+| `CHORD_MIN_VERSION` | The oldest Chord version that may sync. |
+| `CHORD_LIMIT_RECORDS` | Records an account may hold: 1000000. |
+| `CHORD_LIMIT_RECORD_BYTES` | A record's body, in bytes: 262144. |
+| `CHORD_LIMIT_TOTAL_RECORD_BYTES` | All record bodies, in bytes: 4294967296. |
+| `CHORD_LIMIT_STORAGE_BYTES` | Transcripts, in bytes: 1073741824. |
+| `CHORD_LIMIT_SEGMENT_BYTES` | A segment, in bytes: 16777216. |
+| `CHORD_LIMIT_ASSETS` | Assets an account may hold: 32. |
+| `CHORD_LIMIT_ASSET_BYTES` | An asset, in bytes: 8388608. |
+| `CHORD_LIMIT_TOTAL_ASSET_BYTES` | All assets, in bytes: 268435456. |
+| `CHORD_LIMIT_DEVICES` | Registered devices: 20. |
+| `CHORD_LIMIT_WRITES_PER_HOUR` | Record writes and deletes an hour: 1200. |
+| `CHORD_LIMIT_SEGMENTS_PER_HOUR` | Segments begun an hour: 240. |
+| `CHORD_LIMIT_PAIRINGS_PER_HOUR` | Pairings started an hour: 5. |
+
+Its role allows:
+
+| Actions | On |
+| --- | --- |
+| `dynamodb:BatchGetItem`, `BatchWriteItem`, `ConditionCheckItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
+| `dynamodb:Query` | The `sweep` index. |
+| `s3:DeleteObject`, `GetObject`, `PutObject` | Objects under `t/` and `a/`. |
+| `s3:ListBucket` | The bucket, for the prefixes `t/` and `a/`. |
+| `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
+
+Because listing is limited to those prefixes, S3 may answer a `HeadObject` for a missing object with 403 rather than 404.
+
+It has 512 MB, a 5 minute timeout for the sweep and a reserved concurrency of 50. Once an hour EventBridge invokes it with `{"source":"chord.sweep"}`, which is how it tells the sweep from a request.
