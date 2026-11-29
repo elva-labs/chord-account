@@ -145,7 +145,7 @@ The API verifies the signature against the ASPK when a device registers and refu
 
 A device's record on the server carries, in clear, its platform (`macos`, `linux`, `windows`), the Chord version it last reported, when it registered and when it was last seen. Its name, such as "Mac mini", is a label encrypted as above, because a machine's name is personal.
 
-The account counts the changes to its set of devices: the devices version starts at 0 and goes up by one each time a device registers or is removed. The device list carries it.
+The account counts the changes to its set of devices: the devices version starts at 0 and goes up by one each time a device registers, each time devices are removed, and each time the keys are rotated. The device list carries it.
 
 ### A new account key
 
@@ -170,7 +170,7 @@ Two kinds of device pass step 2 and should still get no key. A removed machine's
 
 The server keeps every rotation statement, one per epoch after the first. `GET /v1/account/keys?after_epoch=<n>` returns the statements for every epoch above `n`, in order.
 
-Every other device learns of the new epoch from the change feed. It fetches the keys with the epoch it holds, and verifies the statements in order: each must be signed by the ASPK the one before it established, starting from the ASPK the device trusts, and each must start at the epoch the one before ended at. It opens its sealed key with its DXK, checks that the key derives the ASPK the last statement names, replaces its stored account key, and encrypts its own label again under the new epoch with `PATCH /v1/devices/me`. A machine that was off through several rotations holds a sealed key only from the last one it was kept in; if a later rotation left it out, it has been removed. It refuses a new ASPK without a chain of statements that verifies, and tells the user. Until a machine has written its label again, others show the label it last wrote, which the keyring still opens.
+Every other device learns of the new epoch from the change feed. It fetches the keys with the epoch it holds, and verifies the statements in order: each must be signed by the ASPK the one before it established, starting from the ASPK the device trusts, and each must start at the epoch the one before ended at. It opens its sealed key with its DXK, checks that the key derives the ASPK the last statement names, replaces its stored account key, and encrypts its own label again under the new epoch with `PATCH /v1/devices/me`. A machine that was off through several rotations holds a sealed key only from the last one it was kept in; if a later rotation left it out, it has been removed. It refuses a new ASPK without a chain of statements that verifies, and tells the user. Until a machine has written its label again, others show the label it last wrote, which the keyring still opens. Writing a label is not a change in the feed; a machine reads the labels with the device list.
 
 The old account key stops working: it derives an ASK the API no longer accepts, and it unwraps no keyring the server still holds.
 
@@ -579,9 +579,9 @@ An error is a status and a body:
 | 409 | `keys_exist` | |
 | 409 | `schema_newer` | |
 | 409 | `pairing_closed` | the pairing is not in a state the request can move it from, or has expired |
-| 409 | `devices_changed` | the set of devices changed since the request's devices version |
+| 409 | `devices_changed` | the set of devices or the keys changed since the request's devices version |
 | 410 | `cursor_expired` | the feed position is older than the feed keeps |
-| 413 | `too_large` | a body, record, segment or asset is over its limit |
+| 413 | `too_large` | a body, record, segment, asset or field is over its limit |
 | 413 | `quota_exceeded` | a count or the storage limit would be exceeded |
 | 426 | `upgrade_required` | with `min_version`, the oldest Chord the API accepts |
 | 429 | `rate_limited` | with `retry_after`, in seconds |
@@ -609,7 +609,7 @@ The body of each request and response is a type in the wire crate, named after t
 |---|---|---|---|
 | `GET /v1/account/keys?after_epoch=<n>` | | `AccountKeys`: ASPK, keyring, the rotation statements for every epoch above `n`, in order; all of them without `after_epoch` | no |
 | `PUT /v1/account/keys` | `CreateKeys`: ASPK, keyring, this device's registration | `Device`, 201 | no |
-| `POST /v1/account/keys/rotate` | `RotateKeys`: statement, keyring, certificates, sealed keys, the devices version | `AccountKeys` | yes |
+| `POST /v1/account/keys/rotate` | `RotateKeys`: statement, keyring, certificates, sealed keys, the devices version | `AccountKeys`, with the new statement alone | yes |
 | `GET /v1/devices/me/sealed-key` | | `SealedAccountKey` | yes |
 
 **Devices**
@@ -668,7 +668,7 @@ Endpoints without the column need a registered device.
 
 Every change to an account gets the next number in the account's feed: a record written or deleted, a device added or removed, new keys, a pairing started or moved to another state, a transcript removed, or the account's settings changed. The number is allocated in the same transaction as the change, conditioned on the previous number, so numbers have no gaps and a reader never sees a later change without the earlier ones.
 
-`GET /v1/changes?since=<n>` returns the changes after `n` in order, with the current form of each changed record inline, each record once, up to `limit` (default 200, at most 500) and up to 4 MiB of response, whichever comes first, since a Lambda response is at most 6 MB. A page holds at least one change and can hold fewer than were asked for. `more` says whether there are more. Each change has a `type`, one of `record`, `device`, `keys`, `pairing`, `transcript` and `account`; a Chord skips types it does not know. A `transcript` change names the session whose transcript was removed, whether by the limit, the retention or the user. The feed keeps 90 days; an older `since` gets `410 cursor_expired`, and Chord lists every record again.
+`GET /v1/changes?since=<n>` returns the changes after `n` in order, with the current form of each changed record inline, each record once, up to `limit` (default 200, at most 500) and up to 4 MiB of response, whichever comes first, since a Lambda response is at most 6 MB. A page can hold fewer changes than were asked for. A change to a record that the sweep has since removed is left out, so a page can hold none and still move the position on. `more` says whether there are more. Each change has a `type`, one of `record`, `device`, `keys`, `pairing`, `transcript` and `account`; a Chord skips types it does not know. A `transcript` change names the session whose transcript was removed, whether by the limit, the retention or the user. The feed keeps 90 days; an older `since` gets `410 cursor_expired`, and Chord lists every record again.
 
 A new machine lists the records with `GET /v1/records`, in pages bounded by count and by bytes in the same way, which also returns the feed position when the listing began, and follows the feed from there.
 
@@ -706,6 +706,8 @@ The records limit is set where notes and the session list never meet it. Each se
 
 The API counts writes, segments and pairings in hourly counters on the account and answers `429 rate_limited` past them.
 
+Some fields have limits of their own, in bytes: a device's label 1,024, a Chord version 64, a SPAKE2 message 64, the account key sealed in a pairing 256, and each part of an account key sealed in a rotation 256. The limit on registered devices can be set no higher than 32, because a reset removes every device in one transaction, and a DynamoDB transaction holds 100 items.
+
 In front of that are three coarser bounds. CloudFront's web ACL limits each IP address to 100 requests in five minutes on `/connect/*` and `/auth/*` and 1,500 on `/v1/*`. Each HTTP API throttles its stage to a burst of 2,000 and 1,000 requests a second; that throttle is one bucket for every caller, so it is set well above ordinary traffic and is there to bound cost, not to be fair. Each function has a reserved concurrency, which is the ceiling on what a flood can cost.
 
 ## Storage
@@ -725,16 +727,19 @@ The API and the issuer share one DynamoDB table with a string partition key `pk`
 | `ACCOUNT#<id>` | `REC#<kind>#<record>` | the record, with its size and the Chord version that wrote it | |
 | `ACCOUNT#<id>` | `HIST#<kind>#<record>#<version>` | a replaced version with its schema and writer, why, when | after 30 days |
 | `ACCOUNT#<id>` | `FEED#<n>` | the change | after 90 days |
-| `ACCOUNT#<id>` | `PAIRING#<pairing>` | the joiner's device id, platform, Chord version, SPAKE2 messages, sealed key, the answering device, state, created | a day after it closes |
+| `ACCOUNT#<id>` | `PAIRING#<pairing>` | the joiner's device id, platform, Chord version, SPAKE2 messages, sealed key, the answering device, state, created. Its id can start a pairing again once this item's time has passed | a day after it closes |
 | `ACCOUNT#<id>` | `TRANSCRIPT#<session>` | bytes, segment count, last upload, removed at | |
 | `ACCOUNT#<id>` | `SEG#<session>#<n>` | size, SHA-256, epoch, base, more, state, upload id, committed | |
 | `ACCOUNT#<id>` | `ASSET#<asset>` | size, SHA-256, epoch, state, upload id, committed | |
 | `ACCOUNT#<id>` | `RATE#<counter>#<hour>` | a count | after two hours |
+| `ACCOUNT#<id>` | `RESET#<generation>` | a reset whose leftovers are to remove: `gen`, the generation the reset began, `sweep_pk = SWEEP` and `sweep_due` | |
 | `PURGE#<id>` | `PURGE` | a deleted account to remove, `sweep_pk = SWEEP` and `sweep_due` | |
 
 Last seen is written at most once an hour per device.
 
 A deleted `REC` item carries no `ttl`. It carries `sweep_pk = SWEEP` and a `sweep_due` 90 days after the deletion, and the sweep removes it, because the `records` counter has to go down in the same transaction and DynamoDB's own expiry changes no counter.
+
+`REC`, `HIST`, `FEED`, `ROTATION`, `PAIRING`, `TRANSCRIPT`, `SEG` and `ASSET` items carry `gen` N, the account's `generation` when the item was written. A reset raises `generation` by one and removes none of these items itself. From then on an item whose `gen` is below the account's `generation` is absent to every read, and a write that finds one where it would put a new item writes over it and counts it as nothing. The cutoff is a generation and not a time or a feed position, because neither tells an item written before the reset from one written just after it: the two can fall in the same second, and a new item can take the sort key of an old one, as a record written again under its id does, or the next account key's `ROTATION#2`. Every one of these items is written in a transaction conditioned on the feed position in `META`, and the reset moves that position, so a write prepared before the reset cannot commit after it without reading `META`, and with it the new generation, again.
 
 The four items both functions read are fixed attribute by attribute, since each function is written against them separately. `S` is a string, `N` a number, `B` bytes and `M` a map; times are seconds since 1970.
 
@@ -756,6 +761,7 @@ The four items both functions read are fixed attribute by attribute, since each 
 | `signed_out_at` | N | 0 until the account is signed out everywhere | the API |
 | `feed` | N | the feed position, 0 at creation; the first change is 1 | the API |
 | `feed_floor` | N | the lowest position the feed still holds | the API |
+| `generation` | N | the resets the account has had, 0 when absent | the API |
 | `devices_version` | N | the devices version, 0 at creation | the API |
 | `schemas` | M | kind to the highest schema written, N | the API |
 | `records`, `record_bytes` | N | records held, and the bytes of their bodies | the API |
@@ -789,11 +795,15 @@ An account is created by the issuer in one `TransactWriteItems`: a put of `LINK`
 
 DynamoDB removes an expired item some time after its `ttl`, up to a few days. Nothing relies on the removal: every read of a `REVOKED`, `PAIRING`, `HIST` or `RATE` item ignores one whose `ttl` has passed, and a `REVOKED` item read late only refuses a token that has expired anyway.
 
-A write of a record is one transaction: the `META` feed position moves from `n` to `n + 1` on the condition that it is `n`; the record is put on the condition that its version is the one the write names; the usage counters are changed by the difference; the feed item `n + 1` is put; and the replaced version is copied to a `HIST` item. A transaction that fails on the feed position is retried.
+A write of a record is one transaction: the `META` feed position moves from `n` to `n + 1` on the condition that it is `n`; the record is put on the condition that its version is the one the write names; the usage counters are changed by the difference; the feed item `n + 1` is put; and the replaced version is copied to a `HIST` item. A transaction that fails on the feed position is retried. Every transaction that only a registered device may make also checks that the caller's `DEVICE` item is still there, so a device removed while its request was under way writes nothing.
+
+A reset is one transaction: every `DEVICE` item is deleted and a `REVOKED` item put for each but the caller's; `KEYS` is deleted; in `META` the counters of records, transcripts and assets and `schemas` are emptied, `devices` goes to 0, `devices_version` and `generation` go up by one, and `feed_floor` becomes the position of the reset's own change, the one feed item it puts; and a `RESET#<generation>` item is put for the sweep, with the new generation as `gen` and a `sweep_due` of now. The account is consistent from the moment the transaction commits, and the request deletes nothing else.
+
+A deletion of the account is one transaction as well: `META`, `KEYS` and `LINK` are deleted and the `PURGE` item is put, due now. With `META` gone every token of the account is refused, and the sweep removes what is left.
 
 ### The sweep
 
-The sweep is a function of its own, made from the API's program, which runs every hour on a schedule. It reads the `sweep` index for items due and, for each account: raises the feed floor to the first feed item younger than 89 days, removes transcripts past the account's retention, removes segments and assets begun more than a day ago and never committed, and the objects of uploads that were replaced, and sets the next run a day later. For each deleted record that is due it deletes the item and lowers `records` by one, in one transaction on the condition that the item is still a deleted record. For each `PURGE` item it deletes the account's remaining items and objects, then the `PURGE` item.
+The sweep is a function of its own, made from the API's program, which runs every hour on a schedule. It reads the `sweep` index for items due and, for each account: raises the feed floor to the first feed item younger than 89 days, removes transcripts past the account's retention, removes segments and assets begun more than a day ago and never committed, and the objects of uploads that were replaced, and sets the next run a day later. For each deleted record that is due it deletes the item and lowers `records` by one, in one transaction on the conditions that the item is still a deleted record, that its `gen` is the account's `generation`, and that `META` still has that generation; a deleted record of an earlier generation is left to the `RESET` item. For each `RESET` item that is due it deletes the account's `REC`, `HIST`, `FEED`, `ROTATION`, `PAIRING`, `TRANSCRIPT`, `SEG` and `ASSET` items whose `gen` is below the `RESET` item's, each on the condition that its `gen` is still below it, and each object that no item left names, then the `RESET` item. It changes no counter in doing so, since the reset emptied them, and touches no `META`, `KEYS`, `DEVICE`, `REVOKED` or `RATE` item. For each `PURGE` item it deletes the account's remaining items and objects, then the `PURGE` item.
 
 ### Other tables
 
@@ -822,7 +832,7 @@ The CDK app, in C#, has two stacks.
 
 On the pages path alone, CloudFront functions serve `/` from `index.html` and a path such as `/sign-in` from `sign-in.html`, and answer a path with no file with `404.html` and the status 404. The error answers of the issuer and the API pass through unchanged. The pages are sent with a content security policy that allows no script and nothing from another origin. Its `form-action` names the account's own origin, `https://github.com` and `http://127.0.0.1:*`, because a browser may apply it to every redirect that follows a form post, and signing in redirects to GitHub and to Chord's loopback. The icon has a policy of its own, which allows its inline style.
 
-The functions run on `provided.al2023` on arm64. The API is a static musl binary, and the sweep's function is made from the same one. The sweep has five minutes to run in. The API's function has 29 seconds, since API Gateway gives up on a request after 30.
+The functions run on `provided.al2023` on arm64. The API is a static musl binary, and the sweep's function is made from the same one. The sweep has five minutes to run in. The program does not hold the sweep: given the sweep's event it writes one line to its log and changes nothing, so no deleted record, reset, deleted account or old feed item is cleared away, and the feed floor rises only at a reset. Nor does it hold transcripts and assets, whose paths it answers with 404. The API's function has 29 seconds, since API Gateway gives up on a request after 30.
 
 The issuer is published with Native AOT for `provided.al2023`, for its start time. OpenIddict, ASP.NET Data Protection and the DynamoDB stores lean on reflection, and the signing goes through a custom provider, yet the publish gives no trim or AOT warnings. It treats them as errors, and CI runs it on every change. That the binary runs a token round trip under the Lambda runtime emulator (pushed request, sign-in, code, tokens signed through the KMS signature provider, and refresh) was shown once by hand on 2026-11-29. That API Gateway's authorizer accepts those tokens is shown at the first deployment.
 
