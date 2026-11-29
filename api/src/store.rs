@@ -295,7 +295,7 @@ impl Meta {
                 .opt_str("terms_version")?
                 .unwrap_or_default()
                 .to_owned(),
-            terms_at: item.num("terms_at")?,
+            terms_at: item.opt_num("terms_at")?.unwrap_or(0),
             signed_out_at: item.num("signed_out_at")?,
             feed: item.num("feed")?,
             feed_floor: item.num("feed_floor")?,
