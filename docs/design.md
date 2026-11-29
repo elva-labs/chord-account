@@ -214,14 +214,14 @@ Chord opens the system browser at the authorize endpoint with the `request_uri`,
 
 ### The browser's path
 
-1. The authorize endpoint finds no sign-in cookie and redirects to the static `/sign-in` page, passing the path and query to return to.
-2. The page shows the terms and privacy links and one button, "Accept and continue with GitHub". The button posts a form to `/auth/github` with the return path and the terms version. Pressing it is accepting the terms.
-3. The issuer checks that the return path is its own authorize endpoint, keeps it in the state of a GitHub authorization request, and redirects to GitHub.
+1. The authorize endpoint finds no sign-in cookie, keeps the path and query to return to in a cookie of its own, and redirects to the static `/sign-in` page. That cookie is `__Host-chord-return`: Secure, HttpOnly, SameSite=Lax, ten minutes, protected with ASP.NET Data Protection.
+2. The page, which has no script, shows links to `/terms` and `/privacy` and one button, "Accept and continue with GitHub". The button posts a form to `/auth/github` that holds only the terms version, in the field `terms_version`. Pressing it is accepting the terms.
+3. The issuer reads the return path from `__Host-chord-return`, clears the cookie and checks that the path is its own authorize endpoint. It keeps the path in the state of a GitHub authorization request and redirects to GitHub. A post that arrives without the cookie is sent to `/expired`.
 4. GitHub returns to `/auth/github/callback`. The issuer exchanges the code, reads the user's numeric id, login and avatar URL from `GET /user`, and revokes the GitHub token straight away. The login and avatar URL are put in the sign-in cookie and from there into the ID token, and are never stored.
 5. If no account is linked to the GitHub id, the issuer creates one. In either case it records the terms version and time on the account, in a write that succeeds only while the account exists (see [The account table](#the-account-table)), sets the sign-in cookie, and returns to the authorize endpoint.
 6. The authorize endpoint issues a code to Chord's loopback.
 
-When the user declines at GitHub, GitHub returns to `/auth/github/callback` with `access_denied`. The issuer answers the authorization request with the error `access_denied` to Chord's loopback, Chord sends the browser to `/cancelled`, and nothing is created or changed. "Not now" on the sign-in page posts the return path to `/auth/cancel`, which checks it as step 3 does and answers the same way without visiting GitHub.
+When the user declines at GitHub, GitHub returns to `/auth/github/callback` with `access_denied`. The issuer answers the authorization request with the error `access_denied` to Chord's loopback, Chord sends the browser to `/cancelled`, and nothing is created or changed. "Not now" on the sign-in page posts an empty form to `/auth/cancel`, which reads, clears and checks the return path as step 3 does and answers the same way without visiting GitHub.
 
 A link that has expired or has been used lands on the static `/expired` page. GitHub sign-in uses a GitHub App with no permissions, through its user authorization flow with state and PKCE.
 
