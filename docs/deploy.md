@@ -81,7 +81,7 @@ The CDK app receives the domain, the hosted zone and the client id as context va
 
 ## The GitHub App
 
-Sign-in uses a GitHub App with no permissions. Its callback URL is `https://<domain>/auth/github/callback`, it requests no user permissions, it has no webhook, and "Request user authorization (OAuth) during installation" is off. Its client id goes in `GH_APP_CLIENT_ID`, and a client secret generated for it goes in `GH_APP_CLIENT_SECRET`.
+Sign-in uses a GitHub App with no permissions. Its callback URL is `https://<domain>/auth/github/callback`, it requests no user permissions, it has no webhook, "Request user authorization (OAuth) during installation" is off, and "Expire user authorization tokens" is on, so a GitHub token the issuer fails to revoke expires after eight hours. Its client id goes in `GH_APP_CLIENT_ID`, and a client secret generated for it goes in `GH_APP_CLIENT_SECRET`.
 
 ## The first deploy
 
