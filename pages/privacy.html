@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy · Chord</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="sheet doc">
+    <header><p class="brand"><a href="/"><svg viewBox="0 0 1024 1024" aria-hidden="true"><path fill="currentColor" d="M967.33 663.89A480 480 0 1 1 313.34 75.04Z"/><path class="accent" d="M374.55 52.1A480 480 0 0 1 983.75 600.62Z"/></svg>Chord</a></p></header>
+    <main class="card">
+      <h1>Privacy</h1>
+      <div class="draft"><p><strong>Draft, not yet in force.</strong> The owner of the service has this text checked before launch. Parts in <mark class="todo">[brackets]</mark> are not decided.</p></div>
+      <p>Version 2026-11-29. <mark class="todo">[name of the operator]</mark>, <mark class="todo">[address]</mark>, is responsible for the data described here. Contact: <mark class="todo">[contact address]</mark>.</p>
+      <p>This page is about the Chord account and its server. Chord used without an account sends the server nothing.</p>
+
+      <h2>In short</h2>
+      <ul>
+        <li>What you sync is encrypted on your machine before it is sent. The server has no key that opens it.</li>
+        <li>The server's database and logs hold no email, GitHub login, name, picture or IP address.</li>
+        <li>It does keep some facts in the clear, such as sizes, times and which kind of thing each item is. They are listed below.</li>
+      </ul>
+
+      <h2>What the server stores and can read</h2>
+      <h3>Your account</h3>
+      <ul>
+        <li>A random account id.</li>
+        <li>A keyed hash of your GitHub account's numeric id, used to find your account when you sign in. Whoever runs the server holds the key to the hash, so they can check whether a given GitHub account has an account here.</li>
+        <li>When the account was made, which version of the terms you accepted and when, and when you last signed out everywhere.</li>
+        <li>How much you store, and account settings such as how long transcripts are kept.</li>
+        <li>The public half of your account signing key, your encryption keys in a locked form that needs your account key to open, and signed statements of key changes.</li>
+      </ul>
+      <h3>Your machines</h3>
+      <ul>
+        <li>For each machine: a random id, its public keys and their signature, its operating system (macOS, Linux or Windows), its Chord version, when it was registered and when it was last seen.</li>
+        <li>The machine's name is encrypted.</li>
+        <li>While a new machine is being added: its id, operating system and Chord version, which machine answered, the messages the two exchange, the state of the request and its times.</li>
+      </ul>
+      <h3>What you sync</h3>
+      <ul>
+        <li>For each record: its kind (such as appearance settings, agent, session or note), its id, version and format number, its size, when and by which machine and Chord version it was written, and whether it is deleted.</li>
+        <li>For transcripts: the session's id, how many parts there are, the size and checksum of each encrypted part, the number of the key that locks it, and when it was uploaded or removed.</li>
+        <li>For images: a random id, the size and checksum of the encrypted file, the number of the key that locks it and when it was uploaded.</li>
+        <li>A list of recent changes, so your other machines can catch up, and hourly counts of requests for rate limits.</li>
+      </ul>
+
+      <h2>What the server stores and cannot read</h2>
+      <p>The contents of your settings, agents, session details, project names and repository addresses, notes, transcripts, images and machine names are stored only as ciphertext. The server sees how large each one is.</p>
+
+      <h2>What passes through and is not kept</h2>
+      <ul>
+        <li><strong>Your GitHub login and picture.</strong> When you sign in, the server asks GitHub for your numeric id, login and picture address, then revokes its access straight away. The login and picture address go into a short-lived sign-in cookie and into the sign-in token Chord receives, so Chord can show who is signed in. They are not written to the database or the logs. Your browser or Chord may load the picture from GitHub.</li>
+        <li><strong>Your email address.</strong> The server does not ask GitHub for it.</li>
+        <li><strong>IP addresses.</strong> The network in front of the service sees the address of each request and uses it to limit how many requests one address can make. It is not written to the database or the logs.</li>
+      </ul>
+
+      <h2>Cookies</h2>
+      <p>These pages use no analytics, no advertising and nothing loaded from other companies. Signing in sets short-lived cookies that it cannot work without: one remembers where to return to and one holds your sign-in, each for ten minutes. <mark class="todo">[confirm the full list of cookies once the sign-in service is built]</mark></p>
+
+      <h2>Who else handles the data</h2>
+      <ul>
+        <li><strong>Amazon Web Services</strong> hosts the service. Data is stored in the Stockholm region (eu-north-1). Requests pass through Amazon's worldwide network, and some of its settings are managed in the United States. <mark class="todo">[processor agreement and safeguards for transfers outside the EU/EEA]</mark></li>
+        <li><strong>GitHub</strong> signs you in, and knows that you signed in to Chord. Its own privacy statement applies.</li>
+        <li><mark class="todo">[anyone else with access, and whether data is disclosed on legal request]</mark></li>
+      </ul>
+
+      <h2>How long it is kept</h2>
+      <ul>
+        <li>Your account, keys, machines and synced data: until you remove them, reset or delete the account, or a limit or retention setting removes transcripts.</li>
+        <li>Earlier versions of a changed or deleted record: 30 days.</li>
+        <li>The marker that a record was deleted, without its contents: 90 days.</li>
+        <li>The list of recent changes: 90 days.</li>
+        <li>The mark that a machine was removed: 31 days.</li>
+        <li>A request to add a machine: a day after it closes.</li>
+        <li>An upload that was never finished: about a day.</li>
+        <li>Request counts: two hours.</li>
+      </ul>
+      <p>Removal after these periods can take up to a few days longer. <mark class="todo">[database and file backups, and log retention, if any]</mark></p>
+
+      <h2>Deleting your account</h2>
+      <p>You delete the account from Chord, after signing in again. The link to your GitHub account, the account and its keys are removed at once. Everything else it synced is removed within the hour. There is no grace period. Records of sign-in tokens are left to expire; they name only the random account id and cannot be used once the account is gone. Signing in later with the same GitHub account makes a new, empty account.</p>
+      <p>Your machines keep their own local copies, which deleting the account does not touch.</p>
+
+      <h2>Exporting your data</h2>
+      <p>Chord makes the export on your machine, the only place your data can be read: a file with your settings, notes and transcripts, and the facts about your account that the server returns to Chord. The server has no export of its own. Three things it holds are not in the export: the hash of your GitHub id, the hourly request counts and the marks of removed machines. <mark class="todo">[how to ask for these]</mark></p>
+
+      <h2>Your rights</h2>
+      <p><mark class="todo">[legal basis for processing, your rights to access, correct, delete, restrict, object and move your data, how to use them, and the authority you can complain to]</mark></p>
+    </main>
+    <footer class="foot"><nav aria-label="Pages"><a href="/terms">Terms</a><a href="/privacy">Privacy</a></nav></footer>
+  </div>
+</body>
+</html>
