@@ -9,6 +9,7 @@ use super::Context;
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
+use crate::rate;
 use crate::store::{self, Expr, KEYS, LINK, META, PURGE, SWEEP};
 
 /// A deletion needs a sign-in at most this old.
@@ -106,6 +107,13 @@ pub async fn reset(ctx: &Context<'_>) -> Result<Response> {
     let account = ctx.account();
     let caller = ctx.caller.device_id();
     let now = ctx.now();
+    rate::count(
+        ctx.app,
+        &account,
+        rate::RESETS,
+        ctx.app.config.limits.resets_per_hour,
+    )
+    .await?;
     let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
         let (mut write, _) = remove_devices(ctx, Some(caller)).await?;
         let pk = store::pk(&account);

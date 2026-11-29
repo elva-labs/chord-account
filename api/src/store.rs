@@ -873,9 +873,16 @@ pub struct Collected<T> {
     pub more: bool,
 }
 
+/// The queries one page of a listing makes at most. A query returns up to
+/// 1 MB, so this bounds the bytes a page reads.
+const READ_QUERIES: usize = 32;
+
 /// Reads the range after `after_sk` into up to `max_items` values and about
-/// `max_bytes`, always at least one. `read` turns an item into a value and
-/// its weight, or skips it with `None`.
+/// `max_bytes`. `read` turns an item into a value and its weight, or skips it
+/// with `None`. A page reads at most the configured number of items and
+/// `READ_QUERIES` queries, skipped items included, and stops there with
+/// `more` set, so it can hold fewer values than asked for, or none, while
+/// `last_sk` still moves on.
 pub async fn collect<T>(
     app: &App,
     pk: &str,
@@ -890,34 +897,48 @@ pub async fn collect<T>(
         last_sk: None,
         more: false,
     };
+    let budget = app.config.read_items.max(1);
     let mut bytes = 0;
+    let mut items_read = 0;
+    let mut queries = 0;
+    let mut skipped = false;
     let mut start = after_sk.map(|sk| key(pk, sk));
     loop {
         // One item past the page tells whether another page follows, since
-        // a query that stops at its limit always returns a next key.
+        // a query that stops at its limit always returns a next key. Once
+        // items have been skipped, a query asks for all the budget leaves.
         let wanted = max_items.saturating_sub(collected.values.len()).max(1) + 1;
-        let limit = i32::try_from(wanted).unwrap_or(i32::MAX);
+        let left = budget - items_read;
+        let limit = if skipped { left } else { wanted.min(left) };
+        let limit = i32::try_from(limit).unwrap_or(i32::MAX);
         let (page, next) = query_page(app, pk, range, start, Some(limit), false).await?;
+        queries += 1;
         let count = page.len();
         for (index, item) in page.iter().enumerate() {
             let sk = item.str("sk")?.to_owned();
-            let Some((value, weight)) = read(item)? else {
-                collected.last_sk = Some(sk);
-                continue;
-            };
-            if !collected.values.is_empty() && bytes + weight > max_bytes {
-                collected.more = true;
-                return Ok(collected);
+            match read(item)? {
+                Some((value, weight)) => {
+                    if !collected.values.is_empty() && bytes + weight > max_bytes {
+                        collected.more = true;
+                        return Ok(collected);
+                    }
+                    bytes += weight;
+                    collected.values.push(value);
+                }
+                None => skipped = true,
             }
-            bytes += weight;
-            collected.values.push(value);
             collected.last_sk = Some(sk);
-            if collected.values.len() >= max_items {
+            items_read += 1;
+            if collected.values.len() >= max_items || items_read >= budget {
                 collected.more = index + 1 < count || next.is_some();
                 return Ok(collected);
             }
         }
         match next {
+            Some(_) if queries >= READ_QUERIES && collected.last_sk.is_some() => {
+                collected.more = true;
+                return Ok(collected);
+            }
             Some(next) => start = Some(next),
             None => return Ok(collected),
         }

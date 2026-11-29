@@ -1,4 +1,5 @@
-//! The hourly counters: record writes and pairings started, per account.
+//! The hourly counters: record writes, pairings started and resets, per
+//! account.
 
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::ReturnValue;
@@ -10,6 +11,7 @@ use crate::store::{self, Expr};
 
 pub const WRITES: &str = "writes";
 pub const PAIRINGS: &str = "pairings";
+pub const RESETS: &str = "resets";
 
 const HOUR: u64 = 3600;
 
