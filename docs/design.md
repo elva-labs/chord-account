@@ -14,6 +14,7 @@ The account covers two things: preferences that follow a person between their ma
 - [Records](#records)
 - [Transcripts](#transcripts)
 - [Assets](#assets)
+- [Exporting your data](#exporting-your-data)
 - [The API](#the-api)
 - [Storage](#storage)
 - [Deployment](#deployment)
@@ -59,7 +60,7 @@ Reading a key back forgives what people do when they copy one: case is ignored, 
 
 The key has 128 bits of entropy, so no password stretching is applied to it.
 
-Chord keeps the key in the operating system's keychain, together with the account signing public key it last trusted and the highest epoch it has seen. It deletes them only when the user signs this machine out; see [Signing out](#signing-out). Showing the key asks the operating system for the user's password or Touch ID first, and the key is hidden again after a minute.
+Chord keeps the key in the operating system's keychain, together with the account signing public key it last trusted and the highest epoch it has seen. All three are kept under the account's id, so they are only ever compared with that account. It deletes them only when the user signs this machine out; see [Signing out](#signing-out). Showing the key asks the operating system for the user's password or Touch ID first, and the key is hidden again after a minute.
 
 ### What is derived from it
 
@@ -151,17 +152,21 @@ The account counts the changes to its set of devices: the devices version starts
 A person makes a new account key when the old one may be known to someone else, or after removing a stolen machine. The machine that makes it:
 
 1. reads the device list and notes its devices version;
-2. verifies the certificate of every device in the list against the ASPK it trusts, with the current ASK's public half. A device whose certificate does not verify gets no key and no new certificate: it is left out, which removes it, and the user is told which machines were left out and why before anything is sent;
-3. generates a new account key, derives the new KEK and ASK, and generates a new epoch key numbered one higher;
-4. builds a new keyring: the new epoch key under the wrap key from the new KEK, and every older epoch key, the previous newest one included, under the wrap key from the new epoch key;
-5. signs a rotation statement with the old ASK, over `lp("chord rotate v1") || lp(account id) || from epoch (u32) || to epoch (u32) || new ASPK (32) || created (u64)`;
-6. signs a new certificate with the new ASK for every device that stays, itself included;
-7. seals the new account key to every other device that stays with HPKE (RFC 9180, base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305: KEM id `0x0020`, KDF id `0x0001`, AEAD id `0x0003`) to the DXK in the certificate it verified, with info `lp("chord rekey v1") || lp(account id) || lp(device id) || to epoch (u32)` and no associated data;
-8. sends all of it in one request, with the devices version it read.
+2. verifies the certificate of every device in the list against the ASPK it trusts, with the current ASK's public half. A device whose certificate does not verify gets no key and no new certificate: it is left out, which removes it;
+3. leaves out every device whose id it has removed itself, whatever the list says. Each machine keeps, under the account's id, the ids of the devices it removed: with "Remove", with "Not me", and by leaving them out of an earlier rotation;
+4. shows the user the machines that will keep the key, each by its decrypted label and the time in its certificate, which the server cannot change, and below them the machines left out and why. The user can take a machine out of the list. Nothing is generated or sent until the user confirms;
+5. generates a new account key, derives the new KEK and ASK, and generates a new epoch key numbered one higher;
+6. builds a new keyring: the new epoch key under the wrap key from the new KEK, and every older epoch key, the previous newest one included, under the wrap key from the new epoch key;
+7. signs a rotation statement with the old ASK, over `lp("chord rotate v1") || lp(account id) || from epoch (u32) || to epoch (u32) || new ASPK (32) || created (u64)`;
+8. signs a new certificate with the new ASK for every device that stays, itself included;
+9. seals the new account key to every other device that stays with HPKE (RFC 9180, base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305: KEM id `0x0020`, KDF id `0x0001`, AEAD id `0x0003`) to the DXK in the certificate it verified, with info `lp("chord rekey v1") || lp(account id) || lp(device id) || to epoch (u32)` and no associated data;
+10. sends all of it in one request, with the devices version it read.
 
-The API checks the statement's signature against the current ASPK, checks every new certificate against the new ASPK, and then replaces the ASPK, the keyring and the certificates in one transaction, which is conditioned on the devices version. When a device registered or was removed after the list was read, the request fails with `409 devices_changed` and the machine starts again from step 1, so a device the rotating machine never saw cannot be dropped or kept by accident. Devices left out of the request are removed, which is how a machine is removed and the key replaced in one step.
+The API checks the statement's signature against the current ASPK, checks every new certificate against the new ASPK, and then replaces the ASPK, the keyring and the certificates in one transaction, which is conditioned on the devices version. When a device registered or was removed after the list was read, the request fails with `409 devices_changed`. The machine throws away the account key and the epoch key it generated and starts again from step 1, the confirmation included, so a device the rotating machine never saw cannot be dropped or kept by accident. Devices left out of the request are removed, which is how a machine is removed and the key replaced in one step.
 
-Step 2 is what stops the server from adding a device of its own to the list and being handed the new key. The server cannot sign a certificate, so a device it invents fails the check, and a rotation meant to shut out someone who has the old key does shut them out.
+Step 2 is what stops the server from adding a device of its own to the list and being handed the new key. The server cannot sign a certificate, so a device it invents fails the check.
+
+Two kinds of device pass step 2 and should still get no key. A removed machine's certificate goes on verifying, since removal is a mark on the server, and a server can go on listing it. And someone who holds the old account key and the GitHub account can register a device of their own, with a certificate that verifies, before the user makes the new key. Steps 3 and 4 are for these. A removed machine is shut out when the rotating machine made the removal itself, or when the user sees it in the list and takes it out. A device someone else registered is shut out when the user sees it in the list. A removal made on a third machine, hidden by the server and missed by the user in the list, is not caught; see the open questions.
 
 The server keeps every rotation statement, one per epoch after the first. `GET /v1/account/keys?after_epoch=<n>` returns the statements for every epoch above `n`, in order.
 
@@ -170,6 +175,8 @@ Every other device learns of the new epoch from the change feed. It fetches the 
 The old account key stops working: it derives an ASK the API no longer accepts, and it unwraps no keyring the server still holds.
 
 After the request succeeds, the rotating machine rewrites every record under the new epoch in the background, as ordinary writes. Transcript segments and assets stay on their old epoch; the keyring still opens them.
+
+A machine that has taken up the new epoch can still receive a record written under an older one, from a machine that has not read the feed yet. It opens the record with the keyring, merges it as usual and writes its own changes under the newest epoch. When records from one device still arrive under an older epoch an hour after the rotation, that machine was not told of the new key or could not open its sealed key, and Chord says which machine it is.
 
 ### Libraries
 
@@ -199,8 +206,8 @@ The Chord implementation is published with test vectors: the account key's text 
 Chord is one public native client, `chord-desktop`, with no secret. It uses the authorization code flow with:
 
 - PKCE with S256, required.
-- Pushed authorization requests (RFC 9126), required. The `request_uri` lives 10 minutes and works once, which is the sign-in link's lifetime. OpenIddict's request token lives an hour unless told otherwise, so the issuer sets its lifetime to ten minutes, and a test redeems one `request_uri` twice and expects the second to fail; if OpenIddict allows it, the issuer marks the token redeemed itself.
-- A loopback redirect, `http://127.0.0.1:<port>/callback`, with any port, as RFC 8252 section 7.3 asks. The client is registered with the client type public and the application type native, and with the redirect `http://127.0.0.1/callback`, without a port. For a native application OpenIddict ignores the port when it compares a loopback redirect. It does not treat `localhost` as `127.0.0.1`, so Chord always uses the address.
+- Pushed authorization requests (RFC 9126), required. The `request_uri` lives 10 minutes and works once, which is the sign-in link's lifetime. OpenIddict's request token lives an hour unless told otherwise, so the issuer sets its lifetime to ten minutes. OpenIddict marks the request token redeemed when the authorization endpoint signs the user in, and a test redeems one `request_uri` twice and expects the second to fail.
+- A loopback redirect, `http://127.0.0.1:<port>/callback`, with any port, as RFC 8252 section 7.3 asks. The client is registered with the client type public and the application type native, and with the redirect `http://127.0.0.1/callback`, without a port. For a native application OpenIddict ignores the port when it compares a loopback redirect. It does not treat `localhost` as `127.0.0.1`, so Chord always uses the address. It ignores the port only when the port is not the scheme's default, so Chord never listens on port 80.
 - The scopes `openid`, `offline_access`, `profile` and `chord.sync`, and the resource `chord-account-api`. There is no email scope.
 
 Chord opens the system browser at the authorize endpoint with the `request_uri`, listens on the loopback, and on the callback answers the browser with a redirect to `/signed-in`, or to `/cancelled` when the response is an error. It then redeems the code. Chord keeps its listener up for a short while after it stops waiting; a callback that arrives then is answered with a redirect to `/not-waiting`. A callback after Chord has quit shows the browser's own connection error.
@@ -211,7 +218,7 @@ Chord opens the system browser at the authorize endpoint with the `request_uri`,
 2. The page shows the terms and privacy links and one button, "Accept and continue with GitHub". The button posts a form to `/auth/github` with the return path and the terms version. Pressing it is accepting the terms.
 3. The issuer checks that the return path is its own authorize endpoint, keeps it in the state of a GitHub authorization request, and redirects to GitHub.
 4. GitHub returns to `/auth/github/callback`. The issuer exchanges the code, reads the user's numeric id, login and avatar URL from `GET /user`, and revokes the GitHub token straight away. The login and avatar URL are put in the sign-in cookie and from there into the ID token, and are never stored.
-5. If no account is linked to the GitHub id, the issuer creates one. In either case it records the terms version and time on the account, sets the sign-in cookie, and returns to the authorize endpoint.
+5. If no account is linked to the GitHub id, the issuer creates one. In either case it records the terms version and time on the account, in a write that succeeds only while the account exists (see [The account table](#the-account-table)), sets the sign-in cookie, and returns to the authorize endpoint.
 6. The authorize endpoint issues a code to Chord's loopback.
 
 When the user declines at GitHub, GitHub returns to `/auth/github/callback` with `access_denied`. The issuer answers the authorization request with the error `access_denied` to Chord's loopback, Chord sends the browser to `/cancelled`, and nothing is created or changed. "Not now" on the sign-in page posts the return path to `/auth/cancel`, which checks it as step 3 does and answers the same way without visiting GitHub.
@@ -230,13 +237,15 @@ No email, login, name, avatar or IP address is written to a table or a log.
 
 - **Access tokens** are JWTs signed with RS256, live 15 minutes and are not encrypted, because API Gateway's JWT authorizer must read them and accepts only RSA signatures. They carry `iss`, `sub` (the account id), `aud` (`chord-account-api`), `scope`, `client_id`, `iat`, `exp`, `jti`, `auth_time`, and `did`, the device id.
 - **ID tokens** carry `sub`, `auth_time`, `preferred_username` (the GitHub login) and `picture` (the avatar URL), for Chord to show who is signed in.
-- **Refresh tokens** live 30 days and rotate on every use with no leeway. Both are set in the issuer's options: OpenIddict's own defaults are 14 days and a leeway of 30 seconds in which a used token still works, so the lifetime is set to 30 days and the reuse leeway to none. Presenting a used refresh token revokes its whole authorization and every token issued under it, which signs that machine out. They and authorization codes are protected with Data Protection.
+- **Refresh tokens** live 30 days and rotate on every use with no leeway. Both are set in the issuer's options: OpenIddict's own defaults are 14 days and a leeway of 30 seconds in which a used token still works, so the lifetime is set to 30 days and the reuse leeway to `null`, which is the value OpenIddict reads as no reuse; zero is not. Presenting a used refresh token revokes every token issued under the same authorization, which signs that machine out. The authorization itself is not revoked, so nothing reads its status as a sign of reuse. Refresh tokens and authorization codes are protected with Data Protection.
 
 Without leeway, a machine that loses the response to a refresh is signed out at its next one, since the token it still holds has been used. Chord takes that as an ordinary sign-in: the account key stays in the keychain, so signing in again needs no pairing.
 
 The signing key is an RSA_2048 key in KMS used with RSASSA_PKCS1_V1_5_SHA_256. Its private half never leaves KMS. The issuer is given signing credentials whose key is the public half, read with `GetPublicKey`, and whose crypto provider factory returns a signature provider that calls KMS `Sign`; the same public half is published in the JWKS. Every token signed is one call to KMS, so the KMS request quota for `Sign` bounds how fast the issuer can issue, and the issuer's rate limits are set below it.
 
-The device id is minted by the issuer at authorize, as a fresh id each time, and carried through every refresh. A machine never chooses its own device id, so a token cannot claim to be a device it is not. A machine that signs in again gets a new device id; if it still holds the account key it registers the new id itself and removes the old one.
+The device id is minted by the issuer at authorize and carried through every refresh. A machine never chooses its own device id, so a token cannot claim to be a device it is not. A machine that signs in again gets a new device id; if it still holds the account key it registers the new id itself and removes the old one.
+
+One sign-in keeps the device id: the fresh sign-in that comes before deleting the account. There the pushed request carries `device_token`, the access token the machine holds, as a hint. The issuer verifies that token as its own: the signature, the issuer, the audience and the expiry. It then makes the checks it makes at a refresh, described below, for the token's account and device. After GitHub has answered, it puts the hint's `did` into the new tokens when the hint's `sub` is the account that signed in. A hint that fails any of this is ignored and the sign-in gets a fresh device id. The hint is a token and not a bare device id because a removed machine knows the ids of the machines that remain, and must not be able to sign in as one of them.
 
 ### Checking a token
 
@@ -247,13 +256,15 @@ API Gateway checks the signature, issuer, audience, expiry and the `chord.sync` 
 - a device that has been removed, with `401 device_revoked`;
 - a device that has not registered, on any endpoint that needs one, with `403 device_required`.
 
-The issuer makes the same checks when a refresh token is redeemed, reading the account and the mark a removed device leaves, and refuses with `invalid_grant`.
+The issuer makes three of these checks when a refresh token is redeemed. It reads the account and the mark a removed device leaves, and refuses with `invalid_grant` when the account no longer exists, when the token's `auth_time` is before `signed_out_at`, or when the mark is there. It does not look at whether the device has registered; that is the API's check.
 
 ### When a machine finds itself removed
 
-A machine that gets `device_revoked`, or finds the account without keys, has been told so by the server, and the server is not trusted to say it. Chord drops its tokens and its device keys and stops syncing. It keeps the account key, the ASPK it last trusted and the highest epoch it has seen, and it deletes nothing else. Local settings, sessions and notes stay as they are.
+A machine that gets `device_revoked` or `signed_out`, or finds the account without keys, has been told so by the server, and the server is not trusted to say it. Chord drops its tokens and its device keys and stops syncing. It keeps the account key, the ASPK it last trusted and the highest epoch it has seen, and it deletes nothing else. Local settings, sessions and notes stay as they are. On `signed_out` it says the account was signed out everywhere from another machine.
 
-At the next sign-in it compares what the server now holds with what it kept:
+On `401 unauthorized` Chord refreshes its tokens once. When the refresh is refused too, it does the same as above and asks the user to sign in.
+
+The next sign-in names an account id, the `sub` of its tokens. When that is the account the machine kept material for, it compares what the server now holds with what it kept:
 
 | The account has | Chord |
 |---|---|
@@ -261,19 +272,21 @@ At the next sign-in it compares what the server now holds with what it kept:
 | another ASPK, with rotation statements that verify in a chain from the one it trusted | says the account key was changed on another machine while this one was removed, and asks for the new key or an approval from a machine that has it |
 | another ASPK and no such chain, or no keys | says "Your account was reset on another machine", and that it cannot tell this from a server that is lying. It asks before going on. Joining what is there, or setting the account up again with a new key, is the user's choice, and Chord offers neither as a default. |
 
-In the last case, what this machine sends after the user goes on is encrypted to keys the user has just accepted, so the question is the protection: a server that swaps the account's keys gets nothing unless the user answers yes on a machine that was told its account was reset when it was not.
+In the last case no answer hands the server a key. Joining what is there takes that account's key, typed or through a pairing, and setting the account up again uses a key made on this machine. What a yes gives a lying server is a forked account: this machine goes on in an account its user's other machines are not in. The question is there so that a person who made no reset notices.
+
+When the sign-in names another account id, the account the machine was in is gone: it was deleted on another machine, and signing in again made a new, empty one. Chord says "Your account was deleted on another machine", with the same caution that it cannot tell this from a server that is lying, and asks before it sets up the new account from what this machine holds, as its first machine. The material kept for the old account id stays where it is and is compared with nothing.
 
 A machine with no kept key has nothing to compare, and trusts the ASPK the server gives it at its first sign-in until the user types the account key or approves from another machine, either of which proves the ASPK. See [What this does not protect against](#what-this-does-not-protect-against).
 
 ### Signing out
 
-- **This machine.** Chord removes its device (`DELETE /v1/devices/me`), revokes its refresh token at `/connect/revoke`, and deletes the account key, the ASPK it trusted, its device keys and its tokens from the keychain. This is the only time Chord deletes the account key. Local settings stay.
+- **This machine.** Chord removes its device (`DELETE /v1/devices/me`), revokes its refresh token at `/connect/revoke`, and deletes the account key, the ASPK it trusted, its device keys and its tokens from the keychain, together with anything kept for an account id it is no longer in. This is the only time Chord deletes an account key. Local settings stay.
 - **Everywhere.** `POST /v1/account/sign-out-everywhere` sets `signed_out_at` to now and removes every device. Every machine's tokens fail the checks above within 15 minutes, and none can refresh. Each machine signs in again and registers again; any that still hold the account key need no pairing.
-- **Removing a machine.** `DELETE /v1/devices/<id>` from another machine removes its device record and marks it removed. Its tokens fail at once at the API and at the next refresh. Chord suggests a new account key when the machine was lost or stolen.
+- **Removing a machine.** `DELETE /v1/devices/<id>` from another machine removes its device record and marks it removed. Its tokens fail at once at the API and at the next refresh. The removing machine remembers the device id, as [A new account key](#a-new-account-key) describes. Chord suggests a new account key when the machine was lost or stolen.
 
 ### Deleting the account
 
-Chord first signs the user in again, with `max_age=0` so that GitHub is visited and a new ID token is issued. The user types their GitHub login to confirm; Chord checks it against that ID token, since the server does not have it and an older token may hold a login that has since changed. The API refuses `DELETE /v1/account` with `403 sign_in_required` when the access token's `auth_time` is more than ten minutes old. `DELETE /v1/account` then deletes the GitHub link, the account and its keys at once, and queues the rest of its items and objects, which the sweep removes within the hour. There is no grace period. A later sign-in with the same GitHub account creates a new, empty account. The issuer's token entries are left to expire; they name only the account id and no refresh can succeed once the account is gone.
+Chord first signs the user in again, with `max_age=0` so that GitHub is visited and a new ID token is issued, and with its access token as the device hint described in [Tokens](#tokens), so that the new tokens carry the device id the machine is registered under and the request passes the device check. The user types their GitHub login to confirm; Chord checks it against that ID token, since the server does not have it and an older token may hold a login that has since changed. The API refuses `DELETE /v1/account` with `403 sign_in_required` when the access token's `auth_time` is more than ten minutes old. `DELETE /v1/account` then deletes the GitHub link, the account and its keys at once, and queues the rest of its items and objects, which the sweep removes within the hour. There is no grace period. A later sign-in with the same GitHub account creates a new, empty account. The issuer's token entries are left to expire; they name only the account id and no refresh can succeed once the account is gone.
 
 ## The first machine and the next
 
@@ -289,7 +302,7 @@ The first machine then uploads what it syncs.
 
 A machine that joins an account that already holds records has settings of its own, and the user says which win. Nothing is merged by time here, because the two sides were never the same thing.
 
-- **Single values**, the kinds there is one of per account. The user chooses "Use the account's" or "Keep this machine's", for all of them at once. With the account's, the machine takes the account's records as they are and sets its own aside. With this machine's, the machine writes its values over the account's, every field with a fresh time, so they win on every other machine too.
+- **Single values**, the kinds there is one of per account. The user chooses "Use the account's" or "Keep this machine's", for all of them at once. With the account's, the machine takes the account's records as they are and sets its own aside. With this machine's, the machine writes its values over the account's, every field with a fresh time, so they win on every other machine too. A field the account has and this machine has no value for is written as removed, with a fresh time, so the account ends up as this machine is. A field this Chord does not know is left as it is, as in any write.
 - **Named things**: themes, style sheets, agents, teams and workflows. They are kept from both sides. One that is the same on both, by name and content, is one. Where both sides have one of the same name with different content, Chord asks, per name: both, the account's, or this machine's. Both is the default, and this machine's copy then takes the machine's name, as in "reviewer (MacBook Air)", while the account's keeps its own, so nothing changes on the machines already signed in.
 - **Projects, sessions and notes** are joined by id and never clash.
 
@@ -314,7 +327,7 @@ Approval is a pairing over SPAKE2 with a six-digit code, using the `spake2` crat
 
 The seal is the key confirmation, in one direction. It opens only under the `K` both sides derive from the same code, so a seal that opens to a key deriving the account's ASPK proves to the joining machine that the answer came from a holder of the account key who knew the code. The approving machine gets its proof afterwards: it reads the pairing, and when the state is `joined` it fetches the new device and verifies its certificate against the ASPK. Only a machine that opened the seal could have signed it. The approving machine says the new machine has joined only after that check, and says the code did not match when the state is `mismatch`.
 
-A pairing has one of these states, kept on the server, plus expired, which is any state but `joined` once the pairing's ten minutes have passed and is worked out when the pairing is read:
+A pairing has one of these states, kept on the server, plus expired, which is `pending` or `answered` once the pairing's ten minutes have passed and is worked out when the pairing is read. A pairing that ended as `joined`, `mismatch` or `declined` reads as that for as long as it is kept:
 
 | State | Reached from | By | With |
 |---|---|---|---|
@@ -326,9 +339,11 @@ A pairing has one of these states, kept on the server, plus expired, which is an
 
 Any other move is refused with `409 pairing_closed`. `finish` is accepted only from the device that started the pairing, by the `did` of its token, and `joined` only when that device has a certificate on the account. `finish` changes the state and nothing else; registering is its own request. Every change of state puts a `pairing` change on the feed, which is how the approving machine learns the outcome without waiting.
 
-A mismatch ends the pairing, and Chord does not start another by itself. The joining machine says the code did not match and offers to try again, and a person starts the next pairing, which has a new code. Chord counts mismatches on the joining machine and after three in an hour offers only typing the account key until the hour has passed. The count is the machine's own and nothing on the server depends on it; the server's bound is the limit on starting pairings.
+A mismatch ends the pairing, and Chord does not start another by itself. The joining machine says the code did not match and offers to try again, and a person starts the next pairing, which has a new code. Chord counts, on the joining machine, every pairing it started that did not end `joined`: a mismatch, a decline, or one that ran out, so a pairing whose messages the server swapped and then let expire is counted too. After three in an hour it offers only typing the account key until the hour has passed. The count is the machine's own and nothing on the server depends on it; the server's bound is the limit on starting pairings.
 
-"Not me" declines the pairing and marks the joining device removed, registered or not, so its tokens stop working at the API at once and at the issuer at the next refresh. The approving machine tells the user that someone else has signed in to their GitHub account. The joining machine is told that the request was declined on another machine, and not which, since a pairing records no device for a decline.
+"Not me" declines the pairing and marks the joining device removed, registered or not, so its tokens stop working at the API at once and at the issuer at the next refresh. The approving machine tells the user that someone else has signed in to their GitHub account. The joining machine is told that the request was declined on another machine, and not which, since a pairing records no device for a decline. The declining machine remembers the device id as one it removed.
+
+A decline of an `answered` pairing can reach the server after the joining machine has read the answer and opened the seal. That machine then holds the account key, removed or not, and the declining machine cannot tell whether it does. So after "Not me" on a pairing that was `answered`, Chord suggests a new account key.
 
 A pairing takes one answer, lives ten minutes, and an account can start five an hour. A server that answers in place of a machine has one guess at the code per pairing, a chance of one in a million.
 
@@ -363,7 +378,7 @@ Everything that syncs, apart from transcripts and images, is a record. The kinds
 
 A `project-hooks` record has the id of its project's record, so the switches follow the project by its identity and never by its folder. A project with no identity keeps its hook switches on the machine.
 
-These stay on the machine and never sync: account folders, the hook switches of a project with no identity, Codex profiles, plugin paths, a project's folder, and anything else that names a folder. The kinds are visible to the server; what is in them is not.
+These stay on the machine and never sync: account folders, the hook switches of a project with no identity, Codex profiles, plugin paths, a project's folder, and anything else that names a folder. One path does sync, inside a session's encrypted record: the worktree the session ran in, relative to the project. The kinds are visible to the server; what is in them is not.
 
 ### What a machine syncs
 
@@ -396,7 +411,7 @@ Every record body is a map from field name to an entry holding the value, a hybr
 {"fields": {"palette": {"v": "dusk", "t": "0001764316800000-0003", "d": "Q2hvcmQgZGV2aWNlIGlkIDE"}}}
 ```
 
-The time is the wall clock in milliseconds, zero-padded to 16 digits, a hyphen, and a counter of four hex digits. A machine never issues a time lower than one it has seen. Two entries for the same field are merged by taking the higher time, and the device id breaks a tie. A removed field keeps an entry whose value is null.
+The time is the wall clock in milliseconds, zero-padded to 16 digits, a hyphen, and a counter of four hex digits. A machine never issues a time lower than one it has seen within the margin described below. Two entries for the same field are merged by taking the higher time, and the device id breaks a tie. A removed field keeps an entry whose value is null.
 
 The device id inside an entry is the one a machine goes by, for breaking ties and for saying which machine made a change. It is encrypted and authenticated with the body. The device the server reports for a record is shown for nothing a decision rests on.
 
@@ -431,7 +446,7 @@ A `session` record holds, all of it inside the encrypted body:
 | `started`, `last_turn` | when it started and when its last turn ended |
 | `home` | the device id of the machine the session lives on |
 | `state` | `running` or `idle`, with the device that said so and when |
-| `git` | the branch, the commit at the last turn, and whether the working tree had changes that are not committed |
+| `git` | the branch, the commit at the last turn, whether the working tree had changes that are not committed, the last commit the branch's upstream had, which is absent when the branch has no upstream, and the worktree's path relative to the project when the session ran in a worktree |
 | `last_exchanges` | the last few exchanges, cut to 8 KiB, so another machine can show where the session stands without the transcript |
 | `takeover` | the device id of a machine that has asked to take the session over, while it waits |
 | `transcript` | the transcript's head; see [Transcripts](#transcripts) |
@@ -441,9 +456,9 @@ The home machine writes `state` when a turn starts and when it ends. A session w
 A session is resumed on another machine by moving its home:
 
 1. The machine reads the session record. If `state` is `running`, it offers "Take it over" and "Tell me when it stops". "Tell me when it stops" waits for a change to the record on the feed that says `idle`, and notifies.
-2. "Take it over" asks the home machine to stop by writing `takeover`, with its own device id, into the record. The home machine sees it on the feed, lets the current turn end, uploads the transcript and writes `idle`. A home machine that is not reachable does not answer; after the user confirms, the move goes ahead from what the account holds, and the session on the old home is marked as moved when that machine next syncs.
+2. "Take it over" asks the home machine to stop by writing `takeover`, with its own device id, into the record. The home machine sees it on the feed, lets the current turn end, uploads the transcript and writes `idle`. A home machine that is not reachable does not answer; after the user confirms, the move goes ahead from what the account holds. When the old home next syncs it marks its session as moved, keeps its local copy and uploads nothing more for it.
 3. The machine fetches the transcript and checks it against the head in the record. When it is whole, the session resumes from it. When segments are missing, older than the head, or removed for space, Chord says what is missing and offers what it can: resuming from the transcript as far as it goes, or starting from the notes and the last exchanges. It does not refuse.
-4. It compares `git` with its own checkout, and warns when the branch or commit differs or when the home machine had changes that were not committed, since those are not here.
+4. It compares `git` with its own checkout, and warns when the branch or commit differs; when the home machine had changes that were not committed, since those are not here; when the upstream's last commit is not the commit at the last turn, or the branch had no upstream, since the commits after it were never pushed and this machine can start only from the upstream's commit, which it names; and when the session ran in a worktree this machine does not have.
 5. It writes `home` as its own device id, conditioned on the version it read. On `409 version_conflict` it reads the record again; when `home` has changed, another machine took the session first, and this one stops and says so.
 
 A `note` record holds the notes of one session, and its id is the id of the session record. These are what the notes database syncs as.
@@ -476,25 +491,29 @@ path length (u16) || path (UTF-8, relative to the session's root, forward slashe
 || offset (u64) || length (u64) || bytes
 ```
 
-A segment is at most 16 MiB of ciphertext; a larger change is split over several. A segment marked `base` holds the whole session rather than a change; when it is committed, the server deletes every earlier segment of the session. Chord writes a base segment when a session has more than 64 segments. Reading a session replays its segments in order from the newest base.
+A segment is at most 16 MiB of ciphertext; a larger change is split over several. A base holds the whole session rather than a change. It is as many segments as that takes, numbered in a row, each marked `base` and every one but the last marked `more`. A base is complete when its last segment, the one without `more`, is committed; the server then deletes every segment of the session before the base's first. Until then the earlier segments stay, so a base that was never finished costs nothing but its own parts. Chord writes a base when a session has more than 64 segments. Reading a session replays its segments in order from the first segment of the newest complete base.
 
 The server could leave out the last segments of a session, or serve an older run of them, and each segment would still open. So the session record carries the transcript's head, inside its encrypted body: the number of the last segment, and
 
 ```
-SHA-256( lp("chord transcript head v1") || lp(session id) || for each segment from the newest base to the last: seq (u32) || the segment's SHA-256 (32) )
+SHA-256( lp("chord transcript head v1") || lp(session id) || for each segment from the first of the newest complete base to the last: seq (u32) || the segment's SHA-256 (32) )
 ```
 
-The home machine writes the head after each commit. A reader takes the segments the server lists from the newest base up to the head's number, computes the same hash, and compares. Segments numbered above the head are ones committed after the record was last written; they are accepted, since each is bound to its session and number by its associated data. A listing that stops short of the head or hashes differently is not the transcript the home machine wrote, and Chord says so; see [Resuming](#resuming).
+The home machine writes the head after each commit, and for a base after its last segment. A reader takes the segments the server lists from the first of the newest complete base at or below the head's number up to the head's number, computes the same hash, and compares. The head decides what the transcript is, and the highest number the server lists does not: a segment numbered above the head is ignored. It is one the home machine committed and has not yet recorded, or one from a machine that is no longer the home. A listing that stops short of the head or hashes differently is not the transcript the home machine wrote, and Chord says so; see [Resuming](#resuming).
 
 ### Uploading
 
-1. `POST /v1/transcripts/<session>/segments` with the segment's number, size, SHA-256, epoch and whether it is a base. The number is one more than the last committed segment. The API answers with a presigned PUT URL that lives 15 minutes, and the headers to send with it. The URL signs `Content-Length` and `x-amz-checksum-sha256` as headers, so S3 refuses a body of another length or content.
+1. `POST /v1/transcripts/<session>/segments` with the segment's number, size, SHA-256, epoch, whether it is part of a base and whether more of the base follows. The number is one more than the last committed segment. The API answers with a presigned PUT URL that lives 15 minutes, and the headers to send with it. The URL signs `Content-Length` and `x-amz-checksum-sha256` as headers, so S3 refuses a body of another length or content.
 2. Chord puts the segment to S3 with those headers.
 3. `POST /v1/transcripts/<session>/segments/<n>/commit`. The API reads the object's size and checksum from S3, compares them with what was begun, and counts it.
 
 The SHA-256 is base64url without padding in the request, like every other byte string in the API. S3 wants the checksum header in standard base64 with padding, so the API converts it and the header it returns holds that form; Chord sends the headers as given.
 
-Each begun segment gets an upload id of its own, and its object's key ends in it, so two machines that begin the same number never write the same object. Beginning a number again with the same size, SHA-256, epoch and base returns the upload already begun, with a new URL. Beginning it with anything different replaces the begun segment and leaves the earlier object for the sweep. Commit succeeds for the upload the segment item names and only while the number is still one more than the last committed, so one of two machines wins a number and the other gets `409 version_conflict` and uploads its change as the next.
+Each begun segment gets an upload id of its own, and its object's key ends in it, so two machines that begin the same number never write the same object. Beginning a number again with the same size, SHA-256, epoch, `base` and `more` returns the upload already begun, with a new URL. Beginning it with anything different replaces the begun segment and leaves the earlier object for the sweep. Commit succeeds for the upload the segment item names and only while the number is still one more than the last committed, so one of two machines wins a number and the other gets `409 version_conflict`.
+
+Only the machine the session record names in `home` uploads segments. A machine reads the session record before it begins a base, and a machine that loses a number reads it again before it does anything else. When `home` names another machine, it stops uploading, keeps its local copy and marks the session as moved. When `home` is still itself, it goes on from the server's listing.
+
+A home machine can find committed segments above its head that it did not write, left by a machine that had not yet learned it was no longer the home. The server cannot read the head and so cannot tell them from the home's own. The home machine uploads a base as its next segments, which removes them. An old home can also commit a base before it reads the record, which deletes the new home's segments on the server; the new home then finds a listing that does not match its head and uploads a base from its own copy.
 
 A segment begun and not committed is removed by the sweep after a day, with its object.
 
@@ -530,7 +549,7 @@ Background images are assets: encrypted, at most 8 MiB, at most 32 per account, 
 
 Export is done by the machine, which is the only place the data can be read. Chord writes a zip to the Downloads folder with the settings as JSON and the notes and transcripts as Markdown, from its own decrypted copies. Transcripts this machine does not hold are fetched and decrypted through the ordinary download endpoints as the export runs. A transcript that was removed from the account and is on no copy this machine has is listed in the export as missing, with the session's title and when it was removed.
 
-The server has no export endpoint and needs none: everything it holds for an account is reachable through the endpoints a machine already uses, and none of it is readable without the machine. What the server knows about an account in clear is what `GET /v1/account` and the device list return, and the export includes both.
+The server has no export endpoint and needs none: everything it holds for an account is reachable through the endpoints a machine already uses, and none of it is readable without the machine. What the server knows about an account in clear is listed under [Threats](#the-server). The export includes all of it that the endpoints return: the account with its usage and settings, the device list, the kind, id, version, schema, size, write time and writing device of every record and kept version, and the sizes, segment counts and times of every transcript and asset. Three things the server holds are returned by no endpoint and are not in the export: the hash of the GitHub user id, the hourly rate counters, which live two hours, and the marks of removed devices, which live 31 days. See the open questions.
 
 ## The API
 
@@ -647,9 +666,9 @@ Endpoints without the column need a registered device.
 
 Every change to an account gets the next number in the account's feed: a record written or deleted, a device added or removed, new keys, a pairing started or moved to another state, a transcript removed, or the account's settings changed. The number is allocated in the same transaction as the change, conditioned on the previous number, so numbers have no gaps and a reader never sees a later change without the earlier ones.
 
-`GET /v1/changes?since=<n>` returns the changes after `n` in order, with the current form of each changed record inline, each record once, up to `limit` (default 200, at most 500). `more` says whether there are more. Each change has a `type`, one of `record`, `device`, `keys`, `pairing`, `transcript` and `account`; a Chord skips types it does not know. A `transcript` change names the session whose transcript was removed, whether by the limit, the retention or the user. The feed keeps 90 days; an older `since` gets `410 cursor_expired`, and Chord lists every record again.
+`GET /v1/changes?since=<n>` returns the changes after `n` in order, with the current form of each changed record inline, each record once, up to `limit` (default 200, at most 500) and up to 4 MiB of response, whichever comes first, since a Lambda response is at most 6 MB. A page holds at least one change and can hold fewer than were asked for. `more` says whether there are more. Each change has a `type`, one of `record`, `device`, `keys`, `pairing`, `transcript` and `account`; a Chord skips types it does not know. A `transcript` change names the session whose transcript was removed, whether by the limit, the retention or the user. The feed keeps 90 days; an older `since` gets `410 cursor_expired`, and Chord lists every record again.
 
-A new machine lists the records with `GET /v1/records`, which also returns the feed position when the listing began, and follows the feed from there.
+A new machine lists the records with `GET /v1/records`, in pages bounded by count and by bytes in the same way, which also returns the feed position when the listing began, and follows the feed from there.
 
 Chord reads the feed at launch, when its window gains focus (at most every five seconds), every five minutes, after its own writes, and every three seconds while a pairing is pending or answered.
 
@@ -679,7 +698,7 @@ Per account:
 | pairings started | 5 an hour |
 | a request body | 1 MiB |
 
-The records limit is set where notes and the session list never meet it. Each session is two records, its own and its notes. Fifty sessions a day for ten years is 182,500 sessions and 365,000 records, and at a few KiB a record that is under 2 GiB. A deleted record counts until it is removed, 90 days after its deletion. At the limit, a write that creates a record is refused with `413 quota_exceeded`, while writes to records that exist and deletes go on, so nothing already synced stops syncing. Chord keeps what it could not send on the machine, says that the account is full and what holds the most, and sends it once there is room.
+The records limit is set where notes and the session list never meet it. Each session is two records, its own and its notes. Fifty sessions a day for ten years is 182,500 sessions and 365,000 records, and at a few KiB a record that is under 2 GiB. A deleted record counts until the sweep removes it, 90 days after its deletion. At the limit, a write that creates a record is refused with `413 quota_exceeded`, while writes to records that exist and deletes go on, so nothing already synced stops syncing. Chord keeps what it could not send on the machine, says that the account is full and what holds the most, and sends it once there is room.
 
 The API counts writes, segments and pairings in hourly counters on the account and answers `429 rate_limited` past them.
 
@@ -699,17 +718,19 @@ The API and the issuer share one DynamoDB table with a string partition key `pk`
 | `ACCOUNT#<id>` | `ROTATION#<to epoch>` | a rotation statement | |
 | `ACCOUNT#<id>` | `DEVICE#<device>` | a registered device; see below | |
 | `ACCOUNT#<id>` | `REVOKED#<device>` | removed at | after 31 days |
-| `ACCOUNT#<id>` | `REC#<kind>#<record>` | the record, with its size and the Chord version that wrote it | 90 days after deletion |
+| `ACCOUNT#<id>` | `REC#<kind>#<record>` | the record, with its size and the Chord version that wrote it | |
 | `ACCOUNT#<id>` | `HIST#<kind>#<record>#<version>` | a replaced version with its schema and writer, why, when | after 30 days |
 | `ACCOUNT#<id>` | `FEED#<n>` | the change | after 90 days |
 | `ACCOUNT#<id>` | `PAIRING#<pairing>` | the joiner's device id, platform, Chord version, SPAKE2 messages, sealed key, the answering device, state, created | a day after it closes |
 | `ACCOUNT#<id>` | `TRANSCRIPT#<session>` | bytes, segment count, last upload, removed at | |
-| `ACCOUNT#<id>` | `SEG#<session>#<n>` | size, SHA-256, epoch, base, state, upload id, committed | |
+| `ACCOUNT#<id>` | `SEG#<session>#<n>` | size, SHA-256, epoch, base, more, state, upload id, committed | |
 | `ACCOUNT#<id>` | `ASSET#<asset>` | size, SHA-256, epoch, state, upload id, committed | |
 | `ACCOUNT#<id>` | `RATE#<counter>#<hour>` | a count | after two hours |
 | `PURGE#<id>` | `PURGE` | a deleted account to remove, `sweep_pk = SWEEP` and `sweep_due` | |
 
 Last seen is written at most once an hour per device.
+
+A deleted `REC` item carries no `ttl`. It carries `sweep_pk = SWEEP` and a `sweep_due` 90 days after the deletion, and the sweep removes it, because the `records` counter has to go down in the same transaction and DynamoDB's own expiry changes no counter.
 
 The four items both functions read are fixed attribute by attribute, since each function is written against them separately. `S` is a string, `N` a number, `B` bytes and `M` a map; times are seconds since 1970.
 
@@ -720,7 +741,7 @@ The four items both functions read are fixed attribute by attribute, since each 
 | `account_id` | S | the account id, base64url |
 | `created` | N | |
 
-`META`. The issuer creates it, and after that writes only `terms_version` and `terms_at`. The API writes everything else. Both read it.
+`META`. The issuer creates it, and after that writes only `terms_version` and `terms_at`, in an update on the condition `attribute_exists(pk)`, so that a sign-in that races a delete does not leave an item with two attributes and no account. When the condition fails, the issuer reads `LINK` again and goes on from what it finds, which for a deleted account is creating a new one. The API writes everything else. Both read it.
 
 | Attribute | Type | Holds | Written by |
 |---|---|---|---|
@@ -753,7 +774,7 @@ The four items both functions read are fixed attribute by attribute, since each 
 | `registered`, `last_seen` | N | |
 | `sealed` | M | after a rotation that kept the device: `epoch` N and `key` B, the account key sealed to it |
 
-`REVOKED#<device>`. Only the API writes it, when a device is removed, when a pairing is declined, and for every device at a sign-out everywhere or a reset. The API reads it on every request and the issuer when a refresh token is redeemed.
+`REVOKED#<device>`. Only the API writes it, when a device is removed, when a pairing is declined, and for every device at a sign-out everywhere or a reset. The API reads it on every request, and the issuer when a refresh token is redeemed and when a sign-in carries a device hint.
 
 | Attribute | Type | Holds |
 |---|---|---|
@@ -768,7 +789,7 @@ A write of a record is one transaction: the `META` feed position moves from `n` 
 
 ### The sweep
 
-The API function also runs every hour on a schedule. It reads the `sweep` index for items due and, for each account: raises the feed floor to the first feed item younger than 89 days, removes transcripts past the account's retention, removes segments and assets begun more than a day ago and never committed, and the objects of uploads that were replaced, and sets the next run a day later. For each `PURGE` item it deletes the account's remaining items and objects, then the `PURGE` item.
+The API function also runs every hour on a schedule. It reads the `sweep` index for items due and, for each account: raises the feed floor to the first feed item younger than 89 days, removes transcripts past the account's retention, removes segments and assets begun more than a day ago and never committed, and the objects of uploads that were replaced, and sets the next run a day later. For each deleted record that is due it deletes the item and lowers `records` by one, in one transaction on the condition that the item is still a deleted record. For each `PURGE` item it deletes the account's remaining items and objects, then the `PURGE` item.
 
 ### Other tables
 
@@ -813,9 +834,9 @@ Whoever runs the server, or reaches its AWS account, sees: account ids, the GitH
 
 They cannot read any record, label, transcript or asset, cannot derive the account key, and cannot forge a record, because the envelopes are authenticated and bound to their place.
 
-They can delete or withhold anything. They can serve an older version of a record; a machine that has seen a newer one ignores it, and a new machine cannot tell. They cannot add a device, because a certificate needs the ASK and every machine verifies a certificate itself before it seals a key to it or trusts a key from it.
+They can delete or withhold anything. They can serve an older version of a record; a machine that has seen a newer one ignores it, and a new machine cannot tell. They cannot add a device of their own, because a certificate needs the ASK and every machine verifies a certificate itself before it seals a key to it or trusts a key from it. They can go on listing a device the user removed, whose certificate still verifies. A new account key is kept from such a device when the rotating machine made the removal itself, or when the user takes it out of the list shown before the key is sent; see [A new account key](#a-new-account-key).
 
-They can lie about the account's keys, and what that gets them depends on what the machine holds. A machine that has the account key keeps it, with the ASPK it trusted, through anything the server says: told that it was removed, that the account has no keys, or that the keys are different, it stops syncing and deletes nothing, and at the next sign-in it finds an ASPK that no chain of rotation statements connects to its own. It then says the account was reset on another machine and asks before it goes on. A server that swaps an account's keys therefore gets nothing new encrypted to keys it knows unless a person, on a machine that still holds the real key, agrees to set the account up again after a reset they did not make.
+They can lie about the account's keys, and what that gets them depends on what the machine holds. A machine that has the account key keeps it, with the ASPK it trusted, through anything the server says: told that it was removed, that the account has no keys, or that the keys are different, it stops syncing and deletes nothing, and at the next sign-in it finds an ASPK that no chain of rotation statements connects to its own. It then says the account was reset on another machine and asks before it goes on. A server that swaps an account's keys therefore gets no key and nothing it can read. The most it gets, when a person on a machine that still holds the real key agrees to go on after a reset they did not make, is that machine in a forked account, apart from the user's other machines.
 
 A machine that has never held the key trusts the ASPK the server first gives it. This is trust on first use, and it lasts until the user types the account key or approves from another machine, both of which fail against a false ASPK. A server that tells a first machine the account is empty when it is not is handed nothing: that machine makes keys of its own. Answering a pairing themselves gives them one guess at a six-digit code.
 
@@ -827,13 +848,13 @@ They can reset the account, which deletes everything synced. Every machine keeps
 
 ### Someone with a stolen machine
 
-If they can open the machine's keychain they have the account key, the device keys and a refresh token, so they can read everything synced and keep reading. Removing the machine from another one stops its tokens at once. Making a new account key then stops the old key from registering a new device and from opening anything written afterwards. Until the rotating machine has rewritten every record, older records are still under epochs the thief can open, but the thief can no longer fetch them without a registered device. If the thief also holds the GitHub session, they can sign in again, but cannot register without the new key.
+If they can open the machine's keychain they have the account key, the device keys and a refresh token, so they can read everything synced and keep reading. Removing the machine from another one stops its tokens at once. Making a new account key then stops the old key from registering a new device and from opening anything written afterwards, as long as the new key is sealed neither to the stolen machine nor to a device the thief registered with the old key. The rotating machine leaves out the devices it removed itself and shows the rest for the user to check; a device the thief registered is in that list, under a label and a time the user does not recognise. Until the rotating machine has rewritten every record, older records are still under epochs the thief can open, but the thief can no longer fetch them without a registered device. If the thief also holds the GitHub session, they can sign in again, but cannot register without the new key.
 
 Showing the account key on a machine asks for the operating system's password or Touch ID first.
 
 ### Someone with the account key alone
 
-Without the GitHub account they cannot fetch anything: every request needs a token, and the data endpoints need a registered device. With the GitHub account as well they can register a device and read everything, so a person who thinks their key has been seen makes a new one.
+Without the GitHub account they cannot fetch anything: every request needs a token, and the data endpoints need a registered device. With the GitHub account as well they can register a device and read everything, so a person who thinks their key has been seen makes a new one, and looks through the list of machines that will keep it for one they do not know.
 
 ## Open questions
 
@@ -858,3 +879,9 @@ Each has the recommendation this design follows.
     - Welcome, frame 05, lists the account's machines for the joining machine to pick from. The joining machine cannot read their names and the server must not, so it says "Open Chord on a machine that is signed in".
     - "Chord is open" beside a machine. The server keeps no presence, only a last seen time written at most once an hour, so no machine can say another is open now.
     - The decline message that names the machine that declined. The joining machine is told the request was declined on another machine.
+    - A new account key has no frame that lists the machines that will keep the key. The rotation needs one, with a way to take a machine out and a confirmation.
+    - Sessions elsewhere, frame 4, says "Its last 2 commits were never pushed". The record carries the upstream's last commit and not the count, so the line names the commit this machine starts from without a number.
+16. **Removals the rotating machine did not make.** A machine removed on a third machine, kept in the list by a lying server and missed by the user in the confirmation, is sealed the new key. Closing this needs removals the account signs, so that every machine can verify the device list as it verifies a certificate. Recommendation: accept it for now, with the confirmation as the guard, and add signed removals before the first paid plan.
+17. **What a machine keeps of a deleted account.** After the account is deleted elsewhere, a machine still holds that account's key and local copies. Recommendation: keep them until the user signs the machine out, as for any removed machine, since the local data is theirs and the key opens nothing on the server any more.
+18. **What the export leaves out.** The GitHub hash, the rate counters and the marks of removed devices are returned by no endpoint. Recommendation: leave the counters and marks out, as they expire within a month and say nothing the device list and the account do not, and decide with whoever answers for data protection whether the hash has to be given on request.
+19. **Listings without pages.** `GET /v1/transcripts` and `GET /v1/history` return their lists whole, and an account with many thousands of sessions could pass the response limit. Recommendation: give both a cursor before launch.
