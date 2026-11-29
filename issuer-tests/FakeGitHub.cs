@@ -21,6 +21,18 @@ internal sealed class FakeGitHub : HttpMessageHandler
     /// <summary>The tokens revoked, in the order the issuer revoked them.</summary>
     public ConcurrentQueue<string> Revoked { get; } = new();
 
+    /// <summary>Whether the user read hangs until the issuer gives up on it.</summary>
+    public bool UserHangs { get; set; }
+
+    /// <summary>A body the user read answers with in place of the user, or null for the user.</summary>
+    public string? UserBody { get; set; }
+
+    /// <summary>Whether the revoke hangs until the issuer gives up on it.</summary>
+    public bool RevokeHangs { get; set; }
+
+    /// <summary>Whether the revoke fails as a connection that cannot be made.</summary>
+    public bool RevokeFails { get; set; }
+
     public static string Login(long id) => "octo-user-" + id.ToString(CultureInfo.InvariantCulture);
 
     public static string Avatar(long id) => $"https://avatars.githubusercontent.com/u/{id.ToString(CultureInfo.InvariantCulture)}?v=4";
@@ -43,12 +55,22 @@ internal sealed class FakeGitHub : HttpMessageHandler
 
         if (request.Method == HttpMethod.Get && uri.AbsoluteUri == "https://api.github.com/user")
         {
+            if (UserHangs)
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+
             return User(request.Headers.Authorization);
         }
 
         if (request.Method == HttpMethod.Delete && uri.AbsoluteUri == $"https://api.github.com/applications/{IssuerFactory.GitHubClientId}/token")
         {
-            return await RevokeAsync(request, cancellationToken);
+            if (RevokeHangs)
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+
+            return RevokeFails ? throw new HttpRequestException("No connection to GitHub.") : await RevokeAsync(request, cancellationToken);
         }
 
         return new HttpResponseMessage(HttpStatusCode.NotFound);
@@ -75,6 +97,11 @@ internal sealed class FakeGitHub : HttpMessageHandler
         if (authorization is not { Scheme: "Bearer", Parameter: { } token } || !_tokens.TryGetValue(token, out var id))
         {
             return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        }
+
+        if (UserBody is not null)
+        {
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(UserBody, Encoding.UTF8, "application/json") };
         }
 
         return Json(new JsonObject

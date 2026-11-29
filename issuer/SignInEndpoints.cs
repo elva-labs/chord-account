@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Amazon.SecretsManager;
 
 namespace Chord.Account.Issuer;
@@ -114,7 +115,7 @@ internal static class SignInEndpoints
         {
             user = await github.ReadUserAsync(code, browser.Verifier, context.RequestAborted);
         }
-        catch (Exception exception) when (exception is GitHubException or HttpRequestException)
+        catch (Exception exception) when (exception is GitHubException or HttpRequestException or OperationCanceledException or JsonException)
         {
             return Results.StatusCode(StatusCodes.Status502BadGateway);
         }

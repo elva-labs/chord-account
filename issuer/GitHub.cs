@@ -21,6 +21,11 @@ internal sealed class GitHub(IssuerSettings settings, IIssuerSecrets secrets, IH
     private static readonly Uri TokenUri = new("https://github.com/login/oauth/access_token");
     private static readonly Uri UserUri = new("https://api.github.com/user");
 
+    /// <summary>The time the code exchange and the user read each have. With the revoke's, the three fit in the function's 29 seconds with the writes that follow.</summary>
+    private static readonly TimeSpan CallBudget = TimeSpan.FromSeconds(8);
+
+    private static readonly TimeSpan RevokeBudget = TimeSpan.FromSeconds(3);
+
     public bool IsConfigured => settings.GitHubClientId.Length > 0;
 
     public string CallbackUri => new Uri(settings.Issuer, CallbackPath.TrimStart('/')).AbsoluteUri;
@@ -38,7 +43,10 @@ internal sealed class GitHub(IssuerSettings settings, IIssuerSecrets secrets, IH
             ("allow_signup", "true"));
     }
 
-    /// <summary>Exchanges the code, reads the user, and revokes the GitHub token before returning.</summary>
+    /// <summary>
+    /// Exchanges the code, reads the user, and revokes the GitHub token before returning. A call past its time
+    /// throws <see cref="OperationCanceledException"/>; a body that is not JSON throws <see cref="JsonException"/>.
+    /// </summary>
     public async Task<GitHubUser> ReadUserAsync(string code, string codeVerifier, CancellationToken cancellationToken)
     {
         var clientSecret = await secrets.GitHubClientSecretAsync(cancellationToken);
@@ -56,9 +64,14 @@ internal sealed class GitHub(IssuerSettings settings, IIssuerSecrets secrets, IH
             ]),
         };
         tokenRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        using var tokenResponse = await http.SendAsync(tokenRequest, cancellationToken);
-        _ = tokenResponse.EnsureSuccessStatusCode();
-        var token = await tokenResponse.Content.ReadFromJsonAsync(GitHubJsonContext.Default.GitHubTokenResponse, cancellationToken);
+        GitHubTokenResponse? token;
+        using (var budget = Budget(CallBudget, cancellationToken))
+        {
+            using var tokenResponse = await http.SendAsync(tokenRequest, budget.Token);
+            _ = tokenResponse.EnsureSuccessStatusCode();
+            token = await tokenResponse.Content.ReadFromJsonAsync(GitHubJsonContext.Default.GitHubTokenResponse, budget.Token);
+        }
+
         if (token?.AccessToken is not { Length: > 0 } accessToken)
         {
             throw new GitHubException("GitHub did not exchange the code.");
@@ -69,9 +82,10 @@ internal sealed class GitHub(IssuerSettings settings, IIssuerSecrets secrets, IH
             using var userRequest = new HttpRequestMessage(HttpMethod.Get, UserUri);
             userRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
             userRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
-            using var userResponse = await http.SendAsync(userRequest, cancellationToken);
+            using var budget = Budget(CallBudget, cancellationToken);
+            using var userResponse = await http.SendAsync(userRequest, budget.Token);
             _ = userResponse.EnsureSuccessStatusCode();
-            var user = await userResponse.Content.ReadFromJsonAsync(GitHubJsonContext.Default.GitHubUserResponse, cancellationToken);
+            var user = await userResponse.Content.ReadFromJsonAsync(GitHubJsonContext.Default.GitHubUserResponse, budget.Token);
             return user is { Id: > 0, Login.Length: > 0 }
                 ? new GitHubUser(user.Id, user.Login, user.AvatarUrl)
                 : throw new GitHubException("GitHub returned no user.");
@@ -92,7 +106,8 @@ internal sealed class GitHub(IssuerSettings settings, IIssuerSecrets secrets, IH
 
     private async Task RevokeAsync(HttpClient http, string accessToken, string clientSecret)
     {
-        // Not cancelled with the request: the token is revoked even when the browser has gone.
+        // Not cancelled with the request, so the token is revoked even when the browser has gone. A revoke that
+        // fails or runs past its time is let go: the token expires on its own after eight hours.
         using var request = new HttpRequestMessage(HttpMethod.Delete, $"https://api.github.com/applications/{Uri.EscapeDataString(settings.GitHubClientId)}/token")
         {
             // The body goes with a Content-Length, not chunked.
@@ -105,12 +120,19 @@ internal sealed class GitHub(IssuerSettings settings, IIssuerSecrets secrets, IH
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         try
         {
-            using var response = await http.SendAsync(request, CancellationToken.None);
+            using var budget = new CancellationTokenSource(RevokeBudget);
+            using var response = await http.SendAsync(request, budget.Token);
         }
-        catch (HttpRequestException)
+        catch (Exception exception) when (exception is HttpRequestException or OperationCanceledException)
         {
-            // GitHub tokens of an App's user authorization expire after eight hours on their own.
         }
+    }
+
+    private static CancellationTokenSource Budget(TimeSpan budget, CancellationToken cancellationToken)
+    {
+        var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        source.CancelAfter(budget);
+        return source;
     }
 
     private static string QueryString(string baseUri, params (string Name, string Value)[] parameters)
