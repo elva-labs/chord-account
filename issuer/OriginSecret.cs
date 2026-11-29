@@ -11,12 +11,15 @@ internal sealed class OriginSecret(RequestDelegate next, IssuerSettings settings
 {
     public const string HeaderName = "x-chord-origin-secret";
 
-    private readonly byte[] _expected = Encoding.UTF8.GetBytes(settings.OriginSecret);
+    private readonly bool _configured = settings.OriginSecret.Length > 0;
+
+    // Both sides are compared as SHA-256 hashes, which have one length, so the time taken does not show the secret's.
+    private readonly byte[] _expected = Hash(settings.OriginSecret);
 
     public Task InvokeAsync(HttpContext context)
     {
         var presented = context.Request.Headers[HeaderName];
-        if (_expected.Length == 0 || presented.Count != 1 || !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(presented[0] ?? string.Empty), _expected))
+        if (!_configured || presented.Count != 1 || !CryptographicOperations.FixedTimeEquals(Hash(presented[0] ?? string.Empty), _expected))
         {
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return Task.CompletedTask;
@@ -24,4 +27,6 @@ internal sealed class OriginSecret(RequestDelegate next, IssuerSettings settings
 
         return next(context);
     }
+
+    private static byte[] Hash(string value) => SHA256.HashData(Encoding.UTF8.GetBytes(value));
 }
