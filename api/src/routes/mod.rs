@@ -2,6 +2,8 @@
 //! routed to.
 
 mod account;
+mod devices;
+mod keys;
 mod later;
 
 use chord_account_wire::{CHORD_VERSION_HEADER, Id};
@@ -177,15 +179,15 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         SignOutEverywhere => account::sign_out_everywhere(&context).await,
         Reset => account::reset(&context).await,
         DeleteAccount => account::delete(&context).await,
-        GetKeys => later::not_served(),
-        PutKeys => later::not_served(),
-        RotateKeys => later::not_served(),
-        SealedKey => later::not_served(),
-        ListDevices => later::not_served(),
-        RegisterDevice => later::not_served(),
-        UpdateDevice => later::not_served(),
-        RemoveMe => later::not_served(),
-        RemoveDevice => later::not_served(),
+        GetKeys => keys::get(&context).await,
+        PutKeys => keys::create(&context).await,
+        RotateKeys => keys::rotate(&context).await,
+        SealedKey => keys::sealed_key(&context),
+        ListDevices => devices::list(&context).await,
+        RegisterDevice => devices::register(&context).await,
+        UpdateDevice => devices::update_me(&context).await,
+        RemoveMe => devices::remove(&context, context.caller.device_id()).await,
+        RemoveDevice => devices::remove(&context, parse_id(path[1])?).await,
         ListRecords => later::not_served(),
         GetRecord => later::not_served(),
         PutRecord => later::not_served(),
