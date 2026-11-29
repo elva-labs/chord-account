@@ -58,7 +58,7 @@ pub async fn authenticate(app: &App, claims: Claims) -> Result<Caller> {
         .map(Meta::from_item)
         .transpose()?
         .ok_or_else(ApiError::unauthorized)?;
-    if claims.auth_time <= meta.signed_out_at {
+    if claims.auth_time < meta.signed_out_at {
         return Err(ApiError::new(
             ErrorCode::SignedOut,
             "The account was signed out everywhere after this sign-in.",

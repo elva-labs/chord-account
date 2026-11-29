@@ -424,12 +424,18 @@ pub fn update_existing(
 }
 
 /// The condition that no item has the key, or only one of a generation
-/// before `generation`, which counts as none.
+/// before `generation`, which counts as none. An item without `gen` is of
+/// generation 0.
 pub fn vacant(expr: &mut Expr, generation: u64) -> String {
     let pk = expr.name("pk");
     let generation_name = expr.name("gen");
     let value = expr.value(store::n(generation));
-    format!("(attribute_not_exists({pk}) OR {generation_name} < {value})")
+    let unstamped = if generation > 0 {
+        format!(" OR attribute_not_exists({generation_name})")
+    } else {
+        String::new()
+    };
+    format!("(attribute_not_exists({pk}) OR {generation_name} < {value}{unstamped})")
 }
 
 /// A put of `item` on the condition that its place is vacant.
