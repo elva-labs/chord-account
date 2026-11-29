@@ -7,6 +7,7 @@ mod devices;
 mod history;
 mod keys;
 mod later;
+mod pairings;
 mod records;
 
 use chord_account_wire::{CHORD_VERSION_HEADER, Id};
@@ -198,12 +199,12 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         ListHistory => history::list(&context).await,
         GetHistory => history::get(&context, path[1], path[2], path[3]).await,
         Changes => changes::get(&context).await,
-        StartPairing => later::not_served(),
-        ListPairings => later::not_served(),
-        GetPairing => later::not_served(),
-        AnswerPairing => later::not_served(),
-        DeclinePairing => later::not_served(),
-        FinishPairing => later::not_served(),
+        StartPairing => pairings::start(&context).await,
+        ListPairings => pairings::list(&context).await,
+        GetPairing => pairings::get(&context, parse_id(path[1])?).await,
+        AnswerPairing => pairings::answer(&context, parse_id(path[1])?).await,
+        DeclinePairing => pairings::decline(&context, parse_id(path[1])?).await,
+        FinishPairing => pairings::finish(&context, parse_id(path[1])?).await,
         Later => later::not_served(),
     }
 }
