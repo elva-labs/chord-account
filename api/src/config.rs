@@ -54,6 +54,11 @@ impl AccountLimits {
     }
 }
 
+/// The most devices an account may be allowed. Removing every device, or
+/// rotating the keys with every device left out, writes three items for each
+/// in one transaction, which holds 100.
+pub const MAX_DEVICES: u32 = 32;
+
 /// A request body is at most 1 MiB.
 pub const REQUEST_BYTES: usize = 1 << 20;
 
@@ -116,6 +121,12 @@ impl Config {
             segments_per_hour: number("CHORD_LIMIT_SEGMENTS_PER_HOUR", defaults.segments_per_hour)?,
             pairings_per_hour: number("CHORD_LIMIT_PAIRINGS_PER_HOUR", defaults.pairings_per_hour)?,
         };
+        if limits.devices > MAX_DEVICES {
+            return Err(ConfigError(format!(
+                "CHORD_LIMIT_DEVICES is over {MAX_DEVICES}: {}",
+                limits.devices
+            )));
+        }
         let min_version = lookup("CHORD_MIN_VERSION")
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "0.0.0".to_owned());
@@ -187,5 +198,13 @@ mod tests {
         );
         assert!(config(&[("CHORD_ACCOUNT_TABLE", "t"), ("CHORD_MIN_VERSION", "new")]).is_err());
         assert!(config(&[]).is_err());
+    }
+
+    #[test]
+    fn the_device_limit_is_what_one_transaction_removes() {
+        let devices =
+            |value| config(&[("CHORD_ACCOUNT_TABLE", "t"), ("CHORD_LIMIT_DEVICES", value)]);
+        assert_eq!(devices("32").unwrap().limits.devices, 32);
+        assert!(devices("33").is_err());
     }
 }
