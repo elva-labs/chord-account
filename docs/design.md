@@ -236,7 +236,7 @@ No email, login, name, avatar or IP address is written to a table or a log.
 ### Tokens
 
 - **Access tokens** are JWTs signed with RS256, live 15 minutes and are not encrypted, because API Gateway's JWT authorizer must read them and accepts only RSA signatures. They carry `iss`, `sub` (the account id), `aud` (`chord-account-api`), `scope`, `client_id`, `iat`, `exp`, `jti`, `auth_time`, and `did`, the device id, with `nbf` and OpenIddict's own `oi_` claims besides. Their `typ` is `at+jwt`.
-- **ID tokens** carry `sub`, `auth_time`, `preferred_username` (the GitHub login) and `picture` (the avatar URL), for Chord to show who is signed in.
+- **ID tokens** carry `sub`, `auth_time`, `preferred_username` (the GitHub login) and `picture` (the avatar URL), for Chord to show who is signed in. The login and avatar are those of the sign-in, and refreshes carry them unchanged until the next sign-in.
 - **Refresh tokens** live 30 days and rotate on every use with no leeway. Both are set in the issuer's options: OpenIddict's own defaults are 14 days and a leeway of 30 seconds in which a used token still works, so the lifetime is set to 30 days and the reuse leeway to `null`, which is the value OpenIddict reads as no reuse; zero is not. Within five minutes of the first use, presenting a used refresh token also revokes every token issued under the same authorization, which signs that machine out; after that it is only refused, and removing the device is what ends the chain. The authorization itself is not revoked, so nothing reads its status as a sign of reuse. The DynamoDB store marks those tokens inactive rather than revoked, which OpenIddict answers with `authorization_pending`; the issuer answers `invalid_grant` in its place. Refresh tokens and authorization codes are protected with Data Protection. A code carries the claims of the ID token, so it is not a reference token and its payload is not written to the OpenIddict table; its entry there only keeps it single use.
 
 Without leeway, a machine that loses the response to a refresh is signed out at its next one, since the token it still holds has been used. Chord takes that as an ordinary sign-in: the account key stays in the keychain, so signing in again needs no pairing.
@@ -245,7 +245,7 @@ The signing key is an RSA_2048 key in KMS used with RSASSA_PKCS1_V1_5_SHA_256. I
 
 The device id is minted by the issuer at authorize and carried through every refresh. A machine never chooses its own device id, so a token cannot claim to be a device it is not. A machine that signs in again gets a new device id; if it still holds the account key it registers the new id itself and removes the old one.
 
-One sign-in keeps the device id: the fresh sign-in that comes before deleting the account. There the pushed request carries `device_token`, the access token the machine holds, as a hint. The issuer verifies that token as its own: the signature, the issuer, the audience and the expiry. It then makes the checks it makes at a refresh, described below, for the token's account and device. After GitHub has answered, it puts the hint's `did` into the new tokens when the hint's `sub` is the account that signed in. A hint that fails any of this is ignored and the sign-in gets a fresh device id. The hint is a token and not a bare device id because a removed machine knows the ids of the machines that remain, and must not be able to sign in as one of them.
+One sign-in keeps the device id: the fresh sign-in that comes before deleting the account. There the pushed request carries `device_token`, the access token the machine holds, as a hint. The issuer verifies that token as its own: the signature, the issuer, the audience and the expiry. It then makes the checks it makes at a refresh, described below, for the token's account and device. After GitHub has answered, it puts the hint's `did` into the new tokens when the hint's `sub` is the account that signed in. A hint that fails any of this is ignored and the sign-in gets a fresh device id. Like every parameter of a pushed request, the hint is held in the OpenIddict table, encrypted with Data Protection, for up to ten minutes. The hint is a token and not a bare device id because a removed machine knows the ids of the machines that remain, and must not be able to sign in as one of them.
 
 ### Checking a token
 
@@ -257,6 +257,8 @@ API Gateway checks the signature, issuer, audience, expiry and the `chord.sync` 
 - a device that has not registered, on any endpoint that needs one, with `403 device_required`.
 
 The issuer makes three of these checks when a refresh token is redeemed. It reads the account and the mark a removed device leaves, and refuses with `invalid_grant` when the account no longer exists, when the token's `auth_time` is before `signed_out_at`, or when the mark is there. It does not look at whether the device has registered; that is the API's check.
+
+Both the API and the issuer compare `auth_time` and `signed_out_at` in whole seconds and refuse only a token whose `auth_time` is earlier, so a sign-in in the same second as a sign-out everywhere survives it, unless its device had registered and so left a mark when it was removed.
 
 ### When a machine finds itself removed
 
