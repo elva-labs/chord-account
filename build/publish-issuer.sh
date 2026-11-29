@@ -2,7 +2,8 @@
 # Publishes the issuer with Native AOT inside Amazon Linux 2023, the image Lambda's provided.al2023 runtime is
 # built from, so the binary links only against the glibc Lambda has. The container builds from its own copy of
 # the source and copies only the binary back, so nothing the host later writes to (obj/, bin/) is owned by the
-# container's user. Runs on an arm64 host from the repository root; the output lands in out/issuer.
+# container's user. Runs on an arm64 host from the repository root with podman, or docker where podman is not
+# installed; the output lands in out/issuer.
 #
 # The image is pinned by the digest of its multi-architecture index, and the SDK install script by a commit of
 # dotnet/install-scripts and the SHA-256 of the file at that commit. To move either, look up the current digest
@@ -13,9 +14,11 @@ image=public.ecr.aws/amazonlinux/amazonlinux@sha256:47a249649c57ca32b2d4bd5f4614
 install_script_commit=ee83f9c42135205be4e0503bd472b6f99c9b7d51
 install_script_sha256=082f7685e156738a1b2e2ed8381a621870d4ce8e8c59278034556f05c186eb2e
 
+engine=$(command -v podman || command -v docker)
+
 mkdir -p out/issuer
 
-docker run --rm \
+"$engine" run --rm \
   --volume "$PWD:/src" \
   --env DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 \
   --env DOTNET_CLI_TELEMETRY_OPTOUT=1 \
