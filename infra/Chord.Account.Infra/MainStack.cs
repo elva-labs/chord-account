@@ -35,7 +35,7 @@ internal sealed class MainStack : Stack
         ["CHORD_LIMIT_PAIRINGS_PER_HOUR"] = 5,
     };
 
-    public MainStack(Construct scope, string id, Settings settings, IStackProps props)
+    public MainStack(Construct scope, string id, Settings settings, EdgeStack edge, IStackProps props)
         : base(scope, id, props)
     {
         var storage = new Storage(this, "Storage");
@@ -83,6 +83,20 @@ internal sealed class MainStack : Stack
                 }),
             },
         });
+
+        var web = new Web(this, "Web", new WebProps(
+            settings.Domain, settings.Zone(this), edge, issuerHttp, syncHttp, originSecret));
+
+        // API Gateway reads the issuer's discovery document when it creates the authorizer, so the issuer has to
+        // answer at the domain by then.
+        foreach (var authorizer in syncHttp.Node.FindAll().OfType<CfnAuthorizer>())
+        {
+            authorizer.Node.AddDependency(issuerHttp);
+            foreach (var part in web.Serving)
+            {
+                authorizer.Node.AddDependency(part);
+            }
+        }
     }
 
     private ServiceFunction Issuer(Settings settings, Storage storage, string issuerUrl, string originSecret)
