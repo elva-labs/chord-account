@@ -992,6 +992,86 @@ async fn a_reset() {
         change,
         Change::Record { record, .. } if record.id == "x" && record.version == 1
     )));
+
+    // An hour takes two resets.
+    let reset = account.call(a, "POST", "/v1/account/reset", None).await;
+    assert_eq!(reset.status, 204, "{}", reset.body);
+    account.first_machine(a).await;
+    account
+        .call(a, "POST", "/v1/account/reset", None)
+        .await
+        .error(429, ErrorCode::RateLimited);
+    account.app.clock.advance(3600);
+    let reset = account.call(a, "POST", "/v1/account/reset", None).await;
+    assert_eq!(reset.status, 204, "{}", reset.body);
+}
+
+#[tokio::test]
+async fn a_listing_over_what_a_reset_left() {
+    const DEAD: usize = 2_000;
+    let Some(mut account) = account(&[]).await else {
+        return;
+    };
+    account.app.config.read_items = 100;
+    let a = device(1);
+    account.first_machine(a).await;
+    // Records of the generation the reset ends, as the table holds them
+    // until the sweep.
+    let pk = account.pk();
+    for chunk in (0..DEAD).collect::<Vec<_>>().chunks(25) {
+        let mut batch = account.app.db.batch_write_item();
+        let requests = chunk
+            .iter()
+            .map(|n| {
+                let put = aws_sdk_dynamodb::types::PutRequest::builder()
+                    .item("pk", AttributeValue::S(pk.clone()))
+                    .item("sk", AttributeValue::S(format!("REC#note#d{n:04}")))
+                    .item("gen", AttributeValue::N("0".into()))
+                    .build()
+                    .expect("a put");
+                aws_sdk_dynamodb::types::WriteRequest::builder()
+                    .put_request(put)
+                    .build()
+            })
+            .collect();
+        batch = batch.request_items(&account.app.config.table, requests);
+        let written = batch.send().await.expect("the batch is written");
+        assert!(written.unprocessed_items.is_none_or(|left| left.is_empty()));
+    }
+    let reset = account.call(a, "POST", "/v1/account/reset", None).await;
+    assert_eq!(reset.status, 204, "{}", reset.body);
+    account.first_machine(a).await;
+    for id in ["a", "z"] {
+        account
+            .put_record(a, id, 0, b"after".to_vec())
+            .await
+            .ok::<WriteResult>(200);
+    }
+
+    // Each page reads a hundred items and stops, so the listing passes the
+    // dead records in pages that hold little or nothing.
+    let (mut pages, mut empty, mut listed) = (0, 0, Vec::new());
+    let mut after: Option<String> = None;
+    loop {
+        let path = match &after {
+            Some(after) => format!("/v1/records?after={after}"),
+            None => "/v1/records".to_owned(),
+        };
+        let page: RecordPage = account.get(a, &path).await.ok(200);
+        pages += 1;
+        if page.records.is_empty() {
+            assert!(page.next.is_some());
+            empty += 1;
+        }
+        listed.extend(page.records.into_iter().map(|record| record.id));
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 21);
+    assert_eq!(empty, 19);
+    assert_eq!(listed, ["a", "z"]);
 }
 
 #[tokio::test]
@@ -1008,13 +1088,23 @@ async fn signed_out_everywhere() {
         .await;
     assert_eq!(signed_out.status, 204, "{}", signed_out.body);
 
-    // A sign-in of that second or before is refused, whatever the device.
+    // A sign-in before that second is refused, whatever the device.
     for device in [a, b, c] {
         account
-            .get(device, "/v1/account")
+            .call_signed_in(device, NOW - 1, "GET", "/v1/account")
             .await
             .error(401, ErrorCode::SignedOut);
     }
+    // One of that same second survives, as it does at the issuer, unless its
+    // device was registered and so removed.
+    account
+        .get(a, "/v1/account")
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+    account
+        .get(c, "/v1/account")
+        .await
+        .ok::<chord_account_wire::Account>(200);
     // After a new sign-in the old devices stay removed, and a new one is not
     // registered.
     account
@@ -1049,6 +1139,18 @@ async fn a_deleted_account() {
         .put_record(a, "x", 0, b"one".to_vec())
         .await
         .ok::<WriteResult>(200);
+    // The link the issuer wrote for the hash in `META`.
+    account
+        .app
+        .db
+        .put_item()
+        .table_name(&account.app.config.table)
+        .item("pk", AttributeValue::S("GITHUB#hash".into()))
+        .item("sk", AttributeValue::S("LINK".into()))
+        .item("account", AttributeValue::S(account.id.to_string()))
+        .send()
+        .await
+        .expect("the link is written");
 
     // The sign-in is older than ten minutes.
     account.app.clock.advance(11 * 60);
@@ -1069,6 +1171,7 @@ async fn a_deleted_account() {
     let pk = account.pk();
     assert!(account.item(&pk, "META").await.is_none());
     assert!(account.item(&pk, "KEYS").await.is_none());
+    assert!(account.item("GITHUB#hash", "LINK").await.is_none());
     // What the account held is left to the sweep under the PURGE item.
     assert!(account.item(&pk, "REC#note#x").await.is_some());
     let purge = account
