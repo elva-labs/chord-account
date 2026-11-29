@@ -873,7 +873,9 @@ pub async fn collect<T>(
     let mut bytes = 0;
     let mut start = after_sk.map(|sk| key(pk, sk));
     loop {
-        let wanted = max_items.saturating_sub(collected.values.len()).max(1);
+        // One item past the page tells whether another page follows, since
+        // a query that stops at its limit always returns a next key.
+        let wanted = max_items.saturating_sub(collected.values.len()).max(1) + 1;
         let limit = i32::try_from(wanted).unwrap_or(i32::MAX);
         let (page, next) = query_page(app, pk, range, start, Some(limit), false).await?;
         let count = page.len();
