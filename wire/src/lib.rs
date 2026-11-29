@@ -1,0 +1,50 @@
+//! The requests, responses and records Chord and the account's sync API
+//! exchange. Both sides use these types, so their serialized form is the
+//! contract between them and is pinned by the tests.
+//!
+//! Every field added to a type is optional or has a default, and unknown
+//! fields are ignored, so an older Chord and a newer API still talk. Enums
+//! read a value they do not know as their `Unknown` variant.
+
+mod account;
+mod bytes;
+mod changes;
+mod devices;
+mod error;
+mod keys;
+mod pairings;
+mod records;
+mod sessions;
+mod signing;
+mod transcripts;
+
+pub use account::{Account, AccountSettings, Limits, Usage};
+pub use bytes::{Bytes, Fixed, Id, Key, ParseFixedError, Signature};
+pub use changes::{Change, Changes};
+pub use devices::{Device, DeviceCertificate, DeviceList, Platform, RegisterDevice, UpdateDevice};
+pub use error::{ErrorBody, ErrorCode};
+pub use keys::{
+    AccountKeys, CreateKeys, Keyring, OlderKey, RotateKeys, RotationStatement, SealedAccountKey,
+    SealedKeyFor,
+};
+pub use pairings::{
+    AnswerPairing, FinishPairing, Pairing, PairingList, PairingOutcome, PairingState, StartPairing,
+};
+pub use records::{
+    HistoryEntry, HistoryList, HistoryReason, PutRecord, Record, RecordPage, WriteResult,
+    is_valid_kind, is_valid_record_id,
+};
+pub use sessions::SessionGit;
+pub use transcripts::{
+    Asset, AssetList, BeginAsset, BeginSegment, CommitResult, Download, EvictResult,
+    EvictTranscripts, Segment, Transcript, TranscriptList, Upload,
+};
+
+/// The path prefix of every endpoint this crate describes.
+pub const API_VERSION: &str = "v1";
+
+/// The header every request carries with the version of the Chord sending it.
+pub const CHORD_VERSION_HEADER: &str = "Chord-Version";
+
+/// The record id of a kind with one record per account.
+pub const SINGLETON_ID: &str = "main";

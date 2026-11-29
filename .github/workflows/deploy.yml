@@ -1,0 +1,133 @@
+name: Deploy
+
+# Deploys main once CI has passed on it, or when started by hand. Every job is skipped until the repository variables
+# AWS_DEPLOY_ROLE_ARN, AWS_ACCOUNT_ID and ACCOUNT_DOMAIN are set; docs/deploy.md lists them and what AWS needs.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Bootstrap the CDK in us-east-1 and eu-north-1 before deploying
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  # The commit CI passed on, or the branch started by hand.
+  DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+jobs:
+  api:
+    name: Build the API
+    if: >-
+      vars.AWS_DEPLOY_ROLE_ARN != '' && vars.AWS_ACCOUNT_ID != '' && vars.ACCOUNT_DOMAIN != '' &&
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' ||
+       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+      - uses: Swatinem/rust-cache@v2
+      - run: build/build-api.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: api
+          path: out/api
+          if-no-files-found: error
+
+  issuer:
+    name: Build the issuer
+    if: >-
+      vars.AWS_DEPLOY_ROLE_ARN != '' && vars.AWS_ACCOUNT_ID != '' && vars.ACCOUNT_DOMAIN != '' &&
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' ||
+       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
+      - run: build/publish-issuer.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: issuer
+          path: out/issuer
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy
+    needs: [api, issuer]
+    runs-on: ubuntu-26.04
+    environment: prod
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
+      ACCOUNT_HOSTED_ZONE: ${{ vars.ACCOUNT_HOSTED_ZONE || vars.ACCOUNT_DOMAIN }}
+      GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: api
+          path: out/api
+      - uses: actions/download-artifact@v8
+        with:
+          name: issuer
+          path: out/issuer
+      # Artifacts lose file modes, and Lambda runs bootstrap as an executable.
+      - run: chmod +x ../out/api/bootstrap ../out/issuer/bootstrap
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - run: npm ci
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+      - name: Bootstrap
+        if: github.event_name == 'workflow_dispatch' && inputs.bootstrap
+        run: npx cdk bootstrap --ci "aws://$AWS_ACCOUNT_ID/us-east-1" "aws://$AWS_ACCOUNT_ID/eu-north-1"
+      - name: Deploy both stacks
+        run: >-
+          npx cdk deploy --all --ci --require-approval never
+          -c "domain=$ACCOUNT_DOMAIN" -c "hostedZone=$ACCOUNT_HOSTED_ZONE" -c "githubClientId=$GH_APP_CLIENT_ID"
+      - name: Store the GitHub App client secret
+        env:
+          CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+          SECRET_ID: chord-account/github-app-client-secret
+        run: |
+          if [ -z "$CLIENT_SECRET" ]; then
+            echo "GH_APP_CLIENT_SECRET is not set on the prod environment; sign-in with GitHub stays off."
+          elif ! aws secretsmanager describe-secret --secret-id "$SECRET_ID" >/dev/null 2>&1; then
+            echo "The main stack has no $SECRET_ID secret yet."
+          else
+            aws secretsmanager put-secret-value --secret-id "$SECRET_ID" --secret-string "$CLIENT_SECRET" >/dev/null
+          fi

@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="issuer/Chord.Account.Issuer.csproj" />
+  <Project Path="issuer-tests/Chord.Account.Issuer.Tests.csproj" />
+  <Project Path="infra/Chord.Account.Infra/Chord.Account.Infra.csproj" />
+</Solution>

@@ -1,0 +1,12 @@
+{
+  "name": "chord-account-infra",
+  "private": true,
+  "description": "The CDK command line the Deploy workflow runs; the app itself is C#",
+  "license": "MIT",
+  "scripts": {
+    "cdk": "cdk"
+  },
+  "devDependencies": {
+    "aws-cdk": "2.1149.0"
+  }
+}
