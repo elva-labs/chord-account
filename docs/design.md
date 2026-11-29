@@ -794,7 +794,7 @@ The sweep is a function of its own, made from the API's program, which runs ever
 ### Other tables
 
 - **The issuer's OpenIddict table**, with the key schema and indexes the `Community.OpenIddict.AmazonDynamoDB` package defines, holding applications, scopes, authorizations and token entries.
-- **The issuer's key table**, keyed by a string `id`, holding the Data Protection key ring, readable only by the issuer. Each item is one element of the ring: its name in `id` and its XML in `xml`, with the key's secret wrapped by KMS `Encrypt` under the encryption context `purpose = chord-issuer-data-protection`. The issuer reads the table with `Scan`.
+- **The issuer's key table**, keyed by a string `id`, holding the Data Protection key ring, readable only by the issuer. Each item is one element of the ring: its name in `id` and its XML in `xml`, with the key's secret wrapped by KMS `Encrypt` under the encryption context `purpose = chord-issuer-data-protection`. The issuer reads the table with `Scan`. The first key comes to exist when the first instance finds the ring empty: it stores the key under the fixed `id` `first-key` with `PutItem` on `attribute_not_exists(id)`, so of instances that start on an empty ring at once only one key is stored, and each instance takes that key once it reads the ring again. Later keys are stored under their own names.
 
 ### S3
 

@@ -103,8 +103,20 @@ internal sealed class KeyRingXmlDecryptor(IServiceProvider services) : IXmlDecry
 /// Keeps the key ring in its own table, one item per element: the element's name in <c>id</c> and the element in
 /// <c>xml</c>. The issuer reads the whole table with <c>Scan</c> and writes with <c>PutItem</c>.
 /// </summary>
+/// <remarks>
+/// A key made while the ring last read held no key is the first key, and is stored only under
+/// <see cref="FirstKeyId"/> and only while that item does not exist. Of two instances that start on an empty ring
+/// at once, one stores its key and the other stores nothing; Data Protection reads the ring again after making a
+/// key, so the other instance takes the stored key as its default.
+/// </remarks>
 internal sealed class DynamoDbXmlRepository(IssuerSettings settings, IAmazonDynamoDB client) : IXmlRepository
 {
+    public const string FirstKeyId = "first-key";
+
+    private const string KeyElementName = "key";
+
+    private volatile bool _ringHadKey;
+
     public IReadOnlyCollection<XElement> GetAllElements()
     {
         var elements = new List<XElement>();
@@ -130,20 +142,32 @@ internal sealed class DynamoDbXmlRepository(IssuerSettings settings, IAmazonDyna
         }
         while (start is not null);
 
+        _ringHadKey = elements.Exists(element => element.Name == KeyElementName);
         return elements;
     }
 
     public void StoreElement(XElement element, string friendlyName)
     {
-        _ = client.PutItemAsync(new PutItemRequest
+        var isFirstKey = element.Name == KeyElementName && !_ringHadKey;
+        var request = new PutItemRequest
         {
             TableName = settings.KeyRingTable,
             Item = new Dictionary<string, AttributeValue>
             {
-                ["id"] = new() { S = friendlyName },
+                ["id"] = new() { S = isFirstKey ? FirstKeyId : friendlyName },
                 ["xml"] = new() { S = element.ToString(SaveOptions.DisableFormatting) },
             },
-        }).GetAwaiter().GetResult();
+            ConditionExpression = isFirstKey ? "attribute_not_exists(id)" : null,
+        };
+
+        try
+        {
+            _ = client.PutItemAsync(request).GetAwaiter().GetResult();
+        }
+        catch (ConditionalCheckFailedException)
+        {
+            // Another instance stored the first key, and the ring read that follows finds it.
+        }
     }
 }
 
