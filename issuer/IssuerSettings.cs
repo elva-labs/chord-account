@@ -1,0 +1,87 @@
+namespace Chord.Account.Issuer;
+
+/// <summary>The issuer's settings, read from the environment variables the deployment sets.</summary>
+internal sealed class IssuerSettings
+{
+    /// <summary>The issuer's URL with its trailing slash, exactly as the <c>iss</c> claim carries it.</summary>
+    public required Uri Issuer { get; init; }
+
+    /// <summary>The value CloudFront sends in <see cref="OriginSecret.HeaderName"/>.</summary>
+    public required string OriginSecret { get; init; }
+
+    public required string AccountTable { get; init; }
+
+    public required string OpenIddictTable { get; init; }
+
+    public required string KeyRingTable { get; init; }
+
+    public required string KeyRingKeyArn { get; init; }
+
+    public required string SigningKeyArn { get; init; }
+
+    /// <summary>The GitHub App's client id, empty until the App exists.</summary>
+    public required string GitHubClientId { get; init; }
+
+    public required string GitHubClientSecretArn { get; init; }
+
+    public required string GitHubHashKeyArn { get; init; }
+
+    /// <summary>The issuer's origin, the scheme, host and port of <see cref="Issuer"/>.</summary>
+    public string Origin => Issuer.GetLeftPart(UriPartial.Authority);
+
+    /// <summary>Reads the settings. A missing value is empty, and fails where it is used.</summary>
+    public static IssuerSettings From(IConfiguration configuration)
+    {
+        string Read(string name) => configuration[name] ?? string.Empty;
+
+        var issuer = Read("CHORD_ISSUER");
+        if (!Uri.TryCreate(issuer, UriKind.Absolute, out var issuerUri) || !issuer.EndsWith('/'))
+        {
+            throw new InvalidOperationException("CHORD_ISSUER is the issuer's absolute URL, ending with a slash.");
+        }
+
+        return new IssuerSettings
+        {
+            Issuer = issuerUri,
+            OriginSecret = Read("CHORD_ORIGIN_SECRET"),
+            AccountTable = Read("CHORD_ACCOUNT_TABLE"),
+            OpenIddictTable = Read("CHORD_OPENIDDICT_TABLE"),
+            KeyRingTable = Read("CHORD_KEY_RING_TABLE"),
+            KeyRingKeyArn = Read("CHORD_KEY_RING_KEY_ARN"),
+            SigningKeyArn = Read("CHORD_SIGNING_KEY_ARN"),
+            GitHubClientId = Read("CHORD_GITHUB_CLIENT_ID"),
+            GitHubClientSecretArn = Read("CHORD_GITHUB_CLIENT_SECRET_ARN"),
+            GitHubHashKeyArn = Read("CHORD_GITHUB_HASH_KEY_ARN"),
+        };
+    }
+}
+
+/// <summary>Values fixed by the design and the pages.</summary>
+internal static class Design
+{
+    public const string ClientId = "chord-desktop";
+    public const string RedirectUri = "http://127.0.0.1/callback";
+    public const string Resource = "chord-account-api";
+    public const string SyncScope = "chord.sync";
+    public const string DeviceClaim = "did";
+    public const string DeviceTokenParameter = "device_token";
+
+    /// <summary>The terms the sign-in page shows. It changes together with the page.</summary>
+    public const string TermsVersion = "2026-11-29";
+
+    public const string AuthorizePath = "/connect/authorize";
+    public const string SignInPage = "/sign-in";
+    public const string ExpiredPage = "/expired";
+
+    public static readonly TimeSpan CookieLifetime = TimeSpan.FromMinutes(10);
+}
+
+/// <summary>Ids and times as the account table writes them.</summary>
+internal static class Ids
+{
+    /// <summary>16 random bytes in base64url without padding.</summary>
+    public static string New() => System.Buffers.Text.Base64Url.EncodeToString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
+
+    /// <summary>Whole seconds since 1970.</summary>
+    public static long Seconds(DateTimeOffset time) => time.ToUnixTimeSeconds();
+}
