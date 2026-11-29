@@ -37,7 +37,7 @@ pub use records::{
 pub use sessions::SessionGit;
 pub use transcripts::{
     Asset, AssetList, BeginAsset, BeginSegment, CommitResult, Download, EvictResult,
-    EvictTranscripts, Segment, Transcript, TranscriptList, Upload,
+    EvictTranscripts, Segment, Transcript, TranscriptList, TranscriptPage, Upload,
 };
 
 /// The path prefix of every endpoint this crate describes.
