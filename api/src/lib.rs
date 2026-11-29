@@ -34,7 +34,7 @@ pub struct App {
 /// Answers one invocation: the hourly sweep's event, or an HTTP API request.
 pub async fn handle(app: &App, event: Value) -> Value {
     if event.get("source").and_then(Value::as_str) == Some("chord.sweep") {
-        tracing::warn!("the sweep is not built yet");
+        tracing::warn!("the sweep's event was received and nothing was swept");
         return Value::Null;
     }
     let response = match Request::from_event(event) {
