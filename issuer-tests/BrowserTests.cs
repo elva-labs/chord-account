@@ -137,6 +137,47 @@ public sealed class BrowserTests(IssuerFactory factory) : IClassFixture<IssuerFa
         Assert.Equal("/sign-in", other.Headers.Location!.OriginalString);
     }
 
+    [Fact]
+    public async Task A_sign_in_cookie_replayed_after_its_request_answers_nothing()
+    {
+        using var desktop = new Desktop(factory);
+        var requestUri = await desktop.RequestUriAsync();
+        using var authorize = await desktop.GetAsync(Desktop.AuthorizePath(requestUri));
+        using var atGitHub = await desktop.ContinueAsync();
+        using var callback = await desktop.ApproveAtGitHubAsync(atGitHub, TokenTests.NewGitHubId());
+        var signIn = Desktop.CookieHeader(callback, Cookies.SignIn)!.Split(';')[0];
+        using var answer = await desktop.GetAsync(Desktop.AuthorizePath(requestUri));
+        Assert.StartsWith(desktop.RedirectUri + "?code=", Desktop.Absolute(answer).AbsoluteUri, StringComparison.Ordinal);
+        var other = await desktop.RequestUriAsync();
+        using var replayer = factory.Browser(handleCookies: false);
+
+        using var again = await Replay(replayer, requestUri, signIn);
+        using var elsewhere = await Replay(replayer, other, signIn);
+
+        Assert.Equal(HttpStatusCode.Redirect, again.StatusCode);
+        Assert.Equal("/expired", again.Headers.Location!.OriginalString);
+        Assert.Equal(HttpStatusCode.Redirect, elsewhere.StatusCode);
+        Assert.Equal("/sign-in", elsewhere.Headers.Location!.OriginalString);
+    }
+
+    [Fact]
+    public async Task A_tampered_state_goes_to_the_expired_page()
+    {
+        using var desktop = new Desktop(factory);
+        using var authorize = await desktop.GetAsync(Desktop.AuthorizePath(await desktop.RequestUriAsync()));
+        using var atGitHub = await desktop.ContinueAsync();
+        var query = Desktop.Query(Desktop.Absolute(atGitHub));
+        var code = factory.GitHub.Approve(TokenTests.NewGitHubId(), query["code_challenge"]);
+        var state = query["state"];
+        var tampered = state[..^2] + (state[^2] == 'A' ? 'B' : 'A') + state[^1];
+
+        using var callback = await desktop.GetAsync("/auth/github/callback?code=" + Uri.EscapeDataString(code) + "&state=" + Uri.EscapeDataString(tampered));
+
+        Assert.Equal(HttpStatusCode.Redirect, callback.StatusCode);
+        Assert.Equal("/expired", callback.Headers.Location!.OriginalString);
+        Assert.True(factory.GitHub.IsUnused(code));
+    }
+
     [Theory]
     [InlineData("2020-01-01")]
     [InlineData(null)]
@@ -270,8 +311,15 @@ public sealed class BrowserTests(IssuerFactory factory) : IClassFixture<IssuerFa
             "/connect/authorize?client_id=chord-desktop&response_type=code&scope=openid&redirect_uri="
             + Uri.EscapeDataString(desktop.RedirectUri) + "&code_challenge=abcdefghijabcdefghijabcdefghijabcdefghijabc&code_challenge_method=S256");
 
-        Assert.NotEqual(HttpStatusCode.OK, response.StatusCode);
-        Assert.DoesNotContain("code=", response.Headers.Location?.OriginalString ?? string.Empty, StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Equal("/expired", response.Headers.Location!.OriginalString);
+    }
+
+    private static Task<HttpResponseMessage> Replay(HttpClient browser, string requestUri, string cookie)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, Desktop.AuthorizePath(requestUri));
+        request.Headers.Add("Cookie", cookie);
+        return browser.SendAsync(request, TestContext.Current.CancellationToken);
     }
 
     private static void AssertLoopbackError(Desktop desktop, HttpResponseMessage response, string error)

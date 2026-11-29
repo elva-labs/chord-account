@@ -31,6 +31,22 @@ public sealed class DiscoveryTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Discovery_lists_only_the_code_flow_and_its_endpoints()
+    {
+        using var client = _factory.Browser(handleCookies: false);
+
+        using var json = JsonDocument.Parse(await client.GetStringAsync("/.well-known/openid-configuration", Cancel));
+        var document = json.RootElement;
+        string?[] Values(string name) => [.. document.GetProperty(name).EnumerateArray().Select(value => value.GetString()).Order(StringComparer.Ordinal)];
+
+        Assert.Equal(["authorization_code", "refresh_token"], Values("grant_types_supported"));
+        Assert.Equal(["code"], Values("response_types_supported"));
+        Assert.Equal(
+            ["authorization_endpoint", "jwks_uri", "pushed_authorization_request_endpoint", "revocation_endpoint", "token_endpoint"],
+            document.EnumerateObject().Select(property => property.Name).Where(name => name.EndsWith("_endpoint", StringComparison.Ordinal) || name == "jwks_uri").Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public async Task The_key_set_holds_one_RSA_key()
     {
         using var client = _factory.Browser(handleCookies: false);

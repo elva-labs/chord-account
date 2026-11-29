@@ -45,6 +45,9 @@ internal sealed class FakeGitHub : HttpMessageHandler
         return code;
     }
 
+    /// <summary>Whether a code from <see cref="Approve"/> has not been exchanged.</summary>
+    public bool IsUnused(string code) => _codes.ContainsKey(code);
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         var uri = request.RequestUri!;
