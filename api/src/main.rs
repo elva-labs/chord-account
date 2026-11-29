@@ -1,6 +1,24 @@
-//! The account's sync API. Its endpoints are described in the design; each
-//! request and response is a type from the wire crate.
+use chord_account_api::{App, Clock, Config, handle};
+use lambda_runtime::{Error, LambdaEvent, service_fn};
+use serde_json::Value;
 
-fn main() {
-    println!("chord-account-api {}", chord_account_wire::API_VERSION);
+#[tokio::main]
+async fn main() -> Result<(), Error> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .without_time()
+        .with_ansi(false)
+        .init();
+    let config = Config::from_env()?;
+    let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+    let app = App {
+        db: aws_sdk_dynamodb::Client::new(&aws),
+        config,
+        clock: Clock::System,
+    };
+    let app = &app;
+    lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| async move {
+        Ok::<Value, Error>(handle(app, event.payload).await)
+    }))
+    .await
 }

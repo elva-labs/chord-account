@@ -776,7 +776,7 @@ The four items both functions read are fixed attribute by attribute, since each 
 | `registered`, `last_seen` | N | |
 | `sealed` | M | after a rotation that kept the device: `epoch` N and `key` B, the account key sealed to it |
 
-`REVOKED#<device>`. Only the API writes it, when a device is removed, when a pairing is declined, and for every device at a sign-out everywhere or a reset. The API reads it on every request, and the issuer when a refresh token is redeemed and when a sign-in carries a device hint.
+`REVOKED#<device>`. Only the API writes it, when a device is removed, when a pairing is declined, for every device at a sign-out everywhere, and at a reset for every device but the one that resets, which goes on as the first machine. The API reads it on every request, and the issuer when a refresh token is redeemed and when a sign-in carries a device hint.
 
 | Attribute | Type | Holds |
 |---|---|---|

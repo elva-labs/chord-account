@@ -1,0 +1,1176 @@
+//! The account table's items as the design gives them: their keys, their
+//! attributes, and the reads and batches over them.
+
+use std::collections::HashMap;
+use std::fmt::Display;
+use std::time::Duration;
+
+use aws_sdk_dynamodb::primitives::Blob;
+use aws_sdk_dynamodb::types::{AttributeValue, DeleteRequest, KeysAndAttributes, WriteRequest};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chord_account_wire::{
+    AccountSettings, Bytes, Device, DeviceCertificate, Fixed, HistoryEntry, HistoryReason, Id, Key,
+    Keyring, OlderKey, Pairing, PairingState, Platform, Record, RegisterDevice, RotationStatement,
+    SealedAccountKey,
+};
+
+use crate::App;
+use crate::error::{ApiError, Result};
+
+pub type Item = HashMap<String, AttributeValue>;
+
+pub const DAY: u64 = 86_400;
+/// The `sweep_pk` of every item the sweep visits.
+pub const SWEEP: &str = "SWEEP";
+pub const META: &str = "META";
+pub const KEYS: &str = "KEYS";
+pub const LINK: &str = "LINK";
+pub const PURGE: &str = "PURGE";
+/// A `REVOKED` item outlives every refresh token of the device by a day.
+pub const REVOKED_TTL: u64 = 31 * DAY;
+pub const HISTORY_TTL: u64 = 30 * DAY;
+pub const FEED_TTL: u64 = 90 * DAY;
+/// A deleted record is removed by the sweep this long after its deletion.
+pub const TOMBSTONE_AGE: u64 = 90 * DAY;
+
+pub fn pk(account: &Id) -> String {
+    format!("ACCOUNT#{account}")
+}
+
+/// A number in a sort key, zero-padded to 20 digits so it sorts.
+pub fn pad(number: u64) -> String {
+    format!("{number:020}")
+}
+
+pub fn device_sk(device: &Id) -> String {
+    format!("DEVICE#{device}")
+}
+
+pub fn revoked_sk(device: &Id) -> String {
+    format!("REVOKED#{device}")
+}
+
+pub fn record_sk(kind: &str, id: &str) -> String {
+    format!("REC#{kind}#{id}")
+}
+
+pub fn history_sk(kind: &str, id: &str, version: u64) -> String {
+    format!("HIST#{kind}#{id}#{}", pad(version))
+}
+
+pub fn feed_sk(position: u64) -> String {
+    format!("FEED#{}", pad(position))
+}
+
+pub fn rotation_sk(to_epoch: u32) -> String {
+    format!("ROTATION#{}", pad(u64::from(to_epoch)))
+}
+
+pub fn pairing_sk(pairing: &Id) -> String {
+    format!("PAIRING#{pairing}")
+}
+
+pub fn rate_sk(counter: &str, hour: u64) -> String {
+    format!("RATE#{counter}#{}", pad(hour))
+}
+
+pub fn link_pk(github_hash: &str) -> String {
+    format!("GITHUB#{github_hash}")
+}
+
+pub fn purge_pk(account: &Id) -> String {
+    format!("PURGE#{account}")
+}
+
+pub fn key(pk: impl Into<String>, sk: impl Into<String>) -> Item {
+    HashMap::from([("pk".to_owned(), s(pk)), ("sk".to_owned(), s(sk))])
+}
+
+pub fn s(value: impl Into<String>) -> AttributeValue {
+    AttributeValue::S(value.into())
+}
+
+pub fn n(value: impl Display) -> AttributeValue {
+    AttributeValue::N(value.to_string())
+}
+
+pub fn b(value: impl Into<Vec<u8>>) -> AttributeValue {
+    AttributeValue::B(Blob::new(value))
+}
+
+fn malformed(name: &str) -> ApiError {
+    ApiError::internal(format!("an item's {name} is missing or malformed"))
+}
+
+/// Typed reads of an item's attributes. A malformed attribute is the
+/// server's failure.
+pub trait Attrs {
+    fn attr(&self, name: &str) -> Option<&AttributeValue>;
+
+    fn str(&self, name: &str) -> Result<&str> {
+        self.opt_str(name)?.ok_or_else(|| malformed(name))
+    }
+
+    fn opt_str(&self, name: &str) -> Result<Option<&str>> {
+        match self.attr(name) {
+            None => Ok(None),
+            Some(AttributeValue::S(value)) => Ok(Some(value)),
+            Some(_) => Err(malformed(name)),
+        }
+    }
+
+    fn opt_num(&self, name: &str) -> Result<Option<u64>> {
+        match self.attr(name) {
+            None => Ok(None),
+            Some(AttributeValue::N(value)) => value.parse().map(Some).map_err(|_| malformed(name)),
+            Some(_) => Err(malformed(name)),
+        }
+    }
+
+    /// A number, 0 when it is absent.
+    fn num(&self, name: &str) -> Result<u64> {
+        Ok(self.opt_num(name)?.unwrap_or(0))
+    }
+
+    fn small(&self, name: &str) -> Result<u32> {
+        u32::try_from(self.num(name)?).map_err(|_| malformed(name))
+    }
+
+    fn opt_bytes(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        match self.attr(name) {
+            None => Ok(None),
+            Some(AttributeValue::B(value)) => Ok(Some(value.as_ref().to_vec())),
+            Some(_) => Err(malformed(name)),
+        }
+    }
+
+    fn bytes(&self, name: &str) -> Result<Vec<u8>> {
+        self.opt_bytes(name)?.ok_or_else(|| malformed(name))
+    }
+
+    fn fixed<const N: usize>(&self, name: &str) -> Result<Fixed<N>> {
+        let bytes: [u8; N] = self.bytes(name)?.try_into().map_err(|_| malformed(name))?;
+        Ok(Fixed::from(bytes))
+    }
+
+    fn id(&self, name: &str) -> Result<Id> {
+        self.str(name)?.parse().map_err(|_| malformed(name))
+    }
+
+    fn opt_id(&self, name: &str) -> Result<Option<Id>> {
+        self.opt_str(name)?
+            .map(|text| text.parse().map_err(|_| malformed(name)))
+            .transpose()
+    }
+
+    /// A boolean, false when it is absent.
+    fn flag(&self, name: &str) -> Result<bool> {
+        match self.attr(name) {
+            None => Ok(false),
+            Some(AttributeValue::Bool(value)) => Ok(*value),
+            Some(_) => Err(malformed(name)),
+        }
+    }
+
+    fn opt_map(&self, name: &str) -> Result<Option<&Item>> {
+        match self.attr(name) {
+            None => Ok(None),
+            Some(AttributeValue::M(value)) => Ok(Some(value)),
+            Some(_) => Err(malformed(name)),
+        }
+    }
+
+    fn list(&self, name: &str) -> Result<&[AttributeValue]> {
+        match self.attr(name) {
+            None => Ok(&[]),
+            Some(AttributeValue::L(value)) => Ok(value),
+            Some(_) => Err(malformed(name)),
+        }
+    }
+
+    /// Whether the item has a `ttl` that has passed. Reads of items that
+    /// expire ignore those that have, since DynamoDB removes them late.
+    fn expired(&self, now: u64) -> Result<bool> {
+        Ok(self.opt_num("ttl")?.is_some_and(|ttl| ttl <= now))
+    }
+}
+
+impl Attrs for Item {
+    fn attr(&self, name: &str) -> Option<&AttributeValue> {
+        self.get(name)
+    }
+}
+
+/// The part of an item's sort key after `prefix`.
+pub fn sk_rest<'a>(item: &'a Item, prefix: &str) -> Result<&'a str> {
+    item.str("sk")?
+        .strip_prefix(prefix)
+        .ok_or_else(|| malformed("sk"))
+}
+
+/// Attribute names and values for an expression, each under a placeholder,
+/// so no attribute collides with a reserved word.
+#[derive(Debug, Default)]
+pub struct Expr {
+    pub names: HashMap<String, String>,
+    pub values: HashMap<String, AttributeValue>,
+}
+
+impl Expr {
+    pub fn name(&mut self, name: &str) -> String {
+        let placeholder = format!("#{name}");
+        self.names.insert(placeholder.clone(), name.to_owned());
+        placeholder
+    }
+
+    pub fn value(&mut self, value: AttributeValue) -> String {
+        let placeholder = format!(":v{}", self.values.len());
+        self.values.insert(placeholder.clone(), value);
+        placeholder
+    }
+
+    pub fn names(&self) -> Option<HashMap<String, String>> {
+        (!self.names.is_empty()).then(|| self.names.clone())
+    }
+
+    pub fn values(&self) -> Option<HashMap<String, AttributeValue>> {
+        (!self.values.is_empty()).then(|| self.values.clone())
+    }
+}
+
+fn platform_name(platform: Platform) -> String {
+    match serde_json::to_value(platform) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn platform_from(name: &str) -> Platform {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).unwrap_or(Platform::Unknown)
+}
+
+/// The `META` item.
+#[derive(Debug, Clone, Default)]
+pub struct Meta {
+    pub created: u64,
+    pub github_hash: String,
+    pub terms_version: String,
+    pub terms_at: u64,
+    pub signed_out_at: u64,
+    pub feed: u64,
+    pub feed_floor: u64,
+    pub devices_version: u64,
+    pub schemas: HashMap<String, u32>,
+    pub records: u64,
+    pub record_bytes: u64,
+    pub transcript_bytes: u64,
+    pub assets: u32,
+    pub asset_bytes: u64,
+    pub devices: u32,
+    pub settings: AccountSettings,
+}
+
+impl Meta {
+    pub fn from_item(item: &Item) -> Result<Self> {
+        let mut schemas = HashMap::new();
+        if let Some(map) = item.opt_map("schemas")? {
+            for kind in map.keys() {
+                schemas.insert(kind.clone(), map.small(kind)?);
+            }
+        }
+        let settings = match item.opt_map("settings")? {
+            None => AccountSettings::default(),
+            Some(map) => AccountSettings {
+                transcript_retention_days: map
+                    .opt_num("transcript_retention_days")?
+                    .map(|days| u32::try_from(days).map_err(|_| malformed("settings")))
+                    .transpose()?,
+            },
+        };
+        Ok(Self {
+            created: item.num("created")?,
+            github_hash: item.opt_str("github_hash")?.unwrap_or_default().to_owned(),
+            terms_version: item
+                .opt_str("terms_version")?
+                .unwrap_or_default()
+                .to_owned(),
+            terms_at: item.num("terms_at")?,
+            signed_out_at: item.num("signed_out_at")?,
+            feed: item.num("feed")?,
+            feed_floor: item.num("feed_floor")?,
+            devices_version: item.num("devices_version")?,
+            schemas,
+            records: item.num("records")?,
+            record_bytes: item.num("record_bytes")?,
+            transcript_bytes: item.num("transcript_bytes")?,
+            assets: item.small("assets")?,
+            asset_bytes: item.num("asset_bytes")?,
+            devices: item.small("devices")?,
+            settings,
+        })
+    }
+
+    /// The highest schema written of `kind`, 0 when none is.
+    pub fn schema(&self, kind: &str) -> u32 {
+        self.schemas.get(kind).copied().unwrap_or(0)
+    }
+}
+
+pub fn schemas_attr(schemas: &HashMap<String, u32>) -> AttributeValue {
+    AttributeValue::M(
+        schemas
+            .iter()
+            .map(|(kind, schema)| (kind.clone(), n(schema)))
+            .collect(),
+    )
+}
+
+pub fn settings_attr(settings: &AccountSettings) -> AttributeValue {
+    let mut map = HashMap::new();
+    if let Some(days) = settings.transcript_retention_days {
+        map.insert("transcript_retention_days".to_owned(), n(days));
+    }
+    AttributeValue::M(map)
+}
+
+/// A `DEVICE` item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredDevice {
+    pub id: Id,
+    pub dsk: Key,
+    pub dxk: Key,
+    pub created: u64,
+    pub signature: chord_account_wire::Signature,
+    pub platform: Platform,
+    pub chord_version: String,
+    pub label: Bytes,
+    pub registered: u64,
+    pub last_seen: u64,
+    pub sealed: Option<SealedAccountKey>,
+}
+
+impl StoredDevice {
+    pub fn register(registration: &RegisterDevice, now: u64) -> Self {
+        let certificate = &registration.certificate;
+        Self {
+            id: certificate.device_id,
+            dsk: certificate.dsk,
+            dxk: certificate.dxk,
+            created: certificate.created,
+            signature: certificate.signature,
+            platform: registration.platform,
+            chord_version: registration.chord_version.clone(),
+            label: registration.label.clone(),
+            registered: now,
+            last_seen: now,
+            sealed: None,
+        }
+    }
+
+    pub fn from_item(item: &Item) -> Result<Self> {
+        let sealed = match item.opt_map("sealed")? {
+            None => None,
+            Some(map) => Some(SealedAccountKey {
+                epoch: map.small("epoch")?,
+                enc: Bytes(map.bytes("enc")?),
+                ciphertext: Bytes(map.bytes("key")?),
+            }),
+        };
+        Ok(Self {
+            id: sk_rest(item, "DEVICE#")?
+                .parse()
+                .map_err(|_| malformed("sk"))?,
+            dsk: item.fixed("dsk")?,
+            dxk: item.fixed("dxk")?,
+            created: item.num("created")?,
+            signature: item.fixed("signature")?,
+            platform: platform_from(item.str("platform")?),
+            chord_version: item.str("chord_version")?.to_owned(),
+            label: Bytes(item.opt_bytes("label")?.unwrap_or_default()),
+            registered: item.num("registered")?,
+            last_seen: item.num("last_seen")?,
+            sealed,
+        })
+    }
+
+    pub fn to_item(&self, account: &Id) -> Item {
+        let mut item = key(pk(account), device_sk(&self.id));
+        item.insert("dsk".into(), b(self.dsk.as_bytes().to_vec()));
+        item.insert("dxk".into(), b(self.dxk.as_bytes().to_vec()));
+        item.insert("created".into(), n(self.created));
+        item.insert("signature".into(), b(self.signature.as_bytes().to_vec()));
+        item.insert("platform".into(), s(platform_name(self.platform)));
+        item.insert("chord_version".into(), s(&self.chord_version));
+        item.insert("label".into(), b(self.label.0.clone()));
+        item.insert("registered".into(), n(self.registered));
+        item.insert("last_seen".into(), n(self.last_seen));
+        if let Some(sealed) = &self.sealed {
+            item.insert("sealed".into(), sealed_attr(sealed));
+        }
+        item
+    }
+
+    pub fn certificate(&self, account: Id) -> DeviceCertificate {
+        DeviceCertificate {
+            account_id: account,
+            device_id: self.id,
+            dsk: self.dsk,
+            dxk: self.dxk,
+            created: self.created,
+            signature: self.signature,
+        }
+    }
+
+    pub fn to_wire(&self, account: Id, current: bool) -> Device {
+        Device {
+            id: self.id,
+            certificate: self.certificate(account),
+            platform: self.platform,
+            chord_version: self.chord_version.clone(),
+            label: self.label.clone(),
+            registered: self.registered,
+            last_seen: self.last_seen,
+            current,
+        }
+    }
+}
+
+pub fn sealed_attr(sealed: &SealedAccountKey) -> AttributeValue {
+    AttributeValue::M(HashMap::from([
+        ("epoch".to_owned(), n(sealed.epoch)),
+        ("enc".to_owned(), b(sealed.enc.0.clone())),
+        ("key".to_owned(), b(sealed.ciphertext.0.clone())),
+    ]))
+}
+
+pub fn revoked_item(account: &Id, device: &Id, now: u64) -> Item {
+    let mut item = key(pk(account), revoked_sk(device));
+    item.insert("removed_at".into(), n(now));
+    item.insert("ttl".into(), n(now + REVOKED_TTL));
+    item
+}
+
+/// The `KEYS` item: the ASPK and the keyring, whose latest epoch is the
+/// account's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredKeys {
+    pub aspk: Key,
+    pub keyring: Keyring,
+}
+
+impl StoredKeys {
+    pub fn from_item(item: &Item) -> Result<Self> {
+        let mut older = Vec::new();
+        for entry in item.list("older")? {
+            let AttributeValue::M(entry) = entry else {
+                return Err(malformed("older"));
+            };
+            older.push(OlderKey {
+                epoch: entry.small("epoch")?,
+                wrapped: Bytes(entry.bytes("wrapped")?),
+            });
+        }
+        Ok(Self {
+            aspk: item.fixed("aspk")?,
+            keyring: Keyring {
+                latest: item.small("epoch")?,
+                wrapped: Bytes(item.bytes("wrapped")?),
+                older,
+            },
+        })
+    }
+
+    pub fn to_item(&self, account: &Id) -> Item {
+        let mut item = key(pk(account), KEYS);
+        item.insert("aspk".into(), b(self.aspk.as_bytes().to_vec()));
+        item.insert("epoch".into(), n(self.keyring.latest));
+        item.insert("wrapped".into(), b(self.keyring.wrapped.0.clone()));
+        item.insert(
+            "older".into(),
+            AttributeValue::L(
+                self.keyring
+                    .older
+                    .iter()
+                    .map(|older| {
+                        AttributeValue::M(HashMap::from([
+                            ("epoch".to_owned(), n(older.epoch)),
+                            ("wrapped".to_owned(), b(older.wrapped.0.clone())),
+                        ]))
+                    })
+                    .collect(),
+            ),
+        );
+        item
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.keyring.latest
+    }
+}
+
+pub fn rotation_item(account: &Id, statement: &RotationStatement) -> Item {
+    let mut item = key(pk(account), rotation_sk(statement.to_epoch));
+    item.insert("from_epoch".into(), n(statement.from_epoch));
+    item.insert("to_epoch".into(), n(statement.to_epoch));
+    item.insert("aspk".into(), b(statement.aspk.as_bytes().to_vec()));
+    item.insert("created".into(), n(statement.created));
+    item.insert(
+        "signature".into(),
+        b(statement.signature.as_bytes().to_vec()),
+    );
+    item
+}
+
+pub fn rotation_from_item(account: Id, item: &Item) -> Result<RotationStatement> {
+    Ok(RotationStatement {
+        account_id: account,
+        from_epoch: item.small("from_epoch")?,
+        to_epoch: item.small("to_epoch")?,
+        aspk: item.fixed("aspk")?,
+        created: item.num("created")?,
+        signature: item.fixed("signature")?,
+    })
+}
+
+/// A `REC` item. A deleted record keeps its item, without a body, until the
+/// sweep removes it.
+pub fn record_item(account: &Id, record: &Record) -> Item {
+    let mut item = key(pk(account), record_sk(&record.kind, &record.id));
+    item.insert("version".into(), n(record.version));
+    item.insert("schema".into(), n(record.schema));
+    item.insert("updated".into(), n(record.updated));
+    item.insert("updated_by".into(), s(record.updated_by.to_string()));
+    item.insert("chord_version".into(), s(&record.chord_version));
+    item.insert("size".into(), n(record.size));
+    item.insert("deleted".into(), AttributeValue::Bool(record.deleted));
+    if let Some(body) = &record.body {
+        item.insert("body".into(), b(body.0.clone()));
+    }
+    if record.deleted {
+        item.insert("sweep_pk".into(), s(SWEEP));
+        item.insert("sweep_due".into(), n(record.updated + TOMBSTONE_AGE));
+    }
+    item
+}
+
+pub fn record_from_item(item: &Item) -> Result<Record> {
+    let (kind, id) = sk_rest(item, "REC#")?
+        .split_once('#')
+        .ok_or_else(|| malformed("sk"))?;
+    Ok(Record {
+        kind: kind.to_owned(),
+        id: id.to_owned(),
+        version: item.num("version")?,
+        schema: item.small("schema")?,
+        updated: item.num("updated")?,
+        updated_by: item.id("updated_by")?,
+        chord_version: item
+            .opt_str("chord_version")?
+            .unwrap_or_default()
+            .to_owned(),
+        size: item.num("size")?,
+        deleted: item.flag("deleted")?,
+        body: item.opt_bytes("body")?.map(Bytes),
+    })
+}
+
+/// The bytes a record takes in a response, roughly: its body as base64 and
+/// its other fields.
+pub fn record_weight(record: &Record) -> usize {
+    let body = record.body.as_ref().map_or(0, |body| body.0.len());
+    body.div_ceil(3) * 4 + 256
+}
+
+fn reason_name(reason: HistoryReason) -> &'static str {
+    match reason {
+        HistoryReason::Deleted => "deleted",
+        HistoryReason::Replaced | HistoryReason::Unknown => "replaced",
+    }
+}
+
+/// A `HIST` item: the version `record` as it was before it was replaced or
+/// deleted at `at`.
+pub fn history_item(account: &Id, record: &Record, reason: HistoryReason, at: u64) -> Item {
+    let mut item = record_item(account, record);
+    item.insert(
+        "sk".into(),
+        s(history_sk(&record.kind, &record.id, record.version)),
+    );
+    item.remove("deleted");
+    item.remove("sweep_pk");
+    item.remove("sweep_due");
+    item.insert("reason".into(), s(reason_name(reason)));
+    item.insert("at".into(), n(at));
+    item.insert("ttl".into(), n(at + HISTORY_TTL));
+    item
+}
+
+fn history_names(item: &Item) -> Result<(String, String, u64)> {
+    let rest = sk_rest(item, "HIST#")?;
+    let mut parts = rest.split('#');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(kind), Some(id), Some(version), None) => Ok((
+            kind.to_owned(),
+            id.to_owned(),
+            version.parse().map_err(|_| malformed("sk"))?,
+        )),
+        _ => Err(malformed("sk")),
+    }
+}
+
+pub fn history_entry(item: &Item) -> Result<HistoryEntry> {
+    let (kind, id, version) = history_names(item)?;
+    let reason = match item.str("reason")? {
+        "deleted" => HistoryReason::Deleted,
+        "replaced" => HistoryReason::Replaced,
+        _ => HistoryReason::Unknown,
+    };
+    Ok(HistoryEntry {
+        kind,
+        id,
+        version,
+        schema: item.small("schema")?,
+        updated_by: item.opt_id("updated_by")?,
+        reason,
+        at: item.num("at")?,
+        expires: item.num("ttl")?,
+    })
+}
+
+pub fn history_record(item: &Item) -> Result<Record> {
+    let (kind, id, version) = history_names(item)?;
+    Ok(Record {
+        kind,
+        id,
+        version,
+        schema: item.small("schema")?,
+        updated: item.num("updated")?,
+        updated_by: item.id("updated_by")?,
+        chord_version: item
+            .opt_str("chord_version")?
+            .unwrap_or_default()
+            .to_owned(),
+        size: item.num("size")?,
+        deleted: false,
+        body: item.opt_bytes("body")?.map(Bytes),
+    })
+}
+
+/// A pairing stays open ten minutes.
+pub const PAIRING_OPEN: u64 = 600;
+
+/// A `PAIRING` item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPairing {
+    pub id: Id,
+    pub joiner: Id,
+    pub platform: Platform,
+    pub chord_version: String,
+    pub msg_a: Bytes,
+    pub msg_b: Option<Bytes>,
+    pub sealed: Option<Bytes>,
+    pub approver: Option<Id>,
+    /// The stored state, never `expired`, which is read from the time.
+    pub state: PairingState,
+    pub created: u64,
+    pub ttl: u64,
+}
+
+pub fn state_name(state: PairingState) -> &'static str {
+    match state {
+        PairingState::Pending => "pending",
+        PairingState::Answered => "answered",
+        PairingState::Declined => "declined",
+        PairingState::Joined => "joined",
+        PairingState::Mismatch => "mismatch",
+        PairingState::Expired => "expired",
+        PairingState::Unknown => "unknown",
+    }
+}
+
+impl StoredPairing {
+    pub fn from_item(item: &Item) -> Result<Self> {
+        let state = match item.str("state")? {
+            "pending" => PairingState::Pending,
+            "answered" => PairingState::Answered,
+            "declined" => PairingState::Declined,
+            "joined" => PairingState::Joined,
+            "mismatch" => PairingState::Mismatch,
+            "expired" => PairingState::Expired,
+            _ => PairingState::Unknown,
+        };
+        Ok(Self {
+            id: sk_rest(item, "PAIRING#")?
+                .parse()
+                .map_err(|_| malformed("sk"))?,
+            joiner: item.id("joiner")?,
+            platform: platform_from(item.str("platform")?),
+            chord_version: item.str("chord_version")?.to_owned(),
+            msg_a: Bytes(item.bytes("msg_a")?),
+            msg_b: item.opt_bytes("msg_b")?.map(Bytes),
+            sealed: item.opt_bytes("sealed")?.map(Bytes),
+            approver: item.opt_id("approver")?,
+            state,
+            created: item.num("created")?,
+            ttl: item.num("ttl")?,
+        })
+    }
+
+    pub fn to_item(&self, account: &Id) -> Item {
+        let mut item = key(pk(account), pairing_sk(&self.id));
+        item.insert("joiner".into(), s(self.joiner.to_string()));
+        item.insert("platform".into(), s(platform_name(self.platform)));
+        item.insert("chord_version".into(), s(&self.chord_version));
+        item.insert("msg_a".into(), b(self.msg_a.0.clone()));
+        if let Some(msg_b) = &self.msg_b {
+            item.insert("msg_b".into(), b(msg_b.0.clone()));
+        }
+        if let Some(sealed) = &self.sealed {
+            item.insert("sealed".into(), b(sealed.0.clone()));
+        }
+        if let Some(approver) = &self.approver {
+            item.insert("approver".into(), s(approver.to_string()));
+        }
+        item.insert("state".into(), s(state_name(self.state)));
+        item.insert("created".into(), n(self.created));
+        item.insert("ttl".into(), n(self.ttl));
+        item
+    }
+
+    pub fn expires(&self) -> u64 {
+        self.created + PAIRING_OPEN
+    }
+
+    /// The state as of `now`: an open pairing past its ten minutes is
+    /// expired.
+    pub fn state_at(&self, now: u64) -> PairingState {
+        match self.state {
+            PairingState::Pending | PairingState::Answered if now >= self.expires() => {
+                PairingState::Expired
+            }
+            state => state,
+        }
+    }
+
+    /// The pairing as `viewer` sees it: only the device that started it sees
+    /// the answer.
+    pub fn to_wire(&self, now: u64, viewer: &Id) -> Pairing {
+        let joiner = *viewer == self.joiner;
+        Pairing {
+            id: self.id,
+            state: self.state_at(now),
+            joiner_device_id: self.joiner,
+            platform: self.platform,
+            chord_version: self.chord_version.clone(),
+            msg_a: self.msg_a.clone(),
+            created: self.created,
+            expires: self.expires(),
+            approver_device_id: self.approver,
+            msg_b: self.msg_b.clone().filter(|_| joiner),
+            sealed: self.sealed.clone().filter(|_| joiner),
+        }
+    }
+}
+
+/// The sort keys a query reads.
+#[derive(Debug, Clone)]
+pub enum Range {
+    /// Every item of the partition.
+    All,
+    /// Those that begin with the prefix, which ends in `#`.
+    Prefix(String),
+    /// Those between the two, both included.
+    Between(String, String),
+}
+
+/// One page of a query, read strongly consistent.
+pub async fn query_page(
+    app: &App,
+    pk: &str,
+    range: &Range,
+    start: Option<Item>,
+    limit: Option<i32>,
+    keys_only: bool,
+) -> Result<(Vec<Item>, Option<Item>)> {
+    let mut expr = Expr::default();
+    let pk_name = expr.name("pk");
+    let sk_name = expr.name("sk");
+    let pk_value = expr.value(s(pk));
+    let condition = match range {
+        Range::All => format!("{pk_name} = {pk_value}"),
+        Range::Prefix(prefix) => {
+            let prefix = expr.value(s(prefix));
+            format!("{pk_name} = {pk_value} AND begins_with({sk_name}, {prefix})")
+        }
+        Range::Between(low, high) => {
+            let low = expr.value(s(low));
+            let high = expr.value(s(high));
+            format!("{pk_name} = {pk_value} AND {sk_name} BETWEEN {low} AND {high}")
+        }
+    };
+    if matches!(range, Range::All) && !keys_only {
+        expr.names.remove(&sk_name);
+    }
+    let mut query = app
+        .db
+        .query()
+        .table_name(&app.config.table)
+        .key_condition_expression(condition)
+        .set_expression_attribute_names(expr.names())
+        .set_expression_attribute_values(expr.values())
+        .consistent_read(true)
+        .set_exclusive_start_key(start)
+        .set_limit(limit);
+    if keys_only {
+        query = query.projection_expression(format!("{pk_name}, {sk_name}"));
+    }
+    let output = query.send().await?;
+    Ok((output.items.unwrap_or_default(), output.last_evaluated_key))
+}
+
+/// Every item in the range.
+pub async fn query_all(app: &App, pk: &str, range: &Range, keys_only: bool) -> Result<Vec<Item>> {
+    let mut items = Vec::new();
+    let mut start = None;
+    loop {
+        let (page, next) = query_page(app, pk, range, start, None, keys_only).await?;
+        items.extend(page);
+        match next {
+            Some(next) => start = Some(next),
+            None => return Ok(items),
+        }
+    }
+}
+
+/// A page of values read from a range, cut by count and by bytes.
+#[derive(Debug)]
+pub struct Collected<T> {
+    pub values: Vec<T>,
+    /// The sort key of the last item read, the place the next page starts
+    /// after.
+    pub last_sk: Option<String>,
+    pub more: bool,
+}
+
+/// Reads the range after `after_sk` into up to `max_items` values and about
+/// `max_bytes`, always at least one. `read` turns an item into a value and
+/// its weight, or skips it with `None`.
+pub async fn collect<T>(
+    app: &App,
+    pk: &str,
+    range: &Range,
+    after_sk: Option<&str>,
+    max_items: usize,
+    max_bytes: usize,
+    mut read: impl FnMut(&Item) -> Result<Option<(T, usize)>>,
+) -> Result<Collected<T>> {
+    let mut collected = Collected {
+        values: Vec::new(),
+        last_sk: None,
+        more: false,
+    };
+    let mut bytes = 0;
+    let mut start = after_sk.map(|sk| key(pk, sk));
+    loop {
+        let wanted = max_items.saturating_sub(collected.values.len()).max(1);
+        let limit = i32::try_from(wanted).unwrap_or(i32::MAX);
+        let (page, next) = query_page(app, pk, range, start, Some(limit), false).await?;
+        let count = page.len();
+        for (index, item) in page.iter().enumerate() {
+            let sk = item.str("sk")?.to_owned();
+            let Some((value, weight)) = read(item)? else {
+                collected.last_sk = Some(sk);
+                continue;
+            };
+            if !collected.values.is_empty() && bytes + weight > max_bytes {
+                collected.more = true;
+                return Ok(collected);
+            }
+            bytes += weight;
+            collected.values.push(value);
+            collected.last_sk = Some(sk);
+            if collected.values.len() >= max_items {
+                collected.more = index + 1 < count || next.is_some();
+                return Ok(collected);
+            }
+        }
+        match next {
+            Some(next) => start = Some(next),
+            None => return Ok(collected),
+        }
+    }
+}
+
+/// Reads the items with these keys, strongly consistent, in no order.
+pub async fn batch_get(app: &App, keys: Vec<Item>) -> Result<Vec<Item>> {
+    let mut items = Vec::new();
+    for chunk in keys.chunks(100) {
+        let mut pending = Some(
+            KeysAndAttributes::builder()
+                .set_keys(Some(chunk.to_vec()))
+                .consistent_read(true)
+                .build()?,
+        );
+        let mut attempt = 0;
+        while let Some(request) = pending.take() {
+            let output = app
+                .db
+                .batch_get_item()
+                .request_items(&app.config.table, request)
+                .send()
+                .await?;
+            if let Some(mut responses) = output.responses {
+                items.extend(responses.remove(&app.config.table).unwrap_or_default());
+            }
+            pending = output
+                .unprocessed_keys
+                .and_then(|mut unprocessed| unprocessed.remove(&app.config.table))
+                .filter(|left| !left.keys.is_empty());
+            if pending.is_some() {
+                attempt += 1;
+                backoff(attempt).await?;
+            }
+        }
+    }
+    Ok(items)
+}
+
+/// Deletes the items with these keys.
+pub async fn batch_delete(app: &App, keys: Vec<Item>) -> Result<()> {
+    for chunk in keys.chunks(25) {
+        let mut pending = chunk
+            .iter()
+            .map(|key| {
+                Ok(WriteRequest::builder()
+                    .delete_request(
+                        DeleteRequest::builder()
+                            .set_key(Some(key.clone()))
+                            .build()?,
+                    )
+                    .build())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut attempt = 0;
+        while !pending.is_empty() {
+            let output = app
+                .db
+                .batch_write_item()
+                .request_items(&app.config.table, pending)
+                .send()
+                .await?;
+            pending = output
+                .unprocessed_items
+                .and_then(|mut unprocessed| unprocessed.remove(&app.config.table))
+                .unwrap_or_default();
+            if !pending.is_empty() {
+                attempt += 1;
+                backoff(attempt).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Waits before a retry, longer each time, and gives up after ten.
+pub async fn backoff(attempt: u32) -> Result<()> {
+    if attempt > 10 {
+        return Err(ApiError::internal("DynamoDB kept refusing a batch"));
+    }
+    tokio::time::sleep(Duration::from_millis(20 << attempt.min(6))).await;
+    Ok(())
+}
+
+pub async fn get(app: &App, key: Item) -> Result<Option<Item>> {
+    let output = app
+        .db
+        .get_item()
+        .table_name(&app.config.table)
+        .set_key(Some(key))
+        .consistent_read(true)
+        .send()
+        .await?;
+    Ok(output.item)
+}
+
+pub async fn load_meta(app: &App, account: &Id) -> Result<Option<Meta>> {
+    get(app, key(pk(account), META))
+        .await?
+        .map(|item| Meta::from_item(&item))
+        .transpose()
+}
+
+pub async fn load_keys(app: &App, account: &Id) -> Result<Option<StoredKeys>> {
+    get(app, key(pk(account), KEYS))
+        .await?
+        .map(|item| StoredKeys::from_item(&item))
+        .transpose()
+}
+
+pub async fn load_devices(app: &App, account: &Id) -> Result<Vec<StoredDevice>> {
+    query_all(
+        app,
+        &pk(account),
+        &Range::Prefix("DEVICE#".to_owned()),
+        false,
+    )
+    .await?
+    .iter()
+    .map(StoredDevice::from_item)
+    .collect()
+}
+
+/// A page's cursor: the sort key it ends at, opaque to Chord.
+pub fn encode_cursor(text: &str) -> String {
+    URL_SAFE_NO_PAD.encode(text)
+}
+
+pub fn decode_cursor(cursor: &str) -> Result<String> {
+    URL_SAFE_NO_PAD
+        .decode(cursor)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| ApiError::bad_request("The cursor is not valid."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(deleted: bool) -> Record {
+        Record {
+            kind: "note".into(),
+            id: "a-1".into(),
+            version: 3,
+            schema: 2,
+            updated: 1_700_000_000,
+            updated_by: Id::from([5; 16]),
+            chord_version: "1.2.0".into(),
+            size: 4,
+            deleted,
+            body: (!deleted).then(|| Bytes(vec![1, 2, 3, 4])),
+        }
+    }
+
+    #[test]
+    fn numbers_in_sort_keys_sort() {
+        assert_eq!(feed_sk(7), "FEED#00000000000000000007");
+        assert!(feed_sk(9) < feed_sk(10));
+        assert_eq!(
+            history_sk("note", "a", 12),
+            "HIST#note#a#00000000000000000012"
+        );
+    }
+
+    #[test]
+    fn a_record_reads_back() {
+        let account = Id::from([1; 16]);
+        let item = record_item(&account, &record(false));
+        assert_eq!(item.str("sk").unwrap(), "REC#note#a-1");
+        assert!(!item.contains_key("sweep_pk"));
+        assert_eq!(record_from_item(&item).unwrap(), record(false));
+        let tombstone = record_item(&account, &record(true));
+        assert_eq!(tombstone.str("sweep_pk").unwrap(), SWEEP);
+        assert_eq!(
+            tombstone.num("sweep_due").unwrap(),
+            1_700_000_000 + 90 * DAY
+        );
+        assert_eq!(record_from_item(&tombstone).unwrap(), record(true));
+    }
+
+    #[test]
+    fn a_history_item_reads_back() {
+        let account = Id::from([1; 16]);
+        let item = history_item(
+            &account,
+            &record(false),
+            HistoryReason::Deleted,
+            1_800_000_000,
+        );
+        assert_eq!(item.str("sk").unwrap(), history_sk("note", "a-1", 3));
+        assert!(!item.contains_key("deleted"));
+        let entry = history_entry(&item).unwrap();
+        assert_eq!(entry.reason, HistoryReason::Deleted);
+        assert_eq!(entry.expires, 1_800_000_000 + 30 * DAY);
+        assert_eq!(entry.updated_by, Some(Id::from([5; 16])));
+        assert_eq!(history_record(&item).unwrap(), record(false));
+    }
+
+    #[test]
+    fn a_device_reads_back() {
+        let device = StoredDevice {
+            id: Id::from([2; 16]),
+            dsk: Key::from([3; 32]),
+            dxk: Key::from([4; 32]),
+            created: 10,
+            signature: Fixed::from([6; 64]),
+            platform: Platform::Linux,
+            chord_version: "1.0.0".into(),
+            label: Bytes(vec![9]),
+            registered: 11,
+            last_seen: 12,
+            sealed: Some(SealedAccountKey {
+                epoch: 2,
+                enc: Bytes(vec![7; 32]),
+                ciphertext: Bytes(vec![8; 48]),
+            }),
+        };
+        let item = device.to_item(&Id::from([1; 16]));
+        assert_eq!(item.str("platform").unwrap(), "linux");
+        assert_eq!(StoredDevice::from_item(&item).unwrap(), device);
+    }
+
+    #[test]
+    fn keys_read_back() {
+        let keys = StoredKeys {
+            aspk: Key::from([1; 32]),
+            keyring: Keyring {
+                latest: 3,
+                wrapped: Bytes(vec![1]),
+                older: vec![OlderKey {
+                    epoch: 2,
+                    wrapped: Bytes(vec![2]),
+                }],
+            },
+        };
+        assert_eq!(
+            StoredKeys::from_item(&keys.to_item(&Id::from([1; 16]))).unwrap(),
+            keys
+        );
+    }
+
+    #[test]
+    fn a_pairing_expires_after_ten_minutes_and_hides_its_answer() {
+        let joiner = Id::from([3; 16]);
+        let pairing = StoredPairing {
+            id: Id::from([2; 16]),
+            joiner,
+            platform: Platform::Macos,
+            chord_version: "1.0.0".into(),
+            msg_a: Bytes(vec![1]),
+            msg_b: Some(Bytes(vec![2])),
+            sealed: Some(Bytes(vec![3])),
+            approver: Some(Id::from([4; 16])),
+            state: PairingState::Answered,
+            created: 1000,
+            ttl: 1000 + 600 + DAY,
+        };
+        assert_eq!(
+            StoredPairing::from_item(&pairing.to_item(&Id::from([1; 16]))).unwrap(),
+            pairing
+        );
+        assert_eq!(pairing.state_at(1599), PairingState::Answered);
+        assert_eq!(pairing.state_at(1600), PairingState::Expired);
+        let seen = pairing.to_wire(1100, &Id::from([4; 16]));
+        assert_eq!((seen.msg_b, seen.sealed), (None, None));
+        let seen = pairing.to_wire(1100, &joiner);
+        assert_eq!(seen.sealed, Some(Bytes(vec![3])));
+    }
+
+    #[test]
+    fn a_cursor_reads_back() {
+        let cursor = encode_cursor("REC#note#a");
+        assert_eq!(decode_cursor(&cursor).unwrap(), "REC#note#a");
+        assert!(decode_cursor("!!").is_err());
+    }
+}
