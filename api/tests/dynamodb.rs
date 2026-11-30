@@ -2138,13 +2138,23 @@ async fn removed_and_rebased_transcripts_swept() {
     );
     assert_eq!(account.sort_keys(&format!("SEG#{rebased}")).await.len(), 2);
     assert_eq!(account.bucket.keys().len(), 2);
-    for session in [removed, rebased] {
-        let item = account
-            .item(&account.pk(), &format!("TRANSCRIPT#{session}"))
-            .await
-            .unwrap();
-        assert!(!item.contains_key("sweep_due"), "{session}");
-    }
+    assert!(account.sort_keys("TRIM#").await.is_empty());
+    // The removed transcript's item stays, out of the index; the held one is
+    // indexed by its last upload.
+    let item = account
+        .item(&account.pk(), &format!("TRANSCRIPT#{removed}"))
+        .await
+        .unwrap();
+    assert!(!item.contains_key("sweep_pk"));
+    let item = account
+        .item(&account.pk(), &format!("TRANSCRIPT#{rebased}"))
+        .await
+        .unwrap();
+    assert_eq!(
+        item.get("sweep_pk"),
+        Some(&AttributeValue::S(format!("HELD#{}#0", account.id)))
+    );
+    assert_eq!(number(&item, "sweep_due"), Some(NOW));
     let transcript: Transcript = account
         .get(a, &format!("/v1/transcripts/{rebased}"))
         .await

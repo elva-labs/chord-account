@@ -26,6 +26,8 @@ const REMOVALS: usize = 40;
 /// A commit removes transcripts in at most this many rounds to bring the
 /// account under its limit.
 const EVICTION_ROUNDS: usize = 8;
+/// The held transcripts one read of the index returns.
+const HELD_PAGE: i32 = 100;
 
 /// The account's transcripts in order of session id, removed ones
 /// included, without their segments.
@@ -324,10 +326,16 @@ pub async fn commit(ctx: &Context<'_>, session: Id, n: u32) -> Result<Response> 
         let condition = unchanged_condition(&mut expr, &transcript, generation);
         write.guard_stale(feed::put_if(
             app,
-            next.to_item(&account),
+            next.to_item(&account, generation),
             Some(condition),
             expr,
         )?);
+        if next.first > transcript.first {
+            write.items.push(feed::put(
+                app,
+                store::trim_item(&account, &session, now + store::URL_DEAD),
+            )?);
+        }
         let mut expr = Expr::default();
         let condition = still_begun(&mut expr, &segment.upload);
         let done = StoredSegment {
@@ -390,12 +398,18 @@ pub async fn evict(ctx: &Context<'_>) -> Result<Response> {
     let account = ctx.account();
     let limits = &ctx.app.config.limits;
     rate::count(ctx.app, &account, rate::WRITES, limits.writes_per_hour).await?;
-    let sessions = held(ctx.app, &account, ctx.caller.meta.generation)
-        .await?
-        .into_iter()
-        .filter(|transcript| transcript.last_upload < request.older_than)
-        .map(|transcript| transcript.session)
-        .collect::<Vec<_>>();
+    let mut sessions = Vec::new();
+    held(
+        ctx.app,
+        &account,
+        ctx.caller.meta.generation,
+        request.older_than,
+        |transcript| {
+            sessions.push(transcript.session);
+            true
+        },
+    )
+    .await?;
     let evicted = remove(
         ctx.app,
         &account,
@@ -449,16 +463,19 @@ pub async fn remove(
                     rev: transcript.rev + 1,
                     open_base: None,
                     base_bytes: 0,
-                    sweep_due: Some(now + store::URL_DEAD),
                     ..transcript.clone()
                 };
                 let mut expr = Expr::default();
                 let condition = unchanged_condition(&mut expr, &transcript, generation);
                 write.guard_stale(feed::put_if(
                     app,
-                    gone.to_item(account),
+                    gone.to_item(account, generation),
                     Some(condition),
                     expr,
+                )?);
+                write.items.push(feed::put(
+                    app,
+                    store::trim_item(account, &transcript.session, now + store::URL_DEAD),
                 )?);
                 write.changes.push(FeedChange::Transcript {
                     session: transcript.session,
@@ -497,12 +514,17 @@ async fn make_room(app: &App, account: &Id, keep: Id, now: u64, device: Id) -> R
         if meta.transcript_bytes <= limit {
             break;
         }
-        let mut candidates = held(app, account, meta.generation)
-            .await?
-            .into_iter()
-            .filter(|transcript| transcript.session != keep && transcript.bytes > 0)
-            .collect::<Vec<_>>();
-        let victims = victims(&mut candidates, meta.transcript_bytes - limit);
+        let excess = meta.transcript_bytes - limit;
+        let (mut candidates, mut freed) = (Vec::new(), 0);
+        held(app, account, meta.generation, u64::MAX, |transcript| {
+            if transcript.session != keep && transcript.bytes > 0 {
+                freed += transcript.bytes;
+                candidates.push(transcript);
+            }
+            freed < excess
+        })
+        .await?;
+        let victims = victims(&mut candidates, excess);
         if victims.is_empty() {
             break;
         }
@@ -527,29 +549,70 @@ fn victims(candidates: &mut [StoredTranscript], excess: u64) -> Vec<Id> {
     victims
 }
 
-/// The account's transcripts that are held and not removed.
+/// Gives `take` the account's transcripts that are held and not removed
+/// and were last uploaded before `before`, least recently uploaded first,
+/// until it answers false. It reads them a page at a time from the `sweep`
+/// index, where only such transcripts are, and then each item again.
 pub(crate) async fn held(
     app: &App,
     account: &Id,
     generation: u64,
-) -> Result<Vec<StoredTranscript>> {
-    let items = store::query_all(
-        app,
-        &store::pk(account),
-        &Range::Prefix("TRANSCRIPT#".to_owned()),
-        false,
-    )
-    .await?;
-    let mut held = Vec::new();
-    for item in &items {
-        if item.live(generation)? {
-            let transcript = StoredTranscript::from_item(item)?;
-            if transcript.removed_at.is_none() {
-                held.push(transcript);
+    before: u64,
+    mut take: impl FnMut(StoredTranscript) -> bool,
+) -> Result<()> {
+    let pk = store::pk(account);
+    let mut start = None;
+    loop {
+        let mut expr = Expr::default();
+        let sweep_pk = expr.name("sweep_pk");
+        let due = expr.name("sweep_due");
+        let held_pk = expr.value(store::s(store::held_pk(account, generation)));
+        let before_value = expr.value(store::n(before));
+        let output = app
+            .db
+            .query()
+            .table_name(&app.config.table)
+            .index_name("sweep")
+            .key_condition_expression(format!("{sweep_pk} = {held_pk} AND {due} < {before_value}"))
+            .set_expression_attribute_names(expr.names())
+            .set_expression_attribute_values(expr.values())
+            .set_exclusive_start_key(start)
+            .limit(HELD_PAGE)
+            .send()
+            .await?;
+        let keys = output
+            .items
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|item| {
+                item.opt_str("sk")
+                    .ok()
+                    .flatten()
+                    .map(|sk| store::key(&pk, sk))
+            })
+            .collect();
+        // The index is read eventually consistent, so each item is read
+        // again.
+        let mut page = Vec::new();
+        for item in store::batch_get(app, keys).await? {
+            if item.live(generation)? {
+                let transcript = StoredTranscript::from_item(&item)?;
+                if transcript.removed_at.is_none() && transcript.last_upload < before {
+                    page.push(transcript);
+                }
             }
         }
+        page.sort_by_key(|transcript| (transcript.last_upload, transcript.session));
+        for transcript in page {
+            if !take(transcript) {
+                return Ok(());
+            }
+        }
+        match output.last_evaluated_key {
+            Some(next) => start = Some(next),
+            None => return Ok(()),
+        }
     }
-    Ok(held)
 }
 
 /// The transcript once `segment`, the next of its numbers, is committed.
@@ -582,9 +645,6 @@ fn committed_transcript(
             next.bytes = base_bytes + segment.size;
             next.open_base = None;
             next.base_bytes = 0;
-            if start > transcript.first {
-                next.sweep_due = Some(now + store::URL_DEAD);
-            }
         }
         _ => {
             next.open_base = None;
@@ -751,7 +811,7 @@ mod tests {
         let start = StoredTranscript::empty(Id::from([1; 16]), 0);
         let one = committed_transcript(&start, &segment(1, 10, false, false), 5);
         assert_eq!((one.first, one.last, one.bytes, one.rev), (1, 1, 10, 1));
-        assert_eq!((one.last_upload, one.sweep_due), (5, None));
+        assert_eq!(one.last_upload, 5);
         let two = committed_transcript(&one, &segment(2, 20, false, false), 6);
         assert_eq!((two.first, two.last, two.bytes, two.rev), (1, 2, 30, 2));
     }
@@ -763,10 +823,7 @@ mod tests {
         held.rev = 3;
         let opened = committed_transcript(&held, &segment(4, 40, true, true), 7);
         assert_eq!((opened.open_base, opened.base_bytes), (Some(4), 40));
-        assert_eq!(
-            (opened.first, opened.bytes, opened.sweep_due),
-            (1, 340, None)
-        );
+        assert_eq!((opened.first, opened.bytes), (1, 340));
         let more = committed_transcript(&opened, &segment(5, 50, true, true), 8);
         assert_eq!(
             (more.open_base, more.base_bytes, more.bytes),
@@ -775,7 +832,6 @@ mod tests {
         let closed = committed_transcript(&more, &segment(6, 60, true, false), 9);
         assert_eq!((closed.first, closed.last, closed.bytes), (4, 6, 150));
         assert_eq!((closed.open_base, closed.base_bytes), (None, 0));
-        assert_eq!(closed.sweep_due, Some(9 + store::URL_DEAD));
     }
 
     #[test]
@@ -783,14 +839,11 @@ mod tests {
         let mut held = transcript(1, 0, 100);
         held.last = 2;
         let based = committed_transcript(&held, &segment(3, 30, true, false), 4);
-        assert_eq!(
-            (based.first, based.bytes, based.sweep_due),
-            (3, 30, Some(4 + store::URL_DEAD))
-        );
+        assert_eq!((based.first, based.bytes), (3, 30));
         // The first segment as a base leaves nothing below it to sweep.
         let start = StoredTranscript::empty(Id::from([1; 16]), 0);
         let first = committed_transcript(&start, &segment(1, 10, true, false), 4);
-        assert_eq!((first.first, first.bytes, first.sweep_due), (1, 10, None));
+        assert_eq!((first.first, first.bytes), (1, 10));
     }
 
     #[test]

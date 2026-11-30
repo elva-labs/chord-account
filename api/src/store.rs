@@ -817,6 +817,25 @@ pub fn seg_prefix(session: &Id) -> String {
     format!("SEG#{session}#")
 }
 
+pub fn trim_sk(session: &Id) -> String {
+    format!("TRIM#{session}")
+}
+
+/// A `TRIM` item: the sweep is to remove the segments of the session's
+/// earlier lives and those below its first, from `due` on.
+pub fn trim_item(account: &Id, session: &Id, due: u64) -> Item {
+    let mut item = key(pk(account), trim_sk(session));
+    item.insert("sweep_pk".into(), s(SWEEP));
+    item.insert("sweep_due".into(), n(due));
+    item
+}
+
+/// The `sweep_pk` under which the account's transcripts that are not
+/// removed are indexed in `generation`.
+pub fn held_pk(account: &Id, generation: u64) -> String {
+    format!("HELD#{account}#{generation}")
+}
+
 pub fn upload_sk(upload: &str) -> String {
     format!("UPLOAD#{upload}")
 }
@@ -845,9 +864,6 @@ pub struct StoredTranscript {
     pub open_base: Option<u32>,
     /// The ciphertext of that base's segments committed so far.
     pub base_bytes: u64,
-    /// When the sweep is to remove the segments below `first` and those of
-    /// earlier lives, while there are any.
-    pub sweep_due: Option<u64>,
 }
 
 impl StoredTranscript {
@@ -864,7 +880,6 @@ impl StoredTranscript {
             rev: 0,
             open_base: None,
             base_bytes: 0,
-            sweep_due: None,
         }
     }
 
@@ -885,11 +900,12 @@ impl StoredTranscript {
                 .map(|seq| u32::try_from(seq).map_err(|_| malformed("open_base")))
                 .transpose()?,
             base_bytes: item.opt_num("base_bytes")?.unwrap_or(0),
-            sweep_due: item.opt_num("sweep_due")?,
         })
     }
 
-    pub fn to_item(&self, account: &Id) -> Item {
+    /// The item as `generation` writes it. One that is not removed is in
+    /// the `sweep` index under [`held_pk`], ordered by its last upload.
+    pub fn to_item(&self, account: &Id, generation: u64) -> Item {
         let mut item = key(pk(account), transcript_sk(&self.session));
         item.insert("life".into(), n(self.life));
         item.insert("first".into(), n(self.first));
@@ -904,9 +920,9 @@ impl StoredTranscript {
             item.insert("open_base".into(), n(open_base));
             item.insert("base_bytes".into(), n(self.base_bytes));
         }
-        if let Some(due) = self.sweep_due {
-            item.insert("sweep_pk".into(), s(SWEEP));
-            item.insert("sweep_due".into(), n(due));
+        if self.removed_at.is_none() {
+            item.insert("sweep_pk".into(), s(held_pk(account, generation)));
+            item.insert("sweep_due".into(), n(self.last_upload));
         }
         item
     }

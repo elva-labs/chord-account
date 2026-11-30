@@ -212,6 +212,8 @@ internal sealed class MainStack : Stack
                 "dynamodb:UpdateItem",
             },
             new[] { storage.AccountTable.TableArn });
+        // The index holds an account's transcripts in the order the limit removes them.
+        api.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
         // A presigned URL can do what its signer can, so the API can read and write objects but not delete
         // them: the sweep deletes them.
         api.Allow(

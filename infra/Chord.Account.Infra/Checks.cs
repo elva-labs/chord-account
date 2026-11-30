@@ -26,6 +26,7 @@ internal static partial class Checks
         ("logs:CreateLogStream logs:PutLogEvents", "ApiLogs"),
         ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:ConditionCheckItem dynamodb:DeleteItem "
             + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTable"),
+        ("dynamodb:Query", "StorageAccountTable/index/sweep"),
         ("s3:GetObject s3:PutObject", "StorageBucket/a/*"),
         ("s3:GetObject s3:PutObject", "StorageBucket/t/*"));
 

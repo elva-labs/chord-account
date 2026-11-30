@@ -170,7 +170,7 @@ async fn visit(app: &App, key: &Item, now: u64, max: usize) -> Result<Visit> {
         META => account_due(app, &account, now).await,
         "REC" => tombstone(app, &account, &item, now).await,
         "RESET" => reset(app, &account, &item, max).await,
-        "TRANSCRIPT" => transcript(app, &account, &item, max).await,
+        "TRIM" => trim(app, &account, &item, max).await,
         "UPLOAD" => upload(app, &account, &item).await,
         _ => {
             tracing::warn!(sk, "the sweep does not know an item due");
@@ -193,12 +193,12 @@ async fn account_due(app: &App, account: &Id, now: u64) -> Result<Visit> {
     raise_floor(app, account, &meta, now).await?;
     if let Some(days) = meta.settings.transcript_retention_days {
         let before = now.saturating_sub(u64::from(days) * DAY);
-        let old = transcripts::held(app, account, meta.generation)
-            .await?
-            .into_iter()
-            .filter(|transcript| transcript.last_upload < before)
-            .map(|transcript| transcript.session)
-            .collect::<Vec<_>>();
+        let mut old = Vec::new();
+        transcripts::held(app, account, meta.generation, before, |transcript| {
+            old.push(transcript.session);
+            true
+        })
+        .await?;
         if !old.is_empty() {
             let removed = transcripts::remove(app, account, &meta, &old, now, None).await?;
             tracing::info!(removed = removed.len(), "transcripts past their retention");
@@ -588,39 +588,49 @@ async fn purge(app: &App, purge_pk: &str, account: &Id, max: usize) -> Result<Vi
     Ok(Visit::More)
 }
 
-/// A transcript removed or rebased: the segments of its earlier lives and
-/// those before its first, their objects, and then its place in the index.
-async fn transcript(app: &App, account: &Id, item: &Item, max: usize) -> Result<Visit> {
+/// A transcript removed or rebased: up to `max` of the segments of its
+/// earlier lives and those below its first, their objects, and then the
+/// `TRIM` item once none are left. Those segments sort below every segment
+/// the transcript holds, so the read takes only what goes.
+async fn trim(app: &App, account: &Id, item: &Item, max: usize) -> Result<Visit> {
+    let pk = store::pk(account);
+    let sk = item.str("sk")?;
+    let due = item.num("sweep_due")?;
+    let session: Id = sk
+        .strip_prefix("TRIM#")
+        .and_then(|session| session.parse().ok())
+        .ok_or_else(|| ApiError::internal("a trim's sort key is malformed"))?;
     let Some(meta) = store::load_meta(app, account).await? else {
         return Ok(Visit::Done);
     };
-    if !item.live(meta.generation)? {
-        // The reset's marker removes it.
-        return Ok(Visit::Done);
-    }
-    let transcript = StoredTranscript::from_item(item)?;
-    let pk = store::pk(account);
-    let segments = store::query_all(
-        app,
-        &pk,
-        &Range::Prefix(store::seg_prefix(&transcript.session)),
-        false,
-    )
-    .await?;
-    let mut gone = Vec::new();
-    for segment in &segments {
-        let rest = store::sk_rest(segment, &store::seg_prefix(&transcript.session))?;
-        let (life, seq) = rest
-            .split_once('#')
-            .and_then(|(life, seq)| Some((life.parse::<u64>().ok()?, seq.parse::<u32>().ok()?)))
-            .ok_or_else(|| ApiError::internal("a segment's sort key is malformed"))?;
-        if life < transcript.life || (life == transcript.life && seq < transcript.first) {
-            gone.push(segment);
+    let transcript = store::get(app, store::key(&pk, store::transcript_sk(&session))).await?;
+    let gone = match transcript {
+        Some(transcript) if transcript.live(meta.generation)? => {
+            let transcript = StoredTranscript::from_item(&transcript)?;
+            // The highest sort key below the transcript's first segment.
+            let below = store::seg_sk(
+                &session,
+                transcript.life,
+                transcript.first.saturating_sub(1),
+            );
+            let range = Range::Between(store::seg_prefix(&session), below);
+            let mut gone = Vec::new();
+            let mut start = None;
+            while gone.len() < max {
+                let limit = i32::try_from((max - gone.len()).min(1_000)).unwrap_or(1_000);
+                let (page, next) =
+                    store::query_page(app, &pk, &range, start.take(), Some(limit), false).await?;
+                gone.extend(page);
+                match next {
+                    Some(next) => start = Some(next),
+                    None => break,
+                }
+            }
+            gone
         }
-        if gone.len() >= max {
-            break;
-        }
-    }
+        // The reset's marker removes the segments of an earlier generation.
+        _ => Vec::new(),
+    };
     let objects = gone
         .iter()
         .filter_map(|segment| segment.opt_str("object").ok().flatten().map(str::to_owned))
@@ -647,22 +657,17 @@ async fn transcript(app: &App, account: &Id, item: &Item, max: usize) -> Result<
     if gone.len() >= max {
         return Ok(Visit::More);
     }
+    // A removal or base since the read puts the item again, due later.
     let mut expr = Expr::default();
-    let sweep_pk = expr.name("sweep_pk");
-    let due = expr.name("sweep_due");
-    let rev = expr.name("rev");
-    let value = expr.value(store::n(transcript.rev));
-    let result = update(
-        app,
-        store::key(&pk, store::transcript_sk(&transcript.session)),
-        format!("REMOVE {sweep_pk}, {due}"),
-        format!("{rev} = {value}"),
-        expr,
-    )
-    .await;
-    match result {
-        // The transcript changed meanwhile and is due again if it needs to
-        // be.
+    let condition = due_is(&mut expr, due);
+    let delete = Delete::builder()
+        .table_name(&app.config.table)
+        .set_key(Some(store::key(&pk, sk)))
+        .condition_expression(condition)
+        .set_expression_attribute_names(expr.names())
+        .set_expression_attribute_values(expr.values())
+        .build()?;
+    match delete_with(app, delete).await {
         Ok(()) | Err(Failed::Condition) => Ok(Visit::Done),
         Err(Failed::Other(error)) => Err(error),
     }
