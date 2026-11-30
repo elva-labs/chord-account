@@ -125,8 +125,9 @@ impl MetaUpdate {
         self
     }
 
+    /// Whether the update neither changes nor checks a counter.
     fn is_empty(&self) -> bool {
-        self.set.is_empty() && self.add.is_empty()
+        self.set.is_empty() && self.add.is_empty() && self.within.is_empty()
     }
 }
 
@@ -624,5 +625,11 @@ mod tests {
     fn an_empty_update_adds_nothing() {
         let update = MetaUpdate::default().add("records", 0);
         assert!(update.is_empty());
+    }
+
+    #[test]
+    fn a_check_alone_is_not_empty() {
+        let update = MetaUpdate::default().within("records", 10);
+        assert!(!update.is_empty());
     }
 }
