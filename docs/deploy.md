@@ -121,7 +121,7 @@ aws secretsmanager delete-secret --region eu-north-1 --secret-id chord-account/g
 
 ## Idle cost
 
-AWS WAF charges $5.00 a month for the web ACL and $1.00 a month for each of its two rules, and $0.60 per million requests. From 1 February 2027 its pricing model changes to about $7.30 a month for a protected resource, with web ACLs and rules free. The two KMS keys and three secrets add a few dollars a month.
+[Hosting costs](costs.md#fixed-costs) lists what the service costs with no users.
 
 ## What the functions are given
 
