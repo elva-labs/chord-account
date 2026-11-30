@@ -3,8 +3,13 @@
 //! do nothing, and fail where `CI` is set.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
+use aws_sdk_dynamodb::config::interceptors::BeforeSerializationInterceptorContextRef;
+use aws_sdk_dynamodb::config::{ConfigBag, Intercept};
+use aws_sdk_dynamodb::error::BoxError;
+use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsInput;
 use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, BillingMode, GlobalSecondaryIndex, KeySchemaElement,
     KeyType, Projection, ProjectionType, ScalarAttributeType,
@@ -2661,6 +2666,149 @@ async fn deletions_limited_per_github_user() {
     assert_eq!(delete().await.status, 204);
 }
 
+/// Runs a step once, as the first transaction with a condition check is
+/// about to be sent: in the sweep, between its reads of a due upload and the
+/// transaction that deletes what the upload was begun for.
+struct Between(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl std::fmt::Debug for Between {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Between")
+    }
+}
+
+impl Intercept for Between {
+    fn name(&self) -> &'static str {
+        "Between"
+    }
+
+    fn read_before_execution(
+        &self,
+        context: &BeforeSerializationInterceptorContextRef<'_>,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let checks = context
+            .input()
+            .downcast_ref::<TransactWriteItemsInput>()
+            .is_some_and(|input| {
+                input
+                    .transact_items()
+                    .iter()
+                    .any(|item| item.condition_check().is_some())
+            });
+        if checks && let Some(step) = self.0.lock().unwrap().take() {
+            step();
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_between_the_sweeps_read_and_its_transaction() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let session = Id::from([0x51; 16]);
+    let begun: Upload = account
+        .begin_segment(a, session, plain(1, 10))
+        .await
+        .ok(200);
+    let key = account.upload(&begun, 10, Some(digest(1)));
+    account.app.clock.advance(DAY);
+
+    // The sweep reads the upload as due and its segment as begun, and the
+    // commit lands before the sweep's transaction, which it cancels.
+    let status = Arc::new(AtomicU16::new(0));
+    let commit = {
+        let app = account.app.clone();
+        let event = account.event(
+            a,
+            "POST",
+            &format!("/v1/transcripts/{session}/segments/1/commit"),
+            None,
+        );
+        let status = status.clone();
+        move || {
+            let response = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(handle(&app, event))
+            });
+            let code = response["statusCode"].as_u64().expect("a status");
+            status.store(code as u16, Ordering::SeqCst);
+        }
+    };
+    let between = Between(Mutex::new(Some(Box::new(commit))));
+    let sweeper = App {
+        db: aws_sdk_dynamodb::Client::from_conf(
+            account
+                .app
+                .db
+                .config()
+                .to_builder()
+                .interceptor(between)
+                .build(),
+        ),
+        ..account.app.clone()
+    };
+    let swept = sweep(&sweeper, Budget::default()).await;
+    assert_eq!(status.load(Ordering::SeqCst), 200);
+    assert_eq!(
+        (swept["left"].clone(), swept["failed"].clone()),
+        (json!(1), json!(0)),
+        "{swept}"
+    );
+
+    let swept = account.sweep().await;
+    assert_eq!(swept["failed"], 0, "{swept}");
+    assert_eq!(account.bucket.keys(), [key]);
+    assert!(account.sort_keys("UPLOAD#").await.is_empty());
+    let transcript: Transcript = account
+        .get(a, &format!("/v1/transcripts/{session}"))
+        .await
+        .ok(200);
+    assert_eq!(transcript.segment_count, 1);
+    account.assert_named().await;
+}
+
+#[tokio::test]
+async fn a_commit_after_the_sweep() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let session = Id::from([0x51; 16]);
+    let begun: Upload = account
+        .begin_segment(a, session, plain(1, 10))
+        .await
+        .ok(200);
+    account.upload(&begun, 10, Some(digest(1)));
+    account.app.clock.advance(DAY);
+
+    // The sweep takes the segment, its object and the upload, and the
+    // commit that comes after finds nothing begun.
+    let swept = account.sweep().await;
+    assert_eq!(
+        (swept["left"].clone(), swept["failed"].clone()),
+        (json!(0), json!(0)),
+        "{swept}"
+    );
+    account
+        .commit_segment(a, session, 1)
+        .await
+        .error(409, ErrorCode::VersionConflict);
+    assert!(account.bucket.keys().is_empty());
+    assert!(account.sort_keys("UPLOAD#").await.is_empty());
+    assert!(
+        account
+            .sort_keys(&format!("SEG#{session}"))
+            .await
+            .is_empty()
+    );
+    account.assert_named().await;
+}
+
 #[tokio::test]
 async fn a_request_and_the_sweep_at_once() {
     let Some(account) = account(&[]).await else {
@@ -2668,7 +2816,6 @@ async fn a_request_and_the_sweep_at_once() {
     };
     let a = device(1);
     account.first_machine(a).await;
-    let mut committed = Vec::new();
     for n in 0..10 {
         let session = Id::from([0x60 + n; 16]);
         let begun: Upload = account
@@ -2680,20 +2827,23 @@ async fn a_request_and_the_sweep_at_once() {
         account.app.clock.advance(DAY);
         let (swept, commit) = tokio::join!(account.sweep(), account.commit_segment(a, session, 1));
         assert_eq!(swept["failed"], 0, "{swept}");
-        if commit.status == 200 {
-            committed.push((session, key));
+        // Whichever order they ran in, the segment is committed with its
+        // object, or gone with it.
+        let segments = account.sort_keys(&format!("SEG#{session}")).await;
+        match commit.status {
+            200 => {
+                assert!(account.bucket.keys().contains(&key), "{key}");
+                assert_eq!(segments.len(), 1);
+            }
+            400 | 409 => {
+                assert!(!account.bucket.keys().contains(&key), "{key}");
+                assert!(segments.is_empty());
+            }
+            status => panic!("the commit answered {status}: {}", commit.body),
         }
     }
-    account.sweep().await;
-    for (session, key) in &committed {
-        assert!(account.bucket.keys().contains(key), "{key}");
-        let transcript: Transcript = account
-            .get(a, &format!("/v1/transcripts/{session}"))
-            .await
-            .ok(200);
-        assert_eq!(transcript.segment_count, 1);
-    }
-    assert_eq!(account.bucket.keys().len(), committed.len());
+    let swept = account.sweep().await;
+    assert_eq!(swept["failed"], 0, "{swept}");
     assert!(account.sort_keys("UPLOAD#").await.is_empty());
     account.assert_named().await;
 }
@@ -2737,6 +2887,8 @@ async fn two_sweeps_at_once() {
 
     for _ in 0..20 {
         let (one, two) = tokio::join!(account.sweep_items(2), account.sweep_items(2));
+        assert_eq!(one["failed"], 0, "{one}");
+        assert_eq!(two["failed"], 0, "{two}");
         if one["visited"] == 0 && two["visited"] == 0 {
             break;
         }
