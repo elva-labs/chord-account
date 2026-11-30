@@ -23,6 +23,9 @@ pub type Item = HashMap<String, AttributeValue>;
 pub const DAY: u64 = 86_400;
 /// The `sweep_pk` of every item the sweep visits.
 pub const SWEEP: &str = "SWEEP";
+/// How long after a URL to put an object was issued the object may still
+/// arrive: the URL's life and a minute for a PUT under way.
+pub const URL_DEAD: u64 = crate::storage::URL_SECONDS + 60;
 pub const META: &str = "META";
 pub const KEYS: &str = "KEYS";
 pub const LINK: &str = "LINK";
@@ -1076,14 +1079,29 @@ fn insert_state(item: &mut Item, committed: Option<u64>) {
 }
 
 /// An `UPLOAD` item: an object the sweep deletes at `due` unless the item
-/// with sort key `owner` names it as committed by then.
-pub fn upload_item(account: &Id, upload: &str, object: &str, owner: &str, due: u64) -> Item {
+/// with sort key `owner` names it as committed by then. `begun` is when the
+/// last URL to put the object was issued.
+pub fn upload_item(
+    account: &Id,
+    upload: &str,
+    object: &str,
+    owner: &str,
+    begun: u64,
+    due: u64,
+) -> Item {
     let mut item = key(pk(account), upload_sk(upload));
     item.insert("object".into(), s(object));
     item.insert("owner".into(), s(owner));
+    item.insert("begun".into(), n(begun));
     item.insert("sweep_pk".into(), s(SWEEP));
     item.insert("sweep_due".into(), n(due));
     item
+}
+
+/// When the sweep may take what an upload begun at `begun` left: now, or
+/// once the upload's URL is dead.
+pub fn after_url(now: u64, begun: u64) -> u64 {
+    now.max(begun + URL_DEAD)
 }
 
 /// The sort keys a query reads.

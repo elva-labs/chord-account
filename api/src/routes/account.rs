@@ -124,7 +124,7 @@ pub async fn reset(ctx: &Context<'_>) -> Result<Response> {
         let mut marker = store::key(&pk, store::reset_sk(generation));
         marker.insert("gen".into(), store::n(generation));
         marker.insert("sweep_pk".into(), store::s(SWEEP));
-        marker.insert("sweep_due".into(), store::n(now));
+        marker.insert("sweep_due".into(), store::n(now + store::URL_DEAD));
         write.items.push(feed::put(ctx.app, marker)?);
         let zero = || store::n(0);
         write.meta = write
@@ -196,7 +196,7 @@ pub async fn delete(ctx: &Context<'_>) -> Result<Response> {
     }
     let mut purge = store::key(store::purge_pk(&account), PURGE);
     purge.insert("sweep_pk".into(), store::s(SWEEP));
-    purge.insert("sweep_due".into(), store::n(ctx.now()));
+    purge.insert("sweep_due".into(), store::n(ctx.now() + store::URL_DEAD));
     items.push(
         TransactWriteItem::builder()
             .put(

@@ -945,7 +945,7 @@ async fn a_reset() {
     );
     assert_eq!(
         marker.get("sweep_due"),
-        Some(&AttributeValue::N(NOW.to_string()))
+        Some(&AttributeValue::N((NOW + URL_DEAD).to_string()))
     );
 
     // The machine goes on as the account's first, and what it writes is of
@@ -1439,6 +1439,8 @@ async fn a_pairing_at_its_edges() {
 }
 
 const DAY: u64 = 86_400;
+/// How long after its URL was issued an object may still arrive.
+const URL_DEAD: u64 = chord_account_api::storage::URL_SECONDS + 60;
 
 impl Account {
     async fn begin_segment(&self, device: Id, session: Id, segment: BeginSegment) -> Answer {
@@ -1516,24 +1518,51 @@ impl Account {
 
     /// The sort keys under the account that begin with `prefix`.
     async fn sort_keys(&self, prefix: &str) -> Vec<String> {
-        let output = self
-            .app
-            .db
-            .query()
-            .table_name(&self.app.config.table)
-            .key_condition_expression("pk = :pk")
-            .expression_attribute_values(":pk", AttributeValue::S(self.pk()))
-            .consistent_read(true)
-            .send()
+        self.items()
             .await
-            .expect("the account is read");
-        output
-            .items
-            .unwrap_or_default()
             .iter()
             .filter_map(|item| item.get("sk")?.as_s().ok().cloned())
             .filter(|sk| sk.starts_with(prefix))
             .collect()
+    }
+
+    /// Every item under the account.
+    async fn items(&self) -> Vec<HashMap<String, AttributeValue>> {
+        let mut items = Vec::new();
+        let mut start = None;
+        loop {
+            let output = self
+                .app
+                .db
+                .query()
+                .table_name(&self.app.config.table)
+                .key_condition_expression("pk = :pk")
+                .expression_attribute_values(":pk", AttributeValue::S(self.pk()))
+                .set_exclusive_start_key(start)
+                .consistent_read(true)
+                .send()
+                .await
+                .expect("the account is read");
+            items.extend(output.items.unwrap_or_default());
+            start = output.last_evaluated_key;
+            if start.is_none() {
+                return items;
+            }
+        }
+    }
+
+    /// Asserts that an item of the account names every object the bucket
+    /// holds, so that none is left where no sweep will find it.
+    async fn assert_named(&self) {
+        let named: HashSet<String> = self
+            .items()
+            .await
+            .iter()
+            .filter_map(|item| item.get("object")?.as_s().ok().cloned())
+            .collect();
+        for key in self.bucket.keys() {
+            assert!(named.contains(&key), "no item names {key}");
+        }
     }
 }
 
@@ -1663,8 +1692,8 @@ async fn segments_begun_and_committed() {
         .await
         .error(404, ErrorCode::NotFound);
 
-    // Segment 2 begun one way, then another: the first upload is due at
-    // once, the second a day on.
+    // Segment 2 begun one way, then another: the first upload is due once
+    // its URL is dead, the second a day on.
     let first: Upload = account
         .begin_segment(a, session, plain(2, 10))
         .await
@@ -1680,7 +1709,7 @@ async fn segments_begun_and_committed() {
         dues.push(number(&item, "sweep_due").unwrap());
     }
     dues.sort();
-    assert_eq!(dues, [NOW, NOW + DAY]);
+    assert_eq!(dues, [NOW + URL_DEAD, NOW + DAY]);
     // The first upload's URL no longer commits the segment.
     account.upload(&first, 10, Some(digest(2)));
     account
@@ -1893,6 +1922,15 @@ async fn assets_and_their_limits() {
         .await
         .error(404, ErrorCode::NotFound);
     assert!(account.bucket.keys().contains(&first_key));
+    // Its URL may still put the object, so the sweep waits for it to die.
+    account.sweep().await;
+    assert!(account.bucket.keys().contains(&first_key));
+    account.app.clock.advance(URL_DEAD);
+    let late = Object {
+        size: 100,
+        sha256: Some(digest(1)),
+    };
+    account.bucket.put(&first_key, late);
     account.sweep().await;
     assert_eq!(account.bucket.keys(), std::slice::from_ref(&second_key));
     assert!(account.sort_keys("UPLOAD#").await.is_empty());
@@ -1906,9 +1944,19 @@ async fn assets_and_their_limits() {
     assert_eq!(deleted.status, 204, "{}", deleted.body);
     let usage = account.usage(a).await;
     assert_eq!((usage.assets, usage.asset_bytes), (1, 50));
+    // Its URL may still put the object until it is dead, so a PUT through
+    // it until then is swept as well.
+    account.sweep().await;
+    account.app.storage.delete(&third_key).await.unwrap();
+    account.app.clock.advance(URL_DEAD - 1);
+    account.upload(&begun, 10, Some(digest(3)));
+    account.sweep().await;
+    assert!(account.bucket.keys().contains(&third_key));
+    account.app.clock.advance(1);
     account.sweep().await;
     assert!(!account.bucket.keys().contains(&third_key));
     assert_eq!(account.sort_keys("ASSET#").await.len(), 1);
+    account.assert_named().await;
 }
 
 #[tokio::test]
@@ -1970,14 +2018,21 @@ async fn uploads_left_to_the_sweep() {
         .ok(200);
     let second_key = account.upload(&second, 20, Some(digest(1)));
 
-    // Only the replaced upload is due.
+    // The replaced upload is due once its URL is dead, so a PUT through
+    // it until then is swept.
+    account.sweep().await;
+    assert_eq!(account.bucket.keys().len(), 3);
+    account.app.clock.advance(URL_DEAD - 1);
+    account.upload(&first, 10, Some(digest(1)));
+    account.sweep().await;
+    assert!(account.bucket.keys().contains(&first_key));
+    account.app.clock.advance(1);
     account.sweep().await;
     let mut keys = account.bucket.keys();
     keys.sort();
     let mut expected = vec![stale_key.clone(), second_key.clone()];
     expected.sort();
     assert_eq!(keys, expected);
-    assert!(!keys.contains(&first_key));
     let committed: CommitResult = account.commit_segment(a, replaced, 1).await.ok(200);
     assert_eq!(committed.transcript.bytes, 20);
 
@@ -1996,6 +2051,7 @@ async fn uploads_left_to_the_sweep() {
         .await
         .error(409, ErrorCode::VersionConflict);
     account.segment(a, stale, 1, 10).await;
+    account.assert_named().await;
 }
 
 #[tokio::test]
@@ -2048,6 +2104,10 @@ async fn removed_and_rebased_transcripts_swept() {
     assert_eq!(account.usage(a).await.storage_bytes, 70);
     assert_eq!(account.bucket.keys().len(), 6);
 
+    // What was removed stays while a URL to put it may still be alive.
+    let swept = account.sweep().await;
+    assert_eq!(swept["visited"], 0, "{swept}");
+    account.app.clock.advance(URL_DEAD);
     let swept = account.sweep().await;
     assert_eq!(swept["failed"], 0, "{swept}");
     assert!(
@@ -2078,6 +2138,7 @@ async fn removed_and_rebased_transcripts_swept() {
     // A run with nothing due does nothing.
     let swept = account.sweep().await;
     assert_eq!(swept["visited"], 0, "{swept}");
+    account.assert_named().await;
 }
 
 #[tokio::test]
@@ -2134,6 +2195,7 @@ async fn the_daily_visit() {
         number(&meta, "feed").map(|feed| feed + 1)
     );
     assert!(account.bucket.keys().is_empty());
+    account.assert_named().await;
 }
 
 #[tokio::test]
@@ -2180,6 +2242,10 @@ async fn a_reset_swept() {
     // A run that stopped after deleting one of the objects.
     account.app.storage.delete(&segment_key).await.unwrap();
 
+    // The marker waits until every URL issued before the reset is dead.
+    let swept = account.sweep().await;
+    assert_eq!(swept["done"], 0, "{swept}");
+    account.app.clock.advance(URL_DEAD);
     let swept = account.sweep().await;
     assert_eq!(swept["failed"], 0, "{swept}");
     assert!(account.bucket.keys().is_empty());
@@ -2197,6 +2263,7 @@ async fn a_reset_swept() {
     let swept = account.sweep().await;
     assert_eq!(swept["visited"], 0, "{swept}");
     assert_eq!(account.bucket.keys().len(), 1);
+    account.assert_named().await;
 }
 
 #[tokio::test]
@@ -2219,6 +2286,10 @@ async fn a_deleted_account_swept() {
         .ok::<WriteResult>(200);
     let deleted = account.call(a, "DELETE", "/v1/account", None).await;
     assert_eq!(deleted.status, 204, "{}", deleted.body);
+    // The purge waits until every URL issued before the deletion is dead.
+    let swept = account.sweep().await;
+    assert_eq!(swept["visited"], 0, "{swept}");
+    account.app.clock.advance(URL_DEAD);
 
     // The first visit deletes what the account held, and the PURGE item
     // stays until a visit finds nothing.

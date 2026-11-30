@@ -73,8 +73,7 @@ pub async fn begin(ctx: &Context<'_>) -> Result<Response> {
     let sk = store::asset_sk(&id);
     let committed = feed::write(app, &account, &ctx.caller.meta, async |meta| {
         let generation = meta.generation;
-        let key = store::key(store::pk(&account), &sk);
-        let current = store::get(app, key.clone()).await?;
+        let current = store::get(app, store::key(store::pk(&account), &sk)).await?;
         let mut write = Write::new((object.clone(), request.size, sha256));
         let asset = StoredAsset {
             id,
@@ -100,17 +99,42 @@ pub async fn begin(ctx: &Context<'_>) -> Result<Response> {
                 if (begun.size, begun.sha256, begun.epoch)
                     == (asset.size, asset.sha256, asset.epoch)
                 {
-                    write.guard_stale(feed::check_if(app, key, condition, expr)?);
+                    // The upload already begun gets a new URL, so it is
+                    // begun now and has another day.
+                    let again = StoredAsset {
+                        begun: now,
+                        ..begun
+                    };
+                    write.guard_stale(feed::put_if(
+                        app,
+                        again.to_item(&account),
+                        Some(condition),
+                        expr,
+                    )?);
                     write.items.push(feed::put(
                         app,
-                        store::upload_item(&account, &begun.upload, &begun.object, &sk, now + DAY),
+                        store::upload_item(
+                            &account,
+                            &again.upload,
+                            &again.object,
+                            &sk,
+                            now,
+                            now + DAY,
+                        ),
                     )?);
                     write.needs_device(app, &account, &caller)?;
-                    return Ok(write.with((begun.object, begun.size, begun.sha256)));
+                    return Ok(write.with((again.object, again.size, again.sha256)));
                 }
                 write.items.push(feed::put(
                     app,
-                    store::upload_item(&account, &begun.upload, &begun.object, &sk, now),
+                    store::upload_item(
+                        &account,
+                        &begun.upload,
+                        &begun.object,
+                        &sk,
+                        begun.begun,
+                        store::after_url(now, begun.begun),
+                    ),
                 )?);
                 (condition, expr)
             }
@@ -144,7 +168,7 @@ pub async fn begin(ctx: &Context<'_>) -> Result<Response> {
         )?);
         write.items.push(feed::put(
             app,
-            store::upload_item(&account, &upload, &object, &sk, now + DAY),
+            store::upload_item(&account, &upload, &object, &sk, now, now + DAY),
         )?);
         write.needs_device(app, &account, &caller)?;
         Ok(write)
@@ -258,7 +282,14 @@ pub async fn delete(ctx: &Context<'_>, id: Id) -> Result<Response> {
         )?);
         write.items.push(feed::put(
             app,
-            store::upload_item(&account, &asset.upload, &asset.object, &sk, now),
+            store::upload_item(
+                &account,
+                &asset.upload,
+                &asset.object,
+                &sk,
+                asset.begun,
+                store::after_url(now, asset.begun),
+            ),
         )?);
         write.needs_device(app, &account, &caller)?;
         if asset.committed.is_some() {
@@ -282,9 +313,17 @@ fn replaced(
     write: &mut Write<impl Sized>,
 ) -> Result<()> {
     if let (Ok(upload), Ok(object)) = (old.str("upload"), old.str("object")) {
+        let begun = old.opt_num("begun")?.unwrap_or(now);
         write.items.push(feed::put(
             app,
-            store::upload_item(account, upload, object, sk, now),
+            store::upload_item(
+                account,
+                upload,
+                object,
+                sk,
+                begun,
+                store::after_url(now, begun),
+            ),
         )?);
     }
     Ok(())

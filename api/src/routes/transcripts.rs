@@ -187,18 +187,42 @@ pub async fn begin(ctx: &Context<'_>, session: Id) -> Result<Response> {
                 let mut expr = Expr::default();
                 let condition = still_begun(&mut expr, &begun.upload);
                 if same_segment(&begun, &segment) {
-                    // The upload already begun is given another day.
-                    write.guard_stale(feed::check_if(app, key, condition, expr)?);
+                    // The upload already begun gets a new URL, so it is
+                    // begun now and has another day.
+                    let again = StoredSegment {
+                        begun: now,
+                        ..begun
+                    };
+                    write.guard_stale(feed::put_if(
+                        app,
+                        again.to_item(&account),
+                        Some(condition),
+                        expr,
+                    )?);
                     write.items.push(feed::put(
                         app,
-                        store::upload_item(&account, &begun.upload, &begun.object, &sk, now + DAY),
+                        store::upload_item(
+                            &account,
+                            &again.upload,
+                            &again.object,
+                            &sk,
+                            now,
+                            now + DAY,
+                        ),
                     )?);
                     write.needs_device(app, &account, &caller)?;
-                    return Ok(write.with(begun.object));
+                    return Ok(write.with(again.object));
                 }
                 write.items.push(feed::put(
                     app,
-                    store::upload_item(&account, &begun.upload, &begun.object, &sk, now),
+                    store::upload_item(
+                        &account,
+                        &begun.upload,
+                        &begun.object,
+                        &sk,
+                        begun.begun,
+                        store::after_url(now, begun.begun),
+                    ),
                 )?);
                 (condition, expr)
             }
@@ -209,9 +233,17 @@ pub async fn begin(ctx: &Context<'_>, session: Id) -> Result<Response> {
                     && let (Ok(old_upload), Ok(old_object)) =
                         (item.str("upload"), item.str("object"))
                 {
+                    let begun = item.opt_num("begun")?.unwrap_or(now);
                     write.items.push(feed::put(
                         app,
-                        store::upload_item(&account, old_upload, old_object, &sk, now),
+                        store::upload_item(
+                            &account,
+                            old_upload,
+                            old_object,
+                            &sk,
+                            begun,
+                            store::after_url(now, begun),
+                        ),
                     )?);
                 }
                 let mut expr = Expr::default();
@@ -226,7 +258,7 @@ pub async fn begin(ctx: &Context<'_>, session: Id) -> Result<Response> {
         )?);
         write.items.push(feed::put(
             app,
-            store::upload_item(&account, &upload, &object, &sk, now + DAY),
+            store::upload_item(&account, &upload, &object, &sk, now, now + DAY),
         )?);
         write.needs_device(app, &account, &caller)?;
         Ok(write)
@@ -416,7 +448,7 @@ pub async fn remove(
                     rev: transcript.rev + 1,
                     open_base: None,
                     base_bytes: 0,
-                    sweep_due: Some(now),
+                    sweep_due: Some(now + store::URL_DEAD),
                     ..transcript.clone()
                 };
                 let mut expr = Expr::default();
@@ -550,7 +582,7 @@ fn committed_transcript(
             next.open_base = None;
             next.base_bytes = 0;
             if start > transcript.first {
-                next.sweep_due = Some(now);
+                next.sweep_due = Some(now + store::URL_DEAD);
             }
         }
         _ => {
@@ -742,7 +774,7 @@ mod tests {
         let closed = committed_transcript(&more, &segment(6, 60, true, false), 9);
         assert_eq!((closed.first, closed.last, closed.bytes), (4, 6, 150));
         assert_eq!((closed.open_base, closed.base_bytes), (None, 0));
-        assert_eq!(closed.sweep_due, Some(9));
+        assert_eq!(closed.sweep_due, Some(9 + store::URL_DEAD));
     }
 
     #[test]
@@ -752,7 +784,7 @@ mod tests {
         let based = committed_transcript(&held, &segment(3, 30, true, false), 4);
         assert_eq!(
             (based.first, based.bytes, based.sweep_due),
-            (3, 30, Some(4))
+            (3, 30, Some(4 + store::URL_DEAD))
         );
         // The first segment as a base leaves nothing below it to sweep.
         let start = StoredTranscript::empty(Id::from([1; 16]), 0);
