@@ -2493,6 +2493,53 @@ async fn a_deleted_account_swept() {
 }
 
 #[tokio::test]
+async fn a_purge_over_more_than_a_visit() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let session = Id::from([0x51; 16]);
+    for seq in 1..=3 {
+        account.segment(a, session, seq, 10).await;
+    }
+    let deleted = account.call(a, "DELETE", "/v1/account", None).await;
+    assert_eq!(deleted.status, 204, "{}", deleted.body);
+    account.app.clock.advance(URL_DEAD);
+    let items = account.items().await.len();
+    assert!(items > 4, "{items}");
+    let purge_pk = format!("PURGE#{}", account.id);
+
+    // Two objects, then the last object and the first item, then two items
+    // a visit, with the PURGE item due after each.
+    let swept = account.sweep_items(2).await;
+    assert_eq!(swept["left"], 1, "{swept}");
+    assert_eq!(account.bucket.keys().len(), 1);
+    assert_eq!(account.items().await.len(), items);
+    let swept = account.sweep_items(2).await;
+    assert_eq!(swept["left"], 1, "{swept}");
+    assert!(account.bucket.keys().is_empty());
+    assert_eq!(account.items().await.len(), items - 1);
+    let mut left = items - 1;
+    while left > 0 {
+        assert!(account.item(&purge_pk, "PURGE").await.is_some());
+        let swept = account.sweep_items(2).await;
+        assert_eq!(
+            (swept["left"].clone(), swept["failed"].clone()),
+            (json!(1), json!(0)),
+            "{swept}"
+        );
+        let now = account.items().await.len();
+        assert_eq!(now, left.saturating_sub(2));
+        left = now;
+    }
+    assert!(account.item(&purge_pk, "PURGE").await.is_some());
+    let swept = account.sweep_items(2).await;
+    assert_eq!(swept["done"], 1, "{swept}");
+    assert!(account.item(&purge_pk, "PURGE").await.is_none());
+}
+
+#[tokio::test]
 async fn a_reset_stopped_and_rerun() {
     let Some(account) = account(&[]).await else {
         return;
