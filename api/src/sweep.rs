@@ -29,9 +29,6 @@ use crate::store::{
 const FEED_AGE: u64 = 89 * DAY;
 /// The index keys one query of the index returns.
 const INDEX_PAGE: i32 = 100;
-/// The items one visit to a `RESET` or `PURGE` item deletes before it
-/// leaves the rest to the next.
-const VISIT_ITEMS: usize = 2_000;
 
 /// How much one run may do.
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +37,9 @@ pub struct Budget {
     pub visits: usize,
     /// How long the run goes on starting visits.
     pub time: Duration,
+    /// The items or objects one visit handles at most before it leaves the
+    /// rest due.
+    pub items: usize,
 }
 
 impl Default for Budget {
@@ -49,6 +49,7 @@ impl Default for Budget {
         Self {
             visits: 5_000,
             time: Duration::from_secs(240),
+            items: 2_000,
         }
     }
 }
@@ -85,7 +86,7 @@ pub async fn run(app: &App, budget: Budget) -> Value {
                 break 'pages;
             }
             visited += 1;
-            match visit(app, key, now).await {
+            match visit(app, key, now, budget.items).await {
                 Ok(Visit::Done) => done += 1,
                 Ok(Visit::More) => left += 1,
                 Err(error) => {
@@ -150,11 +151,11 @@ async fn due(app: &App, now: u64, start: Option<Item>) -> Result<(Vec<Item>, Opt
     Ok((keys, output.last_evaluated_key))
 }
 
-async fn visit(app: &App, key: &Item, now: u64) -> Result<Visit> {
+async fn visit(app: &App, key: &Item, now: u64, max: usize) -> Result<Visit> {
     let pk = key.str("pk")?;
     let sk = key.str("sk")?;
     if let Some(account) = pk.strip_prefix("PURGE#") {
-        return purge(app, pk, &parse_account(account)?).await;
+        return purge(app, pk, &parse_account(account)?, max).await;
     }
     let account = parse_account(pk.strip_prefix("ACCOUNT#").unwrap_or(pk))?;
     // The index is read eventually consistent, so the item is read again.
@@ -168,8 +169,8 @@ async fn visit(app: &App, key: &Item, now: u64) -> Result<Visit> {
     match kind {
         META => account_due(app, &account, now).await,
         "REC" => tombstone(app, &account, &item, now).await,
-        "RESET" => reset(app, &account, &item).await,
-        "TRANSCRIPT" => transcript(app, &account, &item).await,
+        "RESET" => reset(app, &account, &item, max).await,
+        "TRANSCRIPT" => transcript(app, &account, &item, max).await,
         "UPLOAD" => upload(app, &account, &item).await,
         _ => {
             tracing::warn!(sk, "the sweep does not know an item due");
@@ -349,10 +350,10 @@ async fn tombstone(app: &App, account: &Id, item: &Item, now: u64) -> Result<Vis
 
 /// A reset's leftovers: the objects of its items, its items, then every
 /// object no item names, then the `RESET` item.
-async fn reset(app: &App, account: &Id, marker: &Item) -> Result<Visit> {
+async fn reset(app: &App, account: &Id, marker: &Item, max: usize) -> Result<Visit> {
     let pk = store::pk(account);
     let generation = marker.num("gen")?;
-    let mut left = VISIT_ITEMS;
+    let mut left = max;
     for prefix in GENERATION_PREFIXES {
         let old = below(app, &pk, prefix, generation, left).await?;
         let objects = old
@@ -383,7 +384,7 @@ async fn reset(app: &App, account: &Id, marker: &Item) -> Result<Visit> {
             return Ok(Visit::More);
         }
     }
-    if delete_orphans(app, account).await? == Visit::More {
+    if delete_orphans(app, account, marker, left).await? == Visit::More {
         return Ok(Visit::More);
     }
     let mut expr = Expr::default();
@@ -437,62 +438,115 @@ async fn below(
     }
 }
 
-/// Deletes the account's objects that no segment, asset or upload item
-/// names. An object is put only after the item that names it, and its item
-/// goes only after it, so one listed and then found unnamed is left over.
-async fn delete_orphans(app: &App, account: &Id) -> Result<Visit> {
-    let mut listed = Vec::new();
-    for prefix in storage::account_prefixes(&account.to_string()) {
-        let mut after = None;
-        loop {
-            let listing = app
-                .storage
-                .list(&prefix, after.as_deref(), DELETE_KEYS)
-                .await?;
-            listed.extend(listing.keys);
-            if listed.len() >= VISIT_ITEMS {
-                break;
-            }
-            match listing.next {
-                Some(next) => after = Some(next),
-                None => break,
+/// Deletes up to `max` of the account's objects that no segment, asset or
+/// upload item names, from where the marker's `orphans_after` left off, and
+/// moves `orphans_after` past them. An object is put only while an item
+/// names it, and its item goes only after it, so one listed and then found
+/// unnamed is left over. `Done` once the listing has nothing after it.
+async fn delete_orphans(app: &App, account: &Id, marker: &Item, max: usize) -> Result<Visit> {
+    let after = marker.opt_str("orphans_after")?.map(str::to_owned);
+    let (listed, more) = list_from(app, account, after.as_deref(), max).await?;
+    let pk = store::pk(account);
+    let account_text = account.to_string();
+    for page in listed.chunks(DELETE_KEYS) {
+        let mut keys = HashSet::new();
+        for object in page {
+            match storage::key_of(&account_text, object) {
+                Some(storage::KeyOf::Segment {
+                    session,
+                    life,
+                    seq,
+                    upload,
+                }) => {
+                    keys.insert(store::seg_sk(&session, life, seq));
+                    keys.insert(store::upload_sk(&upload));
+                }
+                Some(storage::KeyOf::Asset { asset, upload }) => {
+                    keys.insert(store::asset_sk(&asset));
+                    keys.insert(store::upload_sk(&upload));
+                }
+                None => {}
             }
         }
-    }
-    if listed.is_empty() {
-        return Ok(Visit::Done);
-    }
-    let pk = store::pk(account);
-    let mut named = HashSet::new();
-    for prefix in ["SEG#", "ASSET#", "UPLOAD#"] {
-        for item in store::query_all(app, &pk, &Range::Prefix(prefix.to_owned()), false).await? {
+        let keys = keys.into_iter().map(|sk| store::key(&pk, sk)).collect();
+        let mut named = HashSet::new();
+        for item in store::batch_get(app, keys).await? {
             if let Some(object) = item.opt_str("object")? {
                 named.insert(object.to_owned());
             }
         }
+        let orphans = page
+            .iter()
+            .filter(|key| !named.contains(*key))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !orphans.is_empty() {
+            app.storage.delete_many(&orphans).await?;
+        }
     }
-    let orphans = listed
-        .iter()
-        .filter(|key| !named.contains(*key))
-        .cloned()
-        .collect::<Vec<_>>();
-    for chunk in orphans.chunks(DELETE_KEYS) {
-        app.storage.delete_many(chunk).await?;
+    let Some(last) = listed.last().filter(|_| more) else {
+        return Ok(Visit::Done);
+    };
+    let mut expr = Expr::default();
+    let name = expr.name("orphans_after");
+    let value = expr.value(store::s(last));
+    let condition = generation_attr_is(&mut expr, "gen", marker.num("gen")?);
+    match update(
+        app,
+        store::key(&pk, marker.str("sk")?),
+        format!("SET {name} = {value}"),
+        condition,
+        expr,
+    )
+    .await
+    {
+        Ok(()) | Err(Failed::Condition) => Ok(Visit::More),
+        Err(Failed::Other(error)) => Err(error),
     }
-    Ok(if listed.len() >= VISIT_ITEMS {
-        Visit::More
-    } else {
-        Visit::Done
-    })
+}
+
+/// Up to `max` of the account's object keys that sort after `after`, in
+/// order, and whether any follow them.
+async fn list_from(
+    app: &App,
+    account: &Id,
+    after: Option<&str>,
+    max: usize,
+) -> Result<(Vec<String>, bool)> {
+    let mut listed = Vec::new();
+    for prefix in storage::account_prefixes(&account.to_string()) {
+        let mut start = match after {
+            Some(after) if after.starts_with(&prefix) => Some(after.to_owned()),
+            // Past every key under this prefix.
+            Some(after) if after > prefix.as_str() => continue,
+            _ => None,
+        };
+        loop {
+            let left = max - listed.len();
+            if left == 0 {
+                return Ok((listed, true));
+            }
+            let listing = app
+                .storage
+                .list(&prefix, start.as_deref(), left.min(DELETE_KEYS))
+                .await?;
+            listed.extend(listing.keys);
+            match listing.next {
+                Some(next) => start = Some(next),
+                None => break,
+            }
+        }
+    }
+    Ok((listed, false))
 }
 
 /// A deleted account: its objects, its items, then the `PURGE` item once a
 /// visit finds nothing left.
-async fn purge(app: &App, purge_pk: &str, account: &Id) -> Result<Visit> {
+async fn purge(app: &App, purge_pk: &str, account: &Id, max: usize) -> Result<Visit> {
     let mut found = 0;
     for prefix in storage::account_prefixes(&account.to_string()) {
         let mut after = None;
-        while found < VISIT_ITEMS {
+        while found < max {
             let listing = app
                 .storage
                 .list(&prefix, after.as_deref(), DELETE_KEYS)
@@ -509,7 +563,7 @@ async fn purge(app: &App, purge_pk: &str, account: &Id) -> Result<Visit> {
     }
     let pk = store::pk(account);
     let mut start = None;
-    while found < VISIT_ITEMS * 2 {
+    while found < max * 2 {
         let (page, next) =
             store::query_page(app, &pk, &Range::All, start.take(), Some(1_000), true).await?;
         found += page.len();
@@ -536,7 +590,7 @@ async fn purge(app: &App, purge_pk: &str, account: &Id) -> Result<Visit> {
 
 /// A transcript removed or rebased: the segments of its earlier lives and
 /// those before its first, their objects, and then its place in the index.
-async fn transcript(app: &App, account: &Id, item: &Item) -> Result<Visit> {
+async fn transcript(app: &App, account: &Id, item: &Item, max: usize) -> Result<Visit> {
     let Some(meta) = store::load_meta(app, account).await? else {
         return Ok(Visit::Done);
     };
@@ -563,7 +617,7 @@ async fn transcript(app: &App, account: &Id, item: &Item) -> Result<Visit> {
         if life < transcript.life || (life == transcript.life && seq < transcript.first) {
             gone.push(segment);
         }
-        if gone.len() >= VISIT_ITEMS {
+        if gone.len() >= max {
             break;
         }
     }
@@ -590,7 +644,7 @@ async fn transcript(app: &App, account: &Id, item: &Item) -> Result<Visit> {
             Err(Failed::Other(error)) => return Err(error),
         }
     }
-    if gone.len() >= VISIT_ITEMS {
+    if gone.len() >= max {
         return Ok(Visit::More);
     }
     let mut expr = Expr::default();

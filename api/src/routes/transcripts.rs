@@ -147,18 +147,19 @@ pub async fn begin(ctx: &Context<'_>, session: Id) -> Result<Response> {
     let now = ctx.now();
     let caller = ctx.caller.device_id();
     let upload = storage::upload_id()?;
-    let object = storage::segment_key(
-        &account.to_string(),
-        &session.to_string(),
-        request.seq,
-        &upload,
-    );
     let committed = feed::write(app, &account, &ctx.caller.meta, async |meta| {
         let generation = meta.generation;
         let transcript = load(app, &account, session, generation).await?;
         if request.seq != transcript.last + 1 {
             return Err(out_of_turn());
         }
+        let object = storage::segment_key(
+            &account.to_string(),
+            &session.to_string(),
+            transcript.life,
+            request.seq,
+            &upload,
+        );
         let sk = store::seg_sk(&session, transcript.life, request.seq);
         let key = store::key(store::pk(&account), &sk);
         let current = store::get(app, key.clone()).await?;

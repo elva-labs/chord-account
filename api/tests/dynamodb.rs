@@ -1516,6 +1516,26 @@ impl Account {
         sweep(&self.app, budget).await
     }
 
+    /// A whole run of the sweep whose visits each handle at most `items`.
+    async fn sweep_items(&self, items: usize) -> Value {
+        let budget = Budget {
+            items,
+            ..Budget::default()
+        };
+        sweep(&self.app, budget).await
+    }
+
+    /// Puts an object that no item names.
+    fn orphan(&self, key: &str) {
+        self.bucket.put(
+            key,
+            Object {
+                size: 1,
+                sha256: None,
+            },
+        );
+    }
+
     /// The sort keys under the account that begin with `prefix`.
     async fn sort_keys(&self, prefix: &str) -> Vec<String> {
         self.items()
@@ -2263,6 +2283,47 @@ async fn a_reset_swept() {
     let swept = account.sweep().await;
     assert_eq!(swept["visited"], 0, "{swept}");
     assert_eq!(account.bucket.keys().len(), 1);
+    account.assert_named().await;
+}
+
+#[tokio::test]
+async fn a_reset_over_more_objects_than_a_visit() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let reset = account.call(a, "POST", "/v1/account/reset", None).await;
+    assert_eq!(reset.status, 204, "{}", reset.body);
+    account.first_machine(a).await;
+    let session = Id::from([0x51; 16]);
+    for seq in 1..=6 {
+        account.segment(a, session, seq, 10).await;
+    }
+    // Orphans before, among and after the objects the account holds.
+    let orphans = [
+        format!("a/{}/orphan", account.id),
+        format!("t/{}/{session}/0000000000-0000000003-orphan", account.id),
+        format!("t/{}/~orphan", account.id),
+    ];
+    for orphan in &orphans {
+        account.orphan(orphan);
+    }
+    account.app.clock.advance(URL_DEAD);
+
+    // Each visit lists four objects and leaves the marker due.
+    let mut runs = 0;
+    while !account.sort_keys("RESET#").await.is_empty() {
+        runs += 1;
+        assert!(runs <= 3, "the marker outlived the listing");
+        let swept = account.sweep_items(4).await;
+        assert_eq!(swept["failed"], 0, "{swept}");
+    }
+    assert_eq!(runs, 3);
+    for orphan in &orphans {
+        assert!(!account.bucket.keys().contains(orphan), "{orphan}");
+    }
+    assert_eq!(account.bucket.keys().len(), 6);
     account.assert_named().await;
 }
 

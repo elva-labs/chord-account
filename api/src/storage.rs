@@ -10,7 +10,7 @@ use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::types::{ChecksumMode, Delete, ObjectIdentifier};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use chord_account_wire::{Download, Upload};
+use chord_account_wire::{Download, Id, Upload};
 
 use crate::error::{ApiError, Result};
 
@@ -272,9 +272,10 @@ fn presigning() -> Result<PresigningConfig> {
     PresigningConfig::expires_in(Duration::from_secs(URL_SECONDS)).map_err(ApiError::internal)
 }
 
-/// The key of a segment's object.
-pub fn segment_key(account: &str, session: &str, seq: u32, upload: &str) -> String {
-    format!("t/{account}/{session}/{seq:010}-{upload}")
+/// The key of a segment's object, in the `life` of its session's
+/// transcript.
+pub fn segment_key(account: &str, session: &str, life: u64, seq: u32, upload: &str) -> String {
+    format!("t/{account}/{session}/{life:010}-{seq:010}-{upload}")
 }
 
 /// The key of an asset's object.
@@ -282,10 +283,51 @@ pub fn asset_key(account: &str, asset: &str, upload: &str) -> String {
     format!("a/{account}/{asset}-{upload}")
 }
 
-/// The prefixes that hold an account's objects.
+/// The prefixes that hold an account's objects, in the order their keys
+/// sort.
 pub fn account_prefixes(account: &str) -> [String; 2] {
-    [format!("t/{account}/"), format!("a/{account}/")]
+    [format!("a/{account}/"), format!("t/{account}/")]
 }
+
+/// What an object's key says of the items that can name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyOf {
+    Segment {
+        session: Id,
+        life: u64,
+        seq: u32,
+        upload: String,
+    },
+    Asset {
+        asset: Id,
+        upload: String,
+    },
+}
+
+/// Reads a key of the account's that [`segment_key`] or [`asset_key`] made,
+/// and `None` for any other.
+pub fn key_of(account: &str, key: &str) -> Option<KeyOf> {
+    if let Some(rest) = key.strip_prefix(&format!("a/{account}/")) {
+        let (asset, upload) = rest.split_at_checked(ID_CHARS)?;
+        return Some(KeyOf::Asset {
+            asset: asset.parse().ok()?,
+            upload: upload.strip_prefix('-')?.to_owned(),
+        });
+    }
+    let rest = key.strip_prefix(&format!("t/{account}/"))?;
+    let (session, rest) = rest.split_once('/')?;
+    let (life, rest) = rest.split_once('-')?;
+    let (seq, upload) = rest.split_once('-')?;
+    Some(KeyOf::Segment {
+        session: session.parse().ok()?,
+        life: life.parse().ok()?,
+        seq: seq.parse().ok()?,
+        upload: upload.to_owned(),
+    })
+}
+
+/// The characters of an id written in base64url.
+const ID_CHARS: usize = 22;
 
 /// A new upload id: 16 random bytes in base64url.
 pub fn upload_id() -> Result<String> {
@@ -372,6 +414,31 @@ mod tests {
                 next: None
             }
         );
+    }
+
+    #[test]
+    fn keys_read_back() {
+        let (account, session, asset) = (
+            Id::from([1; 16]).to_string(),
+            Id::from([2; 16]),
+            Id::from([3; 16]),
+        );
+        let upload = upload_id().unwrap();
+        let key = segment_key(&account, &session.to_string(), 7, 42, &upload);
+        assert_eq!(
+            key_of(&account, &key),
+            Some(KeyOf::Segment {
+                session,
+                life: 7,
+                seq: 42,
+                upload: upload.clone()
+            })
+        );
+        let key = asset_key(&account, &asset.to_string(), &upload);
+        assert_eq!(key_of(&account, &key), Some(KeyOf::Asset { asset, upload }));
+        let other = Id::from([4; 16]).to_string();
+        assert_eq!(key_of(&other, &key), None);
+        assert_eq!(key_of(&account, &format!("t/{account}/x/1-orphan")), None);
     }
 
     #[test]
