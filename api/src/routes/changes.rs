@@ -135,6 +135,14 @@ pub async fn get(ctx: &Context<'_>) -> Result<Response> {
                 },
                 CHANGE_BYTES,
             ),
+            Some(FeedChange::Transcript { session, removed }) => (
+                Change::Transcript {
+                    feed: position,
+                    session_id: session,
+                    removed,
+                },
+                CHANGE_BYTES,
+            ),
             Some(FeedChange::Account) => (Change::Account { feed: position }, CHANGE_BYTES),
             None => {
                 next_since = position;

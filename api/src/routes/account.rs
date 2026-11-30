@@ -124,7 +124,7 @@ pub async fn reset(ctx: &Context<'_>) -> Result<Response> {
         let mut marker = store::key(&pk, store::reset_sk(generation));
         marker.insert("gen".into(), store::n(generation));
         marker.insert("sweep_pk".into(), store::s(SWEEP));
-        marker.insert("sweep_due".into(), store::n(now));
+        marker.insert("sweep_due".into(), store::n(now + store::URL_DEAD));
         write.items.push(feed::put(ctx.app, marker)?);
         let zero = || store::n(0);
         write.meta = write
@@ -158,6 +158,18 @@ pub async fn delete(ctx: &Context<'_>) -> Result<Response> {
     }
     let account = ctx.account();
     let app = ctx.app;
+    let github_hash = &ctx.caller.meta.github_hash;
+    // Deletions are counted per GitHub user, since each one lets the next
+    // sign-in create an account.
+    if !github_hash.is_empty() {
+        rate::count_at(
+            app,
+            store::link_pk(github_hash),
+            rate::DELETES,
+            app.config.limits.deletions_per_hour,
+        )
+        .await?;
+    }
     let table = &app.config.table;
     let pk = store::pk(&account);
 
@@ -176,7 +188,6 @@ pub async fn delete(ctx: &Context<'_>) -> Result<Response> {
             .build(),
     ];
     items.push(feed::delete(app, store::key(&pk, KEYS))?);
-    let github_hash = &ctx.caller.meta.github_hash;
     if !github_hash.is_empty() {
         items.push(feed::delete(
             app,
@@ -185,7 +196,7 @@ pub async fn delete(ctx: &Context<'_>) -> Result<Response> {
     }
     let mut purge = store::key(store::purge_pk(&account), PURGE);
     purge.insert("sweep_pk".into(), store::s(SWEEP));
-    purge.insert("sweep_due".into(), store::n(ctx.now()));
+    purge.insert("sweep_due".into(), store::n(ctx.now() + store::URL_DEAD));
     items.push(
         TransactWriteItem::builder()
             .put(

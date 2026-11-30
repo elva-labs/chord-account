@@ -180,14 +180,18 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_LIMIT_SEGMENTS_PER_HOUR` | Segments begun an hour: 240. |
 | `CHORD_LIMIT_PAIRINGS_PER_HOUR` | Pairings started an hour: 5. |
 | `CHORD_LIMIT_RESETS_PER_HOUR` | Resets an hour: 2. |
+| `CHORD_LIMIT_DELETIONS_PER_HOUR` | Account deletions an hour by one GitHub user: 2. |
 
 The sync API's role allows:
 
 | Actions | On |
 | --- | --- |
 | `dynamodb:BatchGetItem`, `BatchWriteItem`, `ConditionCheckItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
-| `s3:DeleteObject`, `GetObject`, `PutObject` | Objects under `t/` and `a/`. |
+| `dynamodb:Query` | The `sweep` index. |
+| `s3:GetObject`, `PutObject` | Objects under `t/` and `a/`. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
+
+The API queries the `sweep` index only under the `HELD#<account id>#<generation>` partitions, to find the transcripts the limit removes, but the grant covers the whole index. AWS's documentation defines `dynamodb:LeadingKeys` as the table's partition key and does not say whether a query on a global secondary index is checked against the index's partition key, so the grant carries no condition that would rely on it. The role can therefore also query the `SWEEP` partition, where every account's `META` item is, and list every account id and when each account's sweep is next due. The index projects the keys only, so that is all it exposes: the `pk` and `sk` of each item in it, and its `sweep_pk` and `sweep_due`. The role has no `Scan`.
 
 It has 512 MB, a 29 second timeout and a reserved concurrency of 50. It reads an uploaded object's size and checksum with `HeadObject` and `ChecksumMode=ENABLED`, which needs `s3:GetObject` alone; it is not allowed `GetObjectAttributes`. It cannot list the bucket, so S3 answers its `HeadObject` for a missing object with 403 rather than 404.
 
@@ -195,7 +199,7 @@ The sweep's role allows:
 
 | Actions | On |
 | --- | --- |
-| `dynamodb:BatchWriteItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
+| `dynamodb:BatchGetItem`, `BatchWriteItem`, `ConditionCheckItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
 | `dynamodb:Query` | The `sweep` index. |
 | `s3:DeleteObject` | Objects under `t/` and `a/`. |
 | `s3:ListBucket` | The bucket, for the prefixes `t/` and `a/`. |

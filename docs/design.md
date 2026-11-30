@@ -505,29 +505,33 @@ The home machine writes the head after each commit, and for a base after its las
 
 ### Uploading
 
-1. `POST /v1/transcripts/<session>/segments` with the segment's number, size, SHA-256, epoch, whether it is part of a base and whether more of the base follows. The number is one more than the last committed segment. The API answers with a presigned PUT URL that lives 15 minutes, and the headers to send with it. The URL signs `Content-Length` and `x-amz-checksum-sha256` as headers, so S3 refuses a body of another length or content.
+1. `POST /v1/transcripts/<session>/segments` with the segment's number, size, SHA-256, epoch, whether it is part of a base and whether more of the base follows. The number is one more than the last committed segment. A size of 0 gets `400 bad_request`. The API answers with a presigned PUT URL that lives 15 minutes, and the headers to send with it. The URL signs `Content-Length` and `x-amz-checksum-sha256` as headers, so S3 refuses a body of another length or content.
 2. Chord puts the segment to S3 with those headers.
-3. `POST /v1/transcripts/<session>/segments/<n>/commit`. The API reads the object's size and checksum from S3, compares them with what was begun, and counts it.
+3. `POST /v1/transcripts/<session>/segments/<n>/commit`. The API reads the object's size and checksum from S3, compares them with what was begun, and counts it. An object that is not there, or whose size or checksum differs, gets `400 bad_request` and leaves the segment begun. Committing a committed segment changes nothing and answers with the transcript as it is and no transcripts removed, even when the first commit removed some, since the first answer already named them.
 
 The SHA-256 is base64url without padding in the request, like every other byte string in the API. S3 wants the checksum header in standard base64 with padding, so the API converts it and the header it returns holds that form; Chord sends the headers as given.
 
-Each begun segment gets an upload id of its own, and its object's key ends in it, so two machines that begin the same number never write the same object. Beginning a number again with the same size, SHA-256, epoch, `base` and `more` returns the upload already begun, with a new URL. Beginning it with anything different replaces the begun segment and leaves the earlier object for the sweep. Commit succeeds for the upload the segment item names and only while the number is still one more than the last committed, so one of two machines wins a number and the other gets `409 version_conflict`.
+Each begun segment gets an upload id of its own, and its object's key ends in it, so two machines that begin the same number never write the same object. Beginning a number again with the same size, SHA-256, epoch, `base` and `more` returns the upload already begun, with a new URL. Beginning it with anything different replaces the begun segment and leaves the earlier object for the sweep. A number below one more than the last committed, or above it, gets `409 version_conflict`, and so does a number already committed. Commit succeeds for the upload the segment item names and only while the number is still one more than the last committed, so one of two machines wins a number and the other gets `409 version_conflict`.
 
 Only the machine the session record names in `home` uploads segments. A machine reads the session record before it begins a base, and a machine that loses a number reads it again before it does anything else. When `home` names another machine, it stops uploading, keeps its local copy and marks the session as moved. When `home` is still itself, it goes on from the server's listing.
 
 A home machine can find committed segments above its head that it did not write, left by a machine that had not yet learned it was no longer the home. The server cannot read the head and so cannot tell them from the home's own. The home machine uploads a base as its next segments, which removes them. An old home can also commit a base before it reads the record, which deletes the new home's segments on the server; the new home then finds a listing that does not match its head and uploads a base from its own copy.
 
-A segment begun and not committed is removed by the sweep after a day, with its object.
+Every upload begun has an `UPLOAD` item of its own, due a day after it was begun, which names its object, the segment or asset it was begun for, and when its URL was last issued. Beginning the same upload again issues a new URL and moves it a day on. An upload replaced, or an asset deleted, makes its item due once its last URL is dead, 16 minutes after that URL was issued: the URL's 15 minutes and a minute for a PUT under way. S3 checks a URL's expiry when a PUT starts, not when it ends, so an object can still arrive after that; the account's daily search for unnamed objects finds it (see [The sweep](#the-sweep)). A commit deletes it, so the sweep finds an `UPLOAD` item only for an upload that was never committed, was replaced, or belonged to something removed since, and deletes that object, the segment or asset item if it is still begun with that upload, and then the `UPLOAD` item.
+
+A removed transcript starts again at segment 1. Its item stays, in a new life of the transcript, and its earlier segments are left to the sweep; committing the first segment of the new life puts a `transcript` change with `removed` false on the feed.
 
 ### The limit
 
-Ciphertext of committed segments counts towards 1 GB per account. Assets have a limit of their own and are not part of it. When a commit takes an account over it, the API removes whole sessions' transcripts, the least recently uploaded first, never the one being committed, until the account is under it, and marks each removed transcript with the time. Each removal puts a `transcript` change on the feed, and other machines show such a session as removed from the account at that time. A single session larger than the limit is refused with `413 quota_exceeded`.
+Ciphertext of committed segments counts towards 1 GB per account. Assets have a limit of their own and are not part of it. When a commit takes an account over it, the API removes whole sessions' transcripts, the least recently uploaded first, never the one being committed, until the account is under it, and marks each removed transcript with the time. Each removal puts a `transcript` change on the feed, and other machines show such a session as removed from the account at that time. A single session larger than the limit is refused with `413 quota_exceeded`. After a removal the commit reads the usage again and removes more while commits at the same time keep the account over, for at most eight rounds; what is still over then is left to the next commit.
+
+The API finds the transcripts to remove in the `sweep` index, where an account's transcripts that are not removed are kept in the order of their last upload (see [The account table](#the-account-table)). It reads them from the least recently uploaded a page at a time, and only until it has enough, so what it reads is what it can remove. A removed transcript leaves the index but keeps its item even once its segments are gone, because reading the transcript answers when it was removed, and its life numbers the segments of the next one.
 
 The least recently uploaded is, in practice, the session least recently worked in, which is what "oldest" means to the person: a session uploads when a turn ends, so its last upload is its last activity on a syncing machine. Ordering by upload also needs nothing the server cannot see, where a session's start time is inside its encrypted record.
 
 Usage is kept as counters on the account, changed only by conditional updates in the same transaction as the change they count: a commit adds the segment's size on the condition that the segment is still begun, and a removal subtracts a transcript's bytes on the condition that the transcript item is still there and not yet removed. Two commits at once both add, and whichever runs the removal afterwards sees the sum; a removal that loses its condition was done by another request and is skipped.
 
-The user can set a retention in days; the sweep removes transcripts last uploaded longer ago than that. A session can be kept local only, which is a setting on the machine; its transcript is never uploaded. The user can remove one session's transcript or all those older than a date.
+The user can set a retention in days; the sweep removes transcripts last uploaded longer ago than that. A session can be kept local only, which is a setting on the machine; its transcript is never uploaded. The user can remove one session's transcript or all those older than a date. A removal counts as a write against the hourly limit, once per request however many transcripts it removes.
 
 Segments older than 30 days and larger than 128 KiB move to S3 Standard-IA.
 
@@ -545,7 +549,7 @@ It refuses only what it cannot do at all: a session whose harness is not install
 
 ## Assets
 
-Background images are assets: encrypted, at most 8 MiB, at most 32 per account, which is 256 MiB at most, uploaded and downloaded by presigned URL like segments. They are counted on their own and not against the transcripts' 1 GB. A `look` record refers to them by asset id. They are never removed to make room; past the count, a new asset is refused with `413 quota_exceeded`.
+Background images are assets: encrypted, at least a byte and at most 8 MiB, at most 32 per account, which is 256 MiB at most, uploaded and downloaded by presigned URL like segments. They are counted on their own and not against the transcripts' 1 GB. A `look` record refers to them by asset id. They are never removed to make room; past the count or the bytes, a new asset is refused with `413 quota_exceeded`, at begin and again at commit. An asset is begun again in the same way as a segment, and once committed it never changes: beginning a committed asset gets `409 version_conflict`, and a changed background is a new asset. Beginning one draws on the same 240 an hour as beginning a segment. A begin counts once the request is well formed and within the size limit, before it is checked against what the account holds, so one refused with `409 version_conflict` counts too, as a record write refused for its version does. `DELETE /v1/assets/<id>` deletes a begun or committed asset, answers 204, counts as a write, and leaves the object to the sweep. `GET /v1/assets` lists committed assets only.
 
 ## Exporting your data
 
@@ -649,8 +653,8 @@ The body of each request and response is a type in the wire crate, named after t
 
 | Request | Body | Answer |
 |---|---|---|
-| `GET /v1/transcripts` | | `TranscriptList` |
-| `GET /v1/transcripts/<session>` | | `Transcript` with its segments |
+| `GET /v1/transcripts?after=` | | `TranscriptPage`: transcripts in order of session id, removed ones included, without their segments, and the next page's cursor |
+| `GET /v1/transcripts/<session>` | | `Transcript` with its committed segments from the first to the last |
 | `POST /v1/transcripts/<session>/segments` | `BeginSegment` | `Upload`: URL, headers, expiry |
 | `POST /v1/transcripts/<session>/segments/<n>/commit` | | `CommitResult`: the transcript, the sessions removed to make room |
 | `GET /v1/transcripts/<session>/segments/<n>` | | `Download`: URL, expiry |
@@ -668,9 +672,9 @@ Endpoints without the column need a registered device.
 
 Every change to an account gets the next number in the account's feed: a record written or deleted, a device added or removed, new keys, a pairing started or moved to another state, a transcript removed, or the account's settings changed. The number is allocated in the same transaction as the change, conditioned on the previous number, so numbers have no gaps and a reader never sees a later change without the earlier ones.
 
-`GET /v1/changes?since=<n>` returns the changes after `n` in order, with the current form of each changed record inline, each record once, up to `limit` (default 200, at most 500) and up to 4 MiB of response, whichever comes first, since a Lambda response is at most 6 MB. A page can hold fewer changes than were asked for. A change to a record that the sweep has since removed is left out, so a page can hold none and still move the position on. `more` says whether there are more. Each change has a `type`, one of `record`, `device`, `keys`, `pairing`, `transcript` and `account`; a Chord skips types it does not know. A `transcript` change names the session whose transcript was removed, whether by the limit, the retention or the user. The feed keeps 90 days; an older `since` gets `410 cursor_expired`, and Chord lists every record again.
+`GET /v1/changes?since=<n>` returns the changes after `n` in order, with the current form of each changed record inline, each record once, up to `limit` (default 200, at most 500) and up to 4 MiB of response, whichever comes first, since a Lambda response is at most 6 MB. A page can hold fewer changes than were asked for. A change to a record that the sweep has since removed is left out, so a page can hold none and still move the position on. `more` says whether there are more. Each change has a `type`, one of `record`, `device`, `keys`, `pairing`, `transcript` and `account`; a Chord skips types it does not know. A `transcript` change names the session whose transcript was removed, whether by the limit, the retention or the user, with `removed` true, or one that a commit brought back after a removal, with `removed` false. The feed keeps 90 days; an older `since` gets `410 cursor_expired`, and Chord lists every record again.
 
-A new machine lists the records with `GET /v1/records`, in pages bounded by count and by bytes in the same way, which also returns the feed position when the listing began, and follows the feed from there. A page of this listing or of the history reads at most 4,000 items and 32 queries, counting the items a reset left that it passes over, so a page can hold few records or none and still carry a cursor; the listing ends at the page without one.
+A new machine lists the records with `GET /v1/records`, in pages bounded by count and by bytes in the same way, which also returns the feed position when the listing began, and follows the feed from there. `GET /v1/transcripts` is paged in the same way, up to 1,000 transcripts and 4 MiB, with `next` passed back as `after`. A page of these listings or of the history reads at most 4,000 items and 32 queries, counting the items a reset left that it passes over, so a page can hold few records or none and still carry a cursor; the listing ends at the page without one.
 
 `GET /v1/history` returns the entries of the account, of a kind or of one record in the order of their sort keys, by kind, then id, then version. It is paged in the same way: up to `limit` entries (default 500, at most 500) and up to 4 MiB, with `next` an opaque cursor that is passed back as `cursor` and is absent on the last page.
 
@@ -697,15 +701,16 @@ Per account:
 | a segment | 16 MiB |
 | assets | 32, 8 MiB each, 256 MiB together |
 | registered devices | 20 |
-| record writes and deletes | 1,200 an hour |
-| segments begun | 240 an hour |
+| record writes and deletes, transcript removals and asset deletes | 1,200 an hour |
+| segments and assets begun | 240 an hour |
 | pairings started | 5 an hour |
 | resets | 2 an hour |
+| account deletions, per GitHub user | 2 an hour |
 | a request body | 1 MiB |
 
 The records limit is set where notes and the session list never meet it. Each session is two records, its own and its notes. Fifty sessions a day for ten years is 182,500 sessions and 365,000 records, and at a few KiB a record that is under 2 GiB. A deleted record counts until the sweep removes it, 90 days after its deletion. At the limit, a write that creates a record is refused with `413 quota_exceeded`, while writes to records that exist and deletes go on, so nothing already synced stops syncing. Chord keeps what it could not send on the machine, says that the account is full and what holds the most, and sends it once there is room.
 
-The API counts writes, segments, pairings and resets in hourly counters on the account and answers `429 rate_limited` past them. The counters of records, bytes and assets say what the account holds now; what a reset left is counted nowhere until the sweep removes it, and the limit on resets bounds how much of it there can be.
+The API counts writes, uploads begun, pairings and resets in hourly counters on the account and answers `429 rate_limited` past them. Account deletions are counted under the `GITHUB#<hash>` partition instead, since each deletion lets the next sign-in create a new account, and a count on the account would go with it. The counters of records, bytes and assets say what the account holds now; what a reset left is counted nowhere until the sweep removes it, and the limit on resets bounds how much of it there can be.
 
 Some fields have limits of their own, in bytes: a device's label 1,024, a Chord version 64, a SPAKE2 message 64, the account key sealed in a pairing 256, and each part of an account key sealed in a rotation 256. The limit on registered devices can be set no higher than 32, because a reset removes every device in one transaction, and a DynamoDB transaction holds 100 items.
 
@@ -715,7 +720,7 @@ In front of that are three coarser bounds. CloudFront's web ACL limits each IP a
 
 ### The account table
 
-The API and the issuer share one DynamoDB table with a string partition key `pk`, a string sort key `sk`, a time to live attribute `ttl`, and one global secondary index, `sweep`, on `sweep_pk` and `sweep_due`, which projects the keys only. Numbers in sort keys are zero-padded to 20 digits so they sort. Point-in-time recovery is on for it, so it can be restored to any moment in the last 35 days, and what is deleted from it stays in that history for as long.
+The API and the issuer share one DynamoDB table with a string partition key `pk`, a string sort key `sk`, a time to live attribute `ttl`, and one global secondary index, `sweep`, on `sweep_pk` and `sweep_due`, which projects the keys only. Items for the sweep are in it under `SWEEP`, ordered by when they are due, and an account's transcripts that are not removed are in it under `HELD#<account id>#<generation>`, ordered by their last upload. Numbers in sort keys are zero-padded to 20 digits so they sort. Point-in-time recovery is on for it, so it can be restored to any moment in the last 35 days, and what is deleted from it stays in that history for as long.
 
 | `pk` | `sk` | Holds | Expires |
 |---|---|---|---|
@@ -729,14 +734,19 @@ The API and the issuer share one DynamoDB table with a string partition key `pk`
 | `ACCOUNT#<id>` | `HIST#<kind>#<record>#<version>` | a replaced version with its schema and writer, why, when | after 30 days |
 | `ACCOUNT#<id>` | `FEED#<n>` | the change | after 90 days |
 | `ACCOUNT#<id>` | `PAIRING#<pairing>` | the joiner's device id, platform, Chord version, SPAKE2 messages, sealed key, the answering device, state, created. Its id can start a pairing again once this item's time has passed | a day after it closes |
-| `ACCOUNT#<id>` | `TRANSCRIPT#<session>` | bytes, segment count, last upload, removed at | |
-| `ACCOUNT#<id>` | `SEG#<session>#<n>` | size, SHA-256, epoch, base, more, state, upload id, committed | |
-| `ACCOUNT#<id>` | `ASSET#<asset>` | size, SHA-256, epoch, state, upload id, committed | |
+| `ACCOUNT#<id>` | `TRANSCRIPT#<session>` | the life, the first and last committed segment, bytes, last upload, removed at, a revision, an open base's start and bytes, and while it is not removed `sweep_pk = HELD#<account id>#<generation>` and `sweep_due` its last upload | |
+| `ACCOUNT#<id>` | `TRIM#<session>` | segments of the transcript's earlier lives or below its first are left to remove: `sweep_pk = SWEEP` and `sweep_due` | |
+| `ACCOUNT#<id>` | `SEG#<session>#<life>#<n>` | size, SHA-256, epoch, base, more, state, upload id, the object's key, `begun`, when its last URL was issued, committed | |
+| `ACCOUNT#<id>` | `ASSET#<asset>` | size, SHA-256, epoch, state, upload id, the object's key, `begun`, when its last URL was issued, committed | |
+| `ACCOUNT#<id>` | `UPLOAD#<upload>` | an upload begun: its object's key, the sort key of the item it was begun for, when its URL was last issued, `sweep_pk = SWEEP` and `sweep_due` | |
 | `ACCOUNT#<id>` | `RATE#<counter>#<hour>` | a count | after two hours |
-| `ACCOUNT#<id>` | `RESET#<generation>` | a reset whose leftovers are to remove: `gen`, the generation the reset began, `sweep_pk = SWEEP` and `sweep_due` | |
+| `GITHUB#<hash>` | `RATE#deletes#<hour>` | the account deletions of the GitHub user | after two hours |
+| `ACCOUNT#<id>` | `RESET#<generation>` | a reset whose leftovers are to remove: `gen`, the generation the reset began, the last object key its search for unnamed objects reached, `sweep_pk = SWEEP` and `sweep_due` | |
 | `PURGE#<id>` | `PURGE` | a deleted account to remove, `sweep_pk = SWEEP` and `sweep_due` | |
 
 Last seen is written at most once an hour per device.
+
+A transcript's life goes up by one each time it is removed, and its segments are keyed by it, so the segments of a transcript removed and begun again never meet those of its earlier life. The life is the server's alone; the wire numbers segments from 1 within the current one.
 
 A deleted `REC` item carries no `ttl`. It carries `sweep_pk = SWEEP` and a `sweep_due` 90 days after the deletion, and the sweep removes it, because the `records` counter has to go down in the same transaction and DynamoDB's own expiry changes no counter.
 
@@ -770,6 +780,7 @@ The four items both functions read are fixed attribute by attribute, since each 
 | `assets`, `asset_bytes` | N | assets held, and their bytes | the API |
 | `devices` | N | registered devices | the API |
 | `settings` | M | the account's settings, such as `transcript_retention_days` N | the API |
+| `orphans_after` | S | the last object key the daily search for unnamed objects reached, absent when the next search starts from the first | the API |
 | `sweep_pk` | S | `SWEEP` | the issuer, once |
 | `sweep_due` | N | when the sweep next visits | the issuer at creation, then the API |
 
@@ -798,13 +809,15 @@ DynamoDB removes an expired item some time after its `ttl`, up to a few days. No
 
 A write of a record is one transaction: the `META` feed position moves from `n` to `n + 1` on the condition that it is `n`; the record is put on the condition that its version is the one the write names; the usage counters are changed by the difference; the feed item `n + 1` is put; and the replaced version is copied to a `HIST` item. A transaction that fails on the feed position is retried. Every transaction that only a registered device may make also checks that the caller's `DEVICE` item is still there, so a device removed while its request was under way writes nothing.
 
-A reset is one transaction: every `DEVICE` item is deleted and a `REVOKED` item put for each but the caller's; `KEYS` is deleted; in `META` the counters of records, transcripts and assets and `schemas` are emptied, `devices` goes to 0, `devices_version` and `generation` go up by one, and `feed_floor` becomes the position of the reset's own change, the one feed item it puts; and a `RESET#<generation>` item is put for the sweep, with the new generation as `gen` and a `sweep_due` of now. The account is consistent from the moment the transaction commits, and the request deletes nothing else.
+A reset is one transaction: every `DEVICE` item is deleted and a `REVOKED` item put for each but the caller's; `KEYS` is deleted; in `META` the counters of records, transcripts and assets and `schemas` are emptied, `devices` goes to 0, `devices_version` and `generation` go up by one, and `feed_floor` becomes the position of the reset's own change, the one feed item it puts; and a `RESET#<generation>` item is put for the sweep, with the new generation as `gen` and a `sweep_due` 16 minutes on, when every URL issued before the reset is dead. The account is consistent from the moment the transaction commits, and the request deletes nothing else.
 
-A deletion of the account is one transaction as well: `META`, `KEYS` and `LINK` are deleted and the `PURGE` item is put, due now. With `META` gone every token of the account is refused, and the sweep removes what is left.
+A deletion of the account is one transaction as well: `META`, `KEYS` and `LINK` are deleted and the `PURGE` item is put, due 16 minutes on, when every URL issued before the deletion is dead. With `META` gone every token of the account is refused, and the sweep removes what is left.
 
 ### The sweep
 
-The sweep is a function of its own, made from the API's program, which runs every hour on a schedule. It reads the `sweep` index for items due and, for each account: raises the feed floor to the first feed item younger than 89 days, removes transcripts past the account's retention, removes segments and assets begun more than a day ago and never committed, and the objects of uploads that were replaced, and sets the next run a day later. For each deleted record that is due it deletes the item and lowers `records` by one, in one transaction on the conditions that the item is still a deleted record, that its `gen` is the account's `generation`, and that `META` still has that generation; a deleted record of an earlier generation is left to the `RESET` item. For each `RESET` item that is due it deletes the account's `REC`, `HIST`, `FEED`, `ROTATION`, `PAIRING`, `TRANSCRIPT`, `SEG` and `ASSET` items whose `gen` is below the `RESET` item's, each on the condition that its `gen` is still below it, and each object that no item left names, then the `RESET` item. It changes no counter in doing so, since the reset emptied them, and touches no `META`, `KEYS`, `DEVICE`, `REVOKED` or `RATE` item. For each `PURGE` item it deletes the account's remaining items and objects, then the `PURGE` item.
+The sweep is a function of its own, made from the API's program, which runs every hour on a schedule. It reads the `sweep` index for items due and, for each account: raises the feed floor to the first feed item younger than 89 days, removes transcripts past the account's retention, searches the next part of the account's objects for ones no item names, and sets the next visit a day later once no transcript past the retention is left. The daily search lists the account's keys in order from `orphans_after` in `META`, reads the items each key could be named by in one batch per page, and deletes the keys none of them names, as the `RESET` item's search does. It handles what the visit's bound leaves after the retention, sets `orphans_after` to the last key it listed, and removes it on the visit whose listing reaches the end, so the next search starts from the first key again. For each deleted record that is due it deletes the item and lowers `records` by one, in one transaction on the conditions that the item is still a deleted record, that its `gen` is the account's `generation`, and that `META` still has that generation; a deleted record of an earlier generation is left to the `RESET` item. For each `RESET` item that is due it deletes the account's `REC`, `HIST`, `FEED`, `ROTATION`, `PAIRING`, `TRANSCRIPT`, `SEG` and `ASSET` items whose `gen` is below the `RESET` item's, each on the condition that its `gen` is still below it, then each object that no item left names, then the `RESET` item. It finds those objects by listing the account's keys in order from where the `RESET` item says the last visit stopped, reading the items each key could be named by in one batch per page, and deleting the keys none of them names; it deletes the `RESET` item on the visit whose listing reaches the end. It changes no counter in doing so, since the reset emptied them, and touches no `META`, `KEYS`, `DEVICE`, `REVOKED` or `RATE` item. For each due `TRIM` item it deletes the segments of the transcript's earlier lives and those before its first, with their objects, reading only those, since they sort below every segment the transcript holds; once none are left it deletes the `TRIM` item on the condition that it is still due when it was read, so a removal or base since puts it again for later. `UPLOAD` and `TRIM` items carry no `gen` and outlive a reset, since each is what leads to objects. An `UPLOAD` item is written over freely, and the sweep conditions its deletion on the upload it names and on `sweep_due`, never on a generation; a `TRIM` item whose transcript is of an earlier generation is deleted with nothing else, as the `RESET` item removes those segments. For each due `UPLOAD` item it deletes the item alone when what it was begun for was committed with it; otherwise it deletes the segment or asset item, in a transaction on the conditions that it is still begun with that upload and the `UPLOAD` item is still due when it was read, then the object, then the `UPLOAD` item. For each `PURGE` item it deletes the account's remaining objects and items, and deletes the `PURGE` item once a visit finds nothing left.
+
+Nothing that leads the sweep to an object comes due while a URL to put that object may still be used: an `UPLOAD` item, a `TRIM` item, a `RESET` item and a `PURGE` item are each due no sooner than 16 minutes after the last URL issued for what they cover. A PUT that S3 accepted before its URL expired can still end later, after the item that named its object is gone; the daily search finds such an object within the days its listing of the account takes, and deletes it. Every object is put after the item that names it is written, and an item goes only after its object, so the search can run while URLs are in use and an object it finds unnamed is always one left over. The sweep deletes an object before the item that names it, and every deletion is conditioned on what was read. The one exception is a deleted account's items, which the `PURGE` duty deletes without a condition: with `META` gone no request writes to the partition. A run stopped at any point therefore leaves items that are still due and an object at most already gone, and the next run goes on from there. A visit handles at most 2,000 items or objects and leaves the rest due, and a run makes at most 5,000 visits and starts none after 240 seconds. The API never deletes an object; the sweep's role is the only one that may.
 
 ### Other tables
 
@@ -816,13 +829,13 @@ The sweep is a function of its own, made from the API's program, which runs ever
 One private bucket holds transcripts and assets:
 
 ```
-t/<account id>/<session id>/<segment number, 10 digits>-<upload id>
+t/<account id>/<session id>/<transcript's life, 10 digits>-<segment number, 10 digits>-<upload id>
 a/<account id>/<asset id>-<upload id>
 ```
 
-The upload id is 16 random bytes in base64url, chosen by the API when the upload is begun and kept on the segment's or asset's item, which is the only way to the object.
+The upload id is 16 random bytes in base64url, chosen by the API when the upload is begun and kept on the segment's or asset's item, which is the only way to the object. A key holds everything in the keys of the items that can name its object: the `SEG` or `ASSET` item and the `UPLOAD` item.
 
-Public access is blocked, encryption is SSE-S3, requests without TLS are refused, and a lifecycle rule moves objects larger than 128 KiB to Standard-IA after 30 days. Objects are put and got only by presigned URL. The static pages are in a second bucket that only CloudFront can read.
+Public access is blocked, encryption is SSE-S3, requests without TLS are refused, and a lifecycle rule moves objects larger than 128 KiB to Standard-IA after 30 days. Objects are put and got only by presigned URL. The API holds no `s3:ListBucket`, so S3 answers its read of a missing object with 403 rather than 404; the API reads either as missing and logs the 403, since a fault in its own permissions answers the same. The static pages are in a second bucket that only CloudFront can read.
 
 ## Deployment
 
@@ -833,7 +846,7 @@ The CDK app, in C#, has two stacks.
 
 On the pages path alone, CloudFront functions serve `/` from `index.html` and a path such as `/sign-in` from `sign-in.html`, and answer a path with no file with `404.html` and the status 404. The error answers of the issuer and the API pass through unchanged. The pages are sent with a content security policy that allows no script and nothing from another origin. Its `form-action` names the account's own origin, `https://github.com` and `http://127.0.0.1:*`, because a browser may apply it to every redirect that follows a form post, and signing in redirects to GitHub and to Chord's loopback. The icon has a policy of its own, which allows its inline style.
 
-The functions run on `provided.al2023` on arm64. The API is a static musl binary, and the sweep's function is made from the same one. The sweep has five minutes to run in. The program does not hold the sweep: given the sweep's event it writes one line to its log and changes nothing, so no deleted record, reset, deleted account or old feed item is cleared away, and the feed floor rises only at a reset. Nor does it hold transcripts and assets, whose paths it answers with 404. The API's function has 29 seconds, since API Gateway gives up on a request after 30.
+The functions run on `provided.al2023` on arm64. The API is a static musl binary, and the sweep's function is made from the same one. The sweep has five minutes to run in and is called with the event `{"source":"chord.sweep"}`. The API's function has 29 seconds, since API Gateway gives up on a request after 30.
 
 The issuer is published with Native AOT for `provided.al2023`, for its start time. OpenIddict, ASP.NET Data Protection and the DynamoDB stores lean on reflection, and the signing goes through a custom provider, yet the publish gives no trim or AOT warnings. It treats them as errors, and CI runs it on every change. That the binary runs a token round trip under the Lambda runtime emulator (pushed request, sign-in, code, tokens signed through the KMS signature provider, and refresh) was shown once by hand on 2026-11-29. That API Gateway's authorizer accepts those tokens is shown at the first deployment.
 
@@ -902,4 +915,4 @@ Each has the recommendation this design follows.
 15. **Removals the rotating machine did not make.** A machine removed on a third machine, kept in the list by a lying server and missed by the user in the confirmation, is sealed the new key. Closing this needs removals the account signs, so that every machine can verify the device list as it verifies a certificate. Recommendation: accept it for now, with the confirmation as the guard, and add signed removals before the first paid plan.
 16. **What a machine keeps of a deleted account.** After the account is deleted elsewhere, a machine still holds that account's key and local copies. Recommendation: keep them until the user signs the machine out, as for any removed machine, since the local data is theirs and the key opens nothing on the server any more.
 17. **What the export leaves out.** The GitHub hash, the rate counters and the marks of removed devices are returned by no endpoint. Recommendation: leave the counters and marks out, as they expire within a month and say nothing the device list and the account do not, and decide with whoever answers for data protection whether the hash has to be given on request.
-18. **Listings without pages.** `GET /v1/history` is paged with a cursor. `GET /v1/transcripts` still returns its list whole, and an account with many thousands of sessions could pass the response limit. Recommendation: page it the same way when transcripts are built.
+18. **Listings without pages.** Resolved: `GET /v1/transcripts` is paged with a cursor like `GET /v1/history`, as `TranscriptPage`.

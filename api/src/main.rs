@@ -1,4 +1,4 @@
-use chord_account_api::{App, Clock, Config, handle};
+use chord_account_api::{App, Clock, Config, Storage, handle};
 use lambda_runtime::{Error, LambdaEvent, service_fn};
 use serde_json::Value;
 
@@ -13,6 +13,10 @@ async fn main() -> Result<(), Error> {
     let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
     let app = App {
         db: aws_sdk_dynamodb::Client::new(&aws),
+        storage: Storage::S3 {
+            client: aws_sdk_s3::Client::new(&aws),
+            bucket: config.bucket.clone(),
+        },
         config,
         clock: Clock::System,
     };

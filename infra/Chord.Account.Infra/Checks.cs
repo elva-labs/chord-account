@@ -26,13 +26,14 @@ internal static partial class Checks
         ("logs:CreateLogStream logs:PutLogEvents", "ApiLogs"),
         ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:ConditionCheckItem dynamodb:DeleteItem "
             + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTable"),
-        ("s3:DeleteObject s3:GetObject s3:PutObject", "StorageBucket/a/*"),
-        ("s3:DeleteObject s3:GetObject s3:PutObject", "StorageBucket/t/*"));
+        ("dynamodb:Query", "StorageAccountTable/index/sweep"),
+        ("s3:GetObject s3:PutObject", "StorageBucket/a/*"),
+        ("s3:GetObject s3:PutObject", "StorageBucket/t/*"));
 
     private static readonly string[] SweeperGrants = Grants(
         ("logs:CreateLogStream logs:PutLogEvents", "SweeperLogs"),
-        ("dynamodb:BatchWriteItem dynamodb:DeleteItem dynamodb:GetItem dynamodb:PutItem dynamodb:Query "
-            + "dynamodb:UpdateItem", "StorageAccountTable"),
+        ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:ConditionCheckItem dynamodb:DeleteItem "
+            + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTable"),
         ("dynamodb:Query", "StorageAccountTable/index/sweep"),
         ("s3:DeleteObject", "StorageBucket/a/*"),
         ("s3:DeleteObject", "StorageBucket/t/*"),

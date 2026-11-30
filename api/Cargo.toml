@@ -17,9 +17,11 @@ path = "src/main.rs"
 [dependencies]
 aws-config = { version = "1.13.4", features = ["behavior-version-latest"] }
 aws-sdk-dynamodb = "1.141.0"
+aws-sdk-s3 = "1.163.0"
 base64.workspace = true
 chord-account-wire.workspace = true
 ed25519-dalek = "3.0.0"
+getrandom = "0.4.3"
 lambda_runtime = "1.5.0"
 serde.workspace = true
 serde_json.workspace = true

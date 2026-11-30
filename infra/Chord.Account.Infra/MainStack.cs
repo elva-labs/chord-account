@@ -212,9 +212,12 @@ internal sealed class MainStack : Stack
                 "dynamodb:UpdateItem",
             },
             new[] { storage.AccountTable.TableArn });
-        // A presigned URL can do what its signer can.
+        // The index holds an account's transcripts in the order the limit removes them.
+        api.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
+        // A presigned URL can do what its signer can, so the API can read and write objects but not delete
+        // them: the sweep deletes them.
         api.Allow(
-            new[] { "s3:DeleteObject", "s3:GetObject", "s3:PutObject" },
+            new[] { "s3:GetObject", "s3:PutObject" },
             new[] { storage.Bucket.ArnForObjects("a/*"), storage.Bucket.ArnForObjects("t/*") });
 
         return api;
@@ -234,8 +237,9 @@ internal sealed class MainStack : Stack
         sweeper.Allow(
             new[]
             {
-                "dynamodb:BatchWriteItem", "dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem",
-                "dynamodb:Query", "dynamodb:UpdateItem",
+                "dynamodb:BatchGetItem", "dynamodb:BatchWriteItem", "dynamodb:ConditionCheckItem",
+                "dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query",
+                "dynamodb:UpdateItem",
             },
             new[] { storage.AccountTable.TableArn });
         sweeper.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });

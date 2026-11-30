@@ -6,6 +6,7 @@ pub mod clock;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod storage;
 pub mod version;
 
 mod auth;
@@ -14,11 +15,14 @@ mod rate;
 mod routes;
 mod signing;
 mod store;
+mod sweep;
 
 use serde_json::Value;
 
 pub use clock::Clock;
 pub use config::Config;
+pub use storage::Storage;
+pub use sweep::{Budget, run as sweep};
 
 use crate::error::ApiError;
 use crate::http::{Request, Response};
@@ -27,6 +31,7 @@ use crate::http::{Request, Response};
 #[derive(Debug, Clone)]
 pub struct App {
     pub db: aws_sdk_dynamodb::Client,
+    pub storage: Storage,
     pub config: Config,
     pub clock: Clock,
 }
@@ -34,8 +39,7 @@ pub struct App {
 /// Answers one invocation: the hourly sweep's event, or an HTTP API request.
 pub async fn handle(app: &App, event: Value) -> Value {
     if event.get("source").and_then(Value::as_str) == Some("chord.sweep") {
-        tracing::warn!("the sweep's event was received and nothing was swept");
-        return Value::Null;
+        return sweep::run(app, sweep::Budget::default()).await;
     }
     let response = match Request::from_event(event) {
         Ok(request) => routes::serve(app, &request).await,

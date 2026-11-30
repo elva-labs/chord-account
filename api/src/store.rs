@@ -10,9 +10,9 @@ use aws_sdk_dynamodb::types::{AttributeValue, KeysAndAttributes};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chord_account_wire::{
-    AccountSettings, Bytes, Device, DeviceCertificate, Fixed, HistoryEntry, HistoryReason, Id, Key,
-    Keyring, OlderKey, Pairing, PairingState, Platform, Record, RegisterDevice, RotationStatement,
-    SealedAccountKey,
+    AccountSettings, Asset, Bytes, Device, DeviceCertificate, Fixed, HistoryEntry, HistoryReason,
+    Id, Key, Keyring, OlderKey, Pairing, PairingState, Platform, Record, RegisterDevice,
+    RotationStatement, SealedAccountKey, Segment, Transcript,
 };
 
 use crate::App;
@@ -23,6 +23,9 @@ pub type Item = HashMap<String, AttributeValue>;
 pub const DAY: u64 = 86_400;
 /// The `sweep_pk` of every item the sweep visits.
 pub const SWEEP: &str = "SWEEP";
+/// How long after a URL to put an object was issued the object may still
+/// arrive: the URL's life and a minute for a PUT under way.
+pub const URL_DEAD: u64 = crate::storage::URL_SECONDS + 60;
 pub const META: &str = "META";
 pub const KEYS: &str = "KEYS";
 pub const LINK: &str = "LINK";
@@ -294,6 +297,9 @@ pub struct Meta {
     pub asset_bytes: u64,
     pub devices: u32,
     pub settings: AccountSettings,
+    /// The last object key the daily search for unnamed objects reached,
+    /// absent when the next search starts from the first.
+    pub orphans_after: Option<String>,
 }
 
 impl Meta {
@@ -334,6 +340,7 @@ impl Meta {
             asset_bytes: item.num("asset_bytes")?,
             devices: item.small("devices")?,
             settings,
+            orphans_after: item.opt_str("orphans_after")?.map(str::to_owned),
         })
     }
 
@@ -799,9 +806,329 @@ impl StoredPairing {
     }
 }
 
+pub fn transcript_sk(session: &Id) -> String {
+    format!("TRANSCRIPT#{session}")
+}
+
+/// The sort key of segment `seq` in the `life` of a session's transcript.
+/// Each removal of the transcript begins a new life, so segments left by an
+/// earlier one sort below every segment of the current one.
+pub fn seg_sk(session: &Id, life: u64, seq: u32) -> String {
+    format!("SEG#{session}#{}#{}", pad(life), pad(u64::from(seq)))
+}
+
+pub fn seg_prefix(session: &Id) -> String {
+    format!("SEG#{session}#")
+}
+
+pub fn trim_sk(session: &Id) -> String {
+    format!("TRIM#{session}")
+}
+
+/// A `TRIM` item: the sweep is to remove the segments of the session's
+/// earlier lives and those below its first, from `due` on.
+pub fn trim_item(account: &Id, session: &Id, due: u64) -> Item {
+    let mut item = key(pk(account), trim_sk(session));
+    item.insert("sweep_pk".into(), s(SWEEP));
+    item.insert("sweep_due".into(), n(due));
+    item
+}
+
+/// The `sweep_pk` under which the account's transcripts that are not
+/// removed are indexed in `generation`.
+pub fn held_pk(account: &Id, generation: u64) -> String {
+    format!("HELD#{account}#{generation}")
+}
+
+pub fn upload_sk(upload: &str) -> String {
+    format!("UPLOAD#{upload}")
+}
+
+pub fn asset_sk(asset: &Id) -> String {
+    format!("ASSET#{asset}")
+}
+
+/// A `TRANSCRIPT` item: the run of committed segments that is the session's
+/// transcript, from `first` to `last` of the current `life`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTranscript {
+    pub session: Id,
+    pub life: u64,
+    /// The first segment of the newest complete base, or 1.
+    pub first: u32,
+    /// The last committed segment, 0 when there is none.
+    pub last: u32,
+    /// The ciphertext of the segments from `first` to `last`.
+    pub bytes: u64,
+    pub last_upload: u64,
+    pub removed_at: Option<u64>,
+    /// Raised by every write of the item, which is conditioned on it.
+    pub rev: u64,
+    /// The first segment of a base whose last segment is not yet committed.
+    pub open_base: Option<u32>,
+    /// The ciphertext of that base's segments committed so far.
+    pub base_bytes: u64,
+}
+
+impl StoredTranscript {
+    /// The transcript of a session that has none, in `life`.
+    pub fn empty(session: Id, life: u64) -> Self {
+        Self {
+            session,
+            life,
+            first: 1,
+            last: 0,
+            bytes: 0,
+            last_upload: 0,
+            removed_at: None,
+            rev: 0,
+            open_base: None,
+            base_bytes: 0,
+        }
+    }
+
+    pub fn from_item(item: &Item) -> Result<Self> {
+        Ok(Self {
+            session: sk_rest(item, "TRANSCRIPT#")?
+                .parse()
+                .map_err(|_| malformed("sk"))?,
+            life: item.opt_num("life")?.unwrap_or(0),
+            first: item.small("first")?,
+            last: item.small("last")?,
+            bytes: item.num("bytes")?,
+            last_upload: item.num("last_upload")?,
+            removed_at: item.opt_num("removed_at")?,
+            rev: item.num("rev")?,
+            open_base: item
+                .opt_num("open_base")?
+                .map(|seq| u32::try_from(seq).map_err(|_| malformed("open_base")))
+                .transpose()?,
+            base_bytes: item.opt_num("base_bytes")?.unwrap_or(0),
+        })
+    }
+
+    /// The item as `generation` writes it. One that is not removed is in
+    /// the `sweep` index under [`held_pk`], ordered by its last upload.
+    pub fn to_item(&self, account: &Id, generation: u64) -> Item {
+        let mut item = key(pk(account), transcript_sk(&self.session));
+        item.insert("life".into(), n(self.life));
+        item.insert("first".into(), n(self.first));
+        item.insert("last".into(), n(self.last));
+        item.insert("bytes".into(), n(self.bytes));
+        item.insert("last_upload".into(), n(self.last_upload));
+        item.insert("rev".into(), n(self.rev));
+        if let Some(removed_at) = self.removed_at {
+            item.insert("removed_at".into(), n(removed_at));
+        }
+        if let Some(open_base) = self.open_base {
+            item.insert("open_base".into(), n(open_base));
+            item.insert("base_bytes".into(), n(self.base_bytes));
+        }
+        if self.removed_at.is_none() {
+            item.insert("sweep_pk".into(), s(held_pk(account, generation)));
+            item.insert("sweep_due".into(), n(self.last_upload));
+        }
+        item
+    }
+
+    pub fn segment_count(&self) -> u32 {
+        (self.last + 1).saturating_sub(self.first)
+    }
+
+    pub fn to_wire(&self, segments: Vec<Segment>) -> Transcript {
+        Transcript {
+            session_id: self.session,
+            bytes: self.bytes,
+            segment_count: self.segment_count(),
+            last_upload: self.last_upload,
+            removed_at: self.removed_at,
+            segments,
+        }
+    }
+}
+
+/// A `SEG` item, begun or committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSegment {
+    pub session: Id,
+    pub life: u64,
+    pub seq: u32,
+    pub size: u64,
+    pub sha256: [u8; 32],
+    pub epoch: u32,
+    pub base: bool,
+    pub more: bool,
+    pub upload: String,
+    /// The object's key in the bucket.
+    pub object: String,
+    pub begun: u64,
+    /// When it was committed, `None` while it is begun.
+    pub committed: Option<u64>,
+}
+
+impl StoredSegment {
+    pub fn from_item(item: &Item) -> Result<Self> {
+        let rest = sk_rest(item, "SEG#")?;
+        let mut parts = rest.split('#');
+        let (Some(session), Some(life), Some(seq), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(malformed("sk"));
+        };
+        Ok(Self {
+            session: session.parse().map_err(|_| malformed("sk"))?,
+            life: life.parse().map_err(|_| malformed("sk"))?,
+            seq: seq.parse().map_err(|_| malformed("sk"))?,
+            size: item.num("size")?,
+            sha256: sha256_from(item)?,
+            epoch: item.small("epoch")?,
+            base: item.flag("base")?,
+            more: item.flag("more")?,
+            upload: item.str("upload")?.to_owned(),
+            object: item.str("object")?.to_owned(),
+            begun: item.num("begun")?,
+            committed: committed_from(item)?,
+        })
+    }
+
+    pub fn sk(&self) -> String {
+        seg_sk(&self.session, self.life, self.seq)
+    }
+
+    pub fn to_item(&self, account: &Id) -> Item {
+        let mut item = key(pk(account), self.sk());
+        item.insert("size".into(), n(self.size));
+        item.insert("sha256".into(), b(self.sha256.to_vec()));
+        item.insert("epoch".into(), n(self.epoch));
+        item.insert("base".into(), AttributeValue::Bool(self.base));
+        item.insert("more".into(), AttributeValue::Bool(self.more));
+        item.insert("upload".into(), s(&self.upload));
+        item.insert("object".into(), s(&self.object));
+        item.insert("begun".into(), n(self.begun));
+        insert_state(&mut item, self.committed);
+        item
+    }
+
+    pub fn to_wire(&self) -> Segment {
+        Segment {
+            seq: self.seq,
+            size: self.size,
+            sha256: Bytes(self.sha256.to_vec()),
+            epoch: self.epoch,
+            base: self.base,
+            more: self.more,
+            committed: self.committed.unwrap_or(0),
+        }
+    }
+}
+
+/// An `ASSET` item, begun or committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAsset {
+    pub id: Id,
+    pub size: u64,
+    pub sha256: [u8; 32],
+    pub epoch: u32,
+    pub upload: String,
+    pub object: String,
+    pub begun: u64,
+    pub committed: Option<u64>,
+}
+
+impl StoredAsset {
+    pub fn from_item(item: &Item) -> Result<Self> {
+        Ok(Self {
+            id: sk_rest(item, "ASSET#")?
+                .parse()
+                .map_err(|_| malformed("sk"))?,
+            size: item.num("size")?,
+            sha256: sha256_from(item)?,
+            epoch: item.small("epoch")?,
+            upload: item.str("upload")?.to_owned(),
+            object: item.str("object")?.to_owned(),
+            begun: item.num("begun")?,
+            committed: committed_from(item)?,
+        })
+    }
+
+    pub fn to_item(&self, account: &Id) -> Item {
+        let mut item = key(pk(account), asset_sk(&self.id));
+        item.insert("size".into(), n(self.size));
+        item.insert("sha256".into(), b(self.sha256.to_vec()));
+        item.insert("epoch".into(), n(self.epoch));
+        item.insert("upload".into(), s(&self.upload));
+        item.insert("object".into(), s(&self.object));
+        item.insert("begun".into(), n(self.begun));
+        insert_state(&mut item, self.committed);
+        item
+    }
+
+    pub fn to_wire(&self) -> Asset {
+        Asset {
+            id: self.id,
+            size: self.size,
+            sha256: Bytes(self.sha256.to_vec()),
+            epoch: self.epoch,
+            committed: self.committed.unwrap_or(0),
+        }
+    }
+}
+
+fn sha256_from(item: &Item) -> Result<[u8; 32]> {
+    <[u8; 32]>::try_from(item.bytes("sha256")?).map_err(|_| malformed("sha256"))
+}
+
+fn committed_from(item: &Item) -> Result<Option<u64>> {
+    match item.str("state")? {
+        "begun" => Ok(None),
+        "committed" => item.num("committed").map(Some),
+        _ => Err(malformed("state")),
+    }
+}
+
+fn insert_state(item: &mut Item, committed: Option<u64>) {
+    match committed {
+        None => {
+            item.insert("state".into(), s("begun"));
+        }
+        Some(at) => {
+            item.insert("state".into(), s("committed"));
+            item.insert("committed".into(), n(at));
+        }
+    }
+}
+
+/// An `UPLOAD` item: an object the sweep deletes at `due` unless the item
+/// with sort key `owner` names it as committed by then. `begun` is when the
+/// last URL to put the object was issued.
+pub fn upload_item(
+    account: &Id,
+    upload: &str,
+    object: &str,
+    owner: &str,
+    begun: u64,
+    due: u64,
+) -> Item {
+    let mut item = key(pk(account), upload_sk(upload));
+    item.insert("object".into(), s(object));
+    item.insert("owner".into(), s(owner));
+    item.insert("begun".into(), n(begun));
+    item.insert("sweep_pk".into(), s(SWEEP));
+    item.insert("sweep_due".into(), n(due));
+    item
+}
+
+/// When the sweep may take what an upload begun at `begun` left: now, or
+/// once the upload's URL is dead.
+pub fn after_url(now: u64, begun: u64) -> u64 {
+    now.max(begun + URL_DEAD)
+}
+
 /// The sort keys a query reads.
 #[derive(Debug, Clone)]
 pub enum Range {
+    /// Every item of the partition.
+    All,
     /// Those that begin with the prefix, which ends in `#`.
     Prefix(String),
     /// Those between the two, both included.
@@ -822,6 +1149,7 @@ pub async fn query_page(
     let sk_name = expr.name("sk");
     let pk_value = expr.value(s(pk));
     let condition = match range {
+        Range::All => format!("{pk_name} = {pk_value}"),
         Range::Prefix(prefix) => {
             let prefix = expr.value(s(prefix));
             format!("{pk_name} = {pk_value} AND begins_with({sk_name}, {prefix})")

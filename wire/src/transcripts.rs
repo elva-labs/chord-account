@@ -78,6 +78,17 @@ pub struct TranscriptList {
     pub transcripts: Vec<Transcript>,
 }
 
+/// `GET /v1/transcripts?after=<cursor>`: one page of the account's
+/// transcripts, in order of session id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptPage {
+    #[serde(default)]
+    pub transcripts: Vec<Transcript>,
+    /// The cursor of the next page, absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
 /// `POST /v1/transcripts/<session>/segments/<n>/commit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitResult {
@@ -124,4 +135,38 @@ pub struct Asset {
 pub struct AssetList {
     #[serde(default)]
     pub assets: Vec<Asset>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transcript() -> Transcript {
+        Transcript {
+            session_id: Id::from([7; 16]),
+            bytes: 10,
+            segment_count: 1,
+            last_upload: 1_700_000_000,
+            removed_at: None,
+            segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_page_is_a_list_with_a_cursor() {
+        let page = TranscriptPage {
+            transcripts: vec![transcript()],
+            next: Some("abc".to_owned()),
+        };
+        let json = serde_json::to_string(&page).unwrap();
+        assert_eq!(
+            json,
+            r#"{"transcripts":[{"session_id":"BwcHBwcHBwcHBwcHBwcHBw","bytes":10,"segment_count":1,"last_upload":1700000000}],"next":"abc"}"#
+        );
+        assert_eq!(serde_json::from_str::<TranscriptPage>(&json).unwrap(), page);
+        let list: TranscriptList = serde_json::from_str(&json).unwrap();
+        assert_eq!(list.transcripts, page.transcripts);
+        let last: TranscriptPage = serde_json::from_str(r#"{"transcripts":[]}"#).unwrap();
+        assert_eq!(last, TranscriptPage::default());
+    }
 }
