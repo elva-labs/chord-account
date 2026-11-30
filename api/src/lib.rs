@@ -6,6 +6,7 @@ pub mod clock;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod storage;
 pub mod version;
 
 mod auth;
@@ -19,6 +20,7 @@ use serde_json::Value;
 
 pub use clock::Clock;
 pub use config::Config;
+pub use storage::Storage;
 
 use crate::error::ApiError;
 use crate::http::{Request, Response};
@@ -27,6 +29,7 @@ use crate::http::{Request, Response};
 #[derive(Debug, Clone)]
 pub struct App {
     pub db: aws_sdk_dynamodb::Client,
+    pub storage: Storage,
     pub config: Config,
     pub clock: Clock,
 }

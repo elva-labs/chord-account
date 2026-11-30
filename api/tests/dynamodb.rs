@@ -9,7 +9,8 @@ use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, BillingMode, GlobalSecondaryIndex, KeySchemaElement,
     KeyType, Projection, ProjectionType, ScalarAttributeType,
 };
-use chord_account_api::{App, Clock, Config, handle};
+use chord_account_api::storage::Memory;
+use chord_account_api::{App, Clock, Config, Storage, handle};
 use chord_account_wire::{
     AccountKeys, AccountSettings, AnswerPairing, Bytes, Change, Changes, CreateKeys,
     DeviceCertificate, DeviceList, ErrorBody, ErrorCode, FinishPairing, HistoryList, Id, Key,
@@ -112,6 +113,7 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
     Some(Account {
         app: App {
             db,
+            storage: Storage::Memory(Memory::default()),
             config,
             clock: Clock::fixed(NOW),
         },
@@ -1225,10 +1227,6 @@ async fn refused_before_the_account_is_read() {
     event["body"] = json!("x".repeat((1 << 20) + 1));
     account.answer(event).await.error(413, ErrorCode::TooLarge);
 
-    account
-        .get(a, "/v1/transcripts")
-        .await
-        .error(404, ErrorCode::NotFound);
     account
         .get(a, "/v1/nothing")
         .await

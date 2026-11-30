@@ -158,6 +158,18 @@ pub async fn delete(ctx: &Context<'_>) -> Result<Response> {
     }
     let account = ctx.account();
     let app = ctx.app;
+    let github_hash = &ctx.caller.meta.github_hash;
+    // Deletions are counted per GitHub user, since each one lets the next
+    // sign-in create an account.
+    if !github_hash.is_empty() {
+        rate::count_at(
+            app,
+            store::link_pk(github_hash),
+            rate::DELETES,
+            app.config.limits.resets_per_hour,
+        )
+        .await?;
+    }
     let table = &app.config.table;
     let pk = store::pk(&account);
 
@@ -176,7 +188,6 @@ pub async fn delete(ctx: &Context<'_>) -> Result<Response> {
             .build(),
     ];
     items.push(feed::delete(app, store::key(&pk, KEYS))?);
-    let github_hash = &ctx.caller.meta.github_hash;
     if !github_hash.is_empty() {
         items.push(feed::delete(
             app,

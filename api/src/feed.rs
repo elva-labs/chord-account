@@ -27,6 +27,7 @@ pub enum FeedChange {
     Device { id: Id, removed: bool },
     Keys { epoch: u32 },
     Pairing { id: Id },
+    Transcript { session: Id, removed: bool },
     Account,
 }
 
@@ -51,6 +52,11 @@ impl FeedChange {
             Self::Pairing { id } => {
                 item.insert("pairing".into(), store::s(id.to_string()));
                 "pairing"
+            }
+            Self::Transcript { session, removed } => {
+                item.insert("session".into(), store::s(session.to_string()));
+                item.insert("removed".into(), AttributeValue::Bool(*removed));
+                "transcript"
             }
             Self::Account => "account",
         };
@@ -78,6 +84,10 @@ impl FeedChange {
             "pairing" => Self::Pairing {
                 id: item.id("pairing")?,
             },
+            "transcript" => Self::Transcript {
+                session: item.id("session")?,
+                removed: item.flag("removed")?,
+            },
             "account" => Self::Account,
             _ => return Ok(None),
         }))
@@ -89,6 +99,10 @@ impl FeedChange {
 pub struct MetaUpdate {
     pub set: Vec<(&'static str, AttributeValue)>,
     pub add: Vec<(&'static str, i64)>,
+    /// Counters that must be at most the given value before the write. One
+    /// that is over makes the write a race, so it is built again from
+    /// `META` as it is.
+    pub within: Vec<(&'static str, i64)>,
 }
 
 impl MetaUpdate {
@@ -105,6 +119,12 @@ impl MetaUpdate {
         self
     }
 
+    /// Makes the write depend on the counter being at most `max`.
+    pub fn within(mut self, name: &'static str, max: i64) -> Self {
+        self.within.push((name, max));
+        self
+    }
+
     fn is_empty(&self) -> bool {
         self.set.is_empty() && self.add.is_empty()
     }
@@ -118,6 +138,10 @@ pub struct Write<T> {
     pub changes: Vec<FeedChange>,
     /// What a failed condition on one of `items` means, by its index there.
     pub refusals: Vec<(usize, ApiError)>,
+    /// The indexes in `items` of those conditioned on what the write read
+    /// of them. A failed condition on one means it changed since, and the
+    /// write is built again.
+    pub stale: Vec<usize>,
     /// Whether the write is a reset, whose items belong to the generation
     /// it begins.
     pub resets: bool,
@@ -131,6 +155,7 @@ impl<T> Write<T> {
             meta: MetaUpdate::default(),
             changes: Vec::new(),
             refusals: Vec::new(),
+            stale: Vec::new(),
             resets: false,
             value,
         }
@@ -143,6 +168,7 @@ impl<T> Write<T> {
             meta: self.meta,
             changes: self.changes,
             refusals: self.refusals,
+            stale: self.stale,
             resets: self.resets,
             value,
         }
@@ -151,6 +177,13 @@ impl<T> Write<T> {
     /// Adds an item whose failed condition is answered with `refusal`.
     pub fn guard(&mut self, item: TransactWriteItem, refusal: ApiError) {
         self.refusals.push((self.items.len(), refusal));
+        self.items.push(item);
+    }
+
+    /// Adds an item conditioned on what the write read of it, so a failed
+    /// condition builds the write again.
+    pub fn guard_stale(&mut self, item: TransactWriteItem) {
+        self.stale.push(self.items.len());
         self.items.push(item);
     }
 
@@ -239,10 +272,12 @@ pub async fn write<T>(
             }
             Err(error) => match cancelled(&error) {
                 Cancelled::Race if attempt < ATTEMPTS => {
-                    tokio::time::sleep(Duration::from_millis(10 * u64::from(attempt))).await;
-                    meta = store::load_meta(app, account)
-                        .await?
-                        .ok_or_else(ApiError::unauthorized)?;
+                    meta = reload(app, account, attempt).await?;
+                }
+                Cancelled::Condition(index)
+                    if attempt < ATTEMPTS && write.stale.contains(&(index - 1)) =>
+                {
+                    meta = reload(app, account, attempt).await?;
                 }
                 // The first of the transaction's items is `META`, so the
                 // write's own begin at 1.
@@ -258,6 +293,14 @@ pub async fn write<T>(
             },
         }
     }
+}
+
+/// `META` read again after a pause that grows with each attempt.
+async fn reload(app: &App, account: &Id, attempt: u32) -> Result<Meta> {
+    tokio::time::sleep(Duration::from_millis(10 * u64::from(attempt))).await;
+    store::load_meta(app, account)
+        .await?
+        .ok_or_else(ApiError::unauthorized)
 }
 
 /// Why a transaction did not commit.
@@ -345,13 +388,20 @@ fn meta_update(
         expression.push_str(&format!(" ADD {}", adds.join(", ")));
     }
     let current = expr.value(store::n(feed));
-    let condition = if feed == 0 {
+    let mut condition = if feed == 0 {
         format!(
             "attribute_exists({pk}) AND (attribute_not_exists({feed_name}) OR {feed_name} = {current})"
         )
     } else {
         format!("attribute_exists({pk}) AND {feed_name} = {current}")
     };
+    for (name, max) in &update.within {
+        let name = expr.name(name);
+        let max = expr.value(store::n(max));
+        condition.push_str(&format!(
+            " AND (attribute_not_exists({name}) OR {name} <= {max})"
+        ));
+    }
     let update = Update::builder()
         .table_name(&app.config.table)
         .set_key(Some(store::key(store::pk(account), META)))
@@ -461,6 +511,19 @@ pub fn device_exists(app: &App, account: &Id, device: &Id) -> Result<TransactWri
     Ok(TransactWriteItem::builder().condition_check(check).build())
 }
 
+/// A check of the item with `key` on a condition whose names and values
+/// are in `expr`.
+pub fn check_if(app: &App, key: Item, condition: String, expr: Expr) -> Result<TransactWriteItem> {
+    let check = ConditionCheck::builder()
+        .table_name(&app.config.table)
+        .set_key(Some(key))
+        .condition_expression(condition)
+        .set_expression_attribute_names(expr.names())
+        .set_expression_attribute_values(expr.values())
+        .build()?;
+    Ok(TransactWriteItem::builder().condition_check(check).build())
+}
+
 /// A put of `item` on the condition that the item it replaces has
 /// `version`, or that its place is vacant when `version` is 0.
 pub fn put_at_version(
@@ -506,6 +569,10 @@ mod tests {
             FeedChange::Keys { epoch: 3 },
             FeedChange::Pairing {
                 id: Id::from([4; 16]),
+            },
+            FeedChange::Transcript {
+                session: Id::from([5; 16]),
+                removed: true,
             },
             FeedChange::Account,
         ] {

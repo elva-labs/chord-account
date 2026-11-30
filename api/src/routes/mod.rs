@@ -2,13 +2,14 @@
 //! routed to.
 
 mod account;
+mod assets;
 mod changes;
 mod devices;
 mod history;
 mod keys;
-mod later;
 mod pairings;
 mod records;
+pub(crate) mod transcripts;
 
 use chord_account_wire::{CHORD_VERSION_HEADER, Id};
 
@@ -94,8 +95,18 @@ enum Endpoint {
     AnswerPairing,
     DeclinePairing,
     FinishPairing,
-    /// Transcripts and assets, which this API does not serve.
-    Later,
+    ListTranscripts,
+    GetTranscript,
+    DeleteTranscript,
+    EvictTranscripts,
+    BeginSegment,
+    CommitSegment,
+    GetSegment,
+    ListAssets,
+    BeginAsset,
+    CommitAsset,
+    GetAsset,
+    DeleteAsset,
 }
 
 impl Endpoint {
@@ -145,7 +156,18 @@ fn route(method: &str, segments: &[&str]) -> Option<Endpoint> {
         ("POST", ["pairings", _, "answer"]) => AnswerPairing,
         ("POST", ["pairings", _, "decline"]) => DeclinePairing,
         ("POST", ["pairings", _, "finish"]) => FinishPairing,
-        (_, ["transcripts" | "assets", ..]) => Later,
+        ("GET", ["transcripts"]) => ListTranscripts,
+        ("POST", ["transcripts", "evict"]) => EvictTranscripts,
+        ("GET", ["transcripts", _]) => GetTranscript,
+        ("DELETE", ["transcripts", _]) => DeleteTranscript,
+        ("POST", ["transcripts", _, "segments"]) => BeginSegment,
+        ("POST", ["transcripts", _, "segments", _, "commit"]) => CommitSegment,
+        ("GET", ["transcripts", _, "segments", _]) => GetSegment,
+        ("GET", ["assets"]) => ListAssets,
+        ("POST", ["assets"]) => BeginAsset,
+        ("POST", ["assets", _, "commit"]) => CommitAsset,
+        ("GET", ["assets", _]) => GetAsset,
+        ("DELETE", ["assets", _]) => DeleteAsset,
         _ => return None,
     })
 }
@@ -225,12 +247,34 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         AnswerPairing => pairings::answer(&context, parse_id(path[1])?).await,
         DeclinePairing => pairings::decline(&context, parse_id(path[1])?).await,
         FinishPairing => pairings::finish(&context, parse_id(path[1])?).await,
-        Later => later::not_served(),
+        ListTranscripts => transcripts::list(&context).await,
+        GetTranscript => transcripts::get(&context, parse_id(path[1])?).await,
+        DeleteTranscript => transcripts::delete(&context, parse_id(path[1])?).await,
+        EvictTranscripts => transcripts::evict(&context).await,
+        BeginSegment => transcripts::begin(&context, parse_id(path[1])?).await,
+        CommitSegment => {
+            transcripts::commit(&context, parse_id(path[1])?, parse_number(path[3])?).await
+        }
+        GetSegment => {
+            transcripts::get_segment(&context, parse_id(path[1])?, parse_number(path[3])?).await
+        }
+        ListAssets => assets::list(&context).await,
+        BeginAsset => assets::begin(&context).await,
+        CommitAsset => assets::commit(&context, parse_id(path[1])?).await,
+        GetAsset => assets::get(&context, parse_id(path[1])?).await,
+        DeleteAsset => assets::delete(&context, parse_id(path[1])?).await,
     }
 }
 
 /// An id in the path. One that does not parse names nothing.
 fn parse_id(segment: &str) -> Result<Id> {
+    segment
+        .parse()
+        .map_err(|_| ApiError::not_found("There is no such item."))
+}
+
+/// A segment's number in the path. One that does not parse names nothing.
+fn parse_number(segment: &str) -> Result<u32> {
     segment
         .parse()
         .map_err(|_| ApiError::not_found("There is no such item."))
@@ -257,8 +301,21 @@ mod tests {
         );
         assert_eq!(
             route("POST", &["transcripts", "s", "segments"]),
-            Some(Endpoint::Later)
+            Some(Endpoint::BeginSegment)
         );
+        assert_eq!(
+            route("POST", &["transcripts", "evict"]),
+            Some(Endpoint::EvictTranscripts)
+        );
+        assert_eq!(
+            route("POST", &["transcripts", "s", "segments", "3", "commit"]),
+            Some(Endpoint::CommitSegment)
+        );
+        assert_eq!(
+            route("POST", &["assets", "a", "commit"]),
+            Some(Endpoint::CommitAsset)
+        );
+        assert_eq!(route("PUT", &["assets", "a"]), None);
         assert_eq!(route("PATCH", &["account"]), None);
         assert_eq!(route("GET", &["records", "note"]), None);
     }
@@ -283,9 +340,26 @@ mod tests {
             Endpoint::ListRecords,
             Endpoint::Changes,
             Endpoint::AnswerPairing,
-            Endpoint::Later,
+            Endpoint::ListTranscripts,
+            Endpoint::BeginSegment,
+            Endpoint::CommitSegment,
+            Endpoint::EvictTranscripts,
+            Endpoint::BeginAsset,
+            Endpoint::DeleteAsset,
         ] {
             assert_eq!(endpoint.needs(), Needs::Device, "{endpoint:?}");
+        }
+    }
+
+    #[test]
+    fn a_segment_number_that_does_not_parse_names_nothing() {
+        assert_eq!(parse_number("12").unwrap(), 12);
+        for segment in ["", "-1", "1.5", "x", "4294967296"] {
+            assert_eq!(
+                parse_number(segment).unwrap_err().status(),
+                404,
+                "{segment}"
+            );
         }
     }
 }
