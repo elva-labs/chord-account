@@ -18,6 +18,8 @@ pub struct AccountLimits {
     pub segments_per_hour: u64,
     pub pairings_per_hour: u64,
     pub resets_per_hour: u64,
+    /// Account deletions an hour, counted per GitHub user.
+    pub deletions_per_hour: u64,
 }
 
 impl Default for AccountLimits {
@@ -36,6 +38,7 @@ impl Default for AccountLimits {
             segments_per_hour: 240,
             pairings_per_hour: 5,
             resets_per_hour: 2,
+            deletions_per_hour: 2,
         }
     }
 }
@@ -129,6 +132,10 @@ impl Config {
             segments_per_hour: number("CHORD_LIMIT_SEGMENTS_PER_HOUR", defaults.segments_per_hour)?,
             pairings_per_hour: number("CHORD_LIMIT_PAIRINGS_PER_HOUR", defaults.pairings_per_hour)?,
             resets_per_hour: number("CHORD_LIMIT_RESETS_PER_HOUR", defaults.resets_per_hour)?,
+            deletions_per_hour: number(
+                "CHORD_LIMIT_DELETIONS_PER_HOUR",
+                defaults.deletions_per_hour,
+            )?,
         };
         if limits.devices > MAX_DEVICES {
             return Err(ConfigError(format!(
@@ -178,6 +185,7 @@ mod tests {
         assert_eq!(config.limits.total_record_bytes, 4_294_967_296);
         assert_eq!(config.limits.total_asset_bytes, 268_435_456);
         assert_eq!(config.limits.resets_per_hour, 2);
+        assert_eq!(config.limits.deletions_per_hour, 2);
         assert_eq!(config.read_items, 4_000);
         assert_eq!(config.min_version, "0.0.0");
         assert_eq!(config.origin_secret, "");
@@ -191,6 +199,7 @@ mod tests {
             ("CHORD_LIMIT_DEVICES", "3"),
             ("CHORD_LIMIT_PAIRINGS_PER_HOUR", "2"),
             ("CHORD_LIMIT_RESETS_PER_HOUR", "9"),
+            ("CHORD_LIMIT_DELETIONS_PER_HOUR", "3"),
             ("CHORD_MIN_VERSION", "1.4.0"),
         ])
         .unwrap();
@@ -198,6 +207,7 @@ mod tests {
         assert_eq!(config.limits.devices, 3);
         assert_eq!(config.limits.pairings_per_hour, 2);
         assert_eq!(config.limits.resets_per_hour, 9);
+        assert_eq!(config.limits.deletions_per_hour, 3);
         assert_eq!(config.min_version, "1.4.0");
     }
 

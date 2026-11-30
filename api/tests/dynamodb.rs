@@ -1632,6 +1632,10 @@ async fn segments_begun_and_committed() {
         .begin_segment(a, session, plain(1, 1001))
         .await
         .error(413, ErrorCode::TooLarge);
+    account
+        .begin_segment(a, session, plain(1, 0))
+        .await
+        .error(400, ErrorCode::BadRequest);
     let more_without_base = BeginSegment {
         more: true,
         ..plain(1, 10)
@@ -1871,6 +1875,10 @@ async fn assets_and_their_limits() {
         .begin_asset(a, one, 101, 1)
         .await
         .error(413, ErrorCode::TooLarge);
+    account
+        .begin_asset(a, one, 0, 1)
+        .await
+        .error(400, ErrorCode::BadRequest);
     let begun: Upload = account.begin_asset(a, one, 100, 1).await.ok(200);
     account
         .call(a, "POST", &format!("/v1/assets/{one}/commit"), None)

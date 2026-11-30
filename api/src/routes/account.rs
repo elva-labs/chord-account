@@ -166,7 +166,7 @@ pub async fn delete(ctx: &Context<'_>) -> Result<Response> {
             app,
             store::link_pk(github_hash),
             rate::DELETES,
-            app.config.limits.resets_per_hour,
+            app.config.limits.deletions_per_hour,
         )
         .await?;
     }

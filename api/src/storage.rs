@@ -47,7 +47,10 @@ pub enum Storage {
 
 /// Objects by key. URLs are `memory:<method>:<key>` and are never fetched; a
 /// test puts an object with [`Memory::put`] as a machine would through the
-/// URL.
+/// URL. It stands for the bucket's contents only: it enforces no signed
+/// length, checksum or expiry, never refuses with 403, never fails part of a
+/// `DeleteObjects`, and lists what it holds at once, so tests that use it do
+/// not cover those.
 #[derive(Debug, Clone, Default)]
 pub struct Memory(Arc<Mutex<BTreeMap<String, Object>>>);
 
@@ -131,7 +134,8 @@ impl Storage {
 
     /// The object's size and checksum, or `None` when there is none. Without
     /// `s3:ListBucket` S3 answers a missing key with 403, so that is read as
-    /// missing too.
+    /// missing too, and logged, since a fault in the API's permissions
+    /// answers the same.
     pub async fn head(&self, key: &str) -> Result<Option<Object>> {
         match self {
             Self::S3 { client, bucket } => {
@@ -144,9 +148,11 @@ impl Storage {
                     .await;
                 let output = match answer {
                     Ok(output) => output,
-                    Err(SdkError::ServiceError(error))
-                        if matches!(error.raw().status().as_u16(), 403 | 404) =>
-                    {
+                    Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == 404 => {
+                        return Ok(None);
+                    }
+                    Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == 403 => {
+                        tracing::warn!(key, "S3 refused to read an object, read as missing");
                         return Ok(None);
                     }
                     Err(error) => return Err(error.into()),

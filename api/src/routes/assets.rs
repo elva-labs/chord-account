@@ -57,6 +57,9 @@ pub async fn begin(ctx: &Context<'_>) -> Result<Response> {
     let sha256 = sha256(&request.sha256)?;
     let app = ctx.app;
     let limits = &app.config.limits;
+    if request.size == 0 {
+        return Err(ApiError::bad_request("An asset is at least one byte."));
+    }
     if request.size > limits.asset_bytes {
         return Err(ApiError::too_large(format!(
             "An asset is at most {} bytes.",

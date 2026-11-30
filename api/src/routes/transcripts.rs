@@ -137,6 +137,9 @@ pub async fn begin(ctx: &Context<'_>, session: Id) -> Result<Response> {
         ));
     }
     let limits = &ctx.app.config.limits;
+    if request.size == 0 {
+        return Err(ApiError::bad_request("A segment is at least one byte."));
+    }
     if request.size > limits.segment_bytes {
         return Err(ApiError::too_large(format!(
             "A segment is at most {} bytes.",
