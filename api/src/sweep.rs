@@ -167,7 +167,7 @@ async fn visit(app: &App, key: &Item, now: u64, max: usize) -> Result<Visit> {
     }
     let (kind, _) = sk.split_once('#').unwrap_or((sk, ""));
     match kind {
-        META => account_due(app, &account, now).await,
+        META => account_due(app, &account, now, max).await,
         "REC" => tombstone(app, &account, &item, now).await,
         "RESET" => reset(app, &account, &item, max).await,
         "TRIM" => trim(app, &account, &item, max).await,
@@ -184,9 +184,9 @@ fn parse_account(text: &str) -> Result<Id> {
         .map_err(|_| ApiError::internal("a key due in the sweep names no account"))
 }
 
-/// The daily visit to an account: the feed floor, the retention, and the
-/// next visit a day later.
-async fn account_due(app: &App, account: &Id, now: u64) -> Result<Visit> {
+/// The daily visit to an account: the feed floor, up to `max` transcripts
+/// past the retention, and the next visit a day later once none are left.
+async fn account_due(app: &App, account: &Id, now: u64, max: usize) -> Result<Visit> {
     let Some(meta) = store::load_meta(app, account).await? else {
         return Ok(Visit::Done);
     };
@@ -196,12 +196,15 @@ async fn account_due(app: &App, account: &Id, now: u64) -> Result<Visit> {
         let mut old = Vec::new();
         transcripts::held(app, account, meta.generation, before, |transcript| {
             old.push(transcript.session);
-            true
+            old.len() < max
         })
         .await?;
         if !old.is_empty() {
             let removed = transcripts::remove(app, account, &meta, &old, now, None).await?;
             tracing::info!(removed = removed.len(), "transcripts past their retention");
+        }
+        if old.len() >= max {
+            return Ok(Visit::More);
         }
     }
     let mut expr = Expr::default();
@@ -540,8 +543,9 @@ async fn list_from(
     Ok((listed, false))
 }
 
-/// A deleted account: its objects, its items, then the `PURGE` item once a
-/// visit finds nothing left.
+/// A deleted account: up to `max` of its objects and items, then the
+/// `PURGE` item once a visit finds nothing left. The items go without a
+/// condition, since with `META` gone nothing writes to the partition.
 async fn purge(app: &App, purge_pk: &str, account: &Id, max: usize) -> Result<Visit> {
     let mut found = 0;
     for prefix in storage::account_prefixes(&account.to_string()) {
@@ -549,7 +553,7 @@ async fn purge(app: &App, purge_pk: &str, account: &Id, max: usize) -> Result<Vi
         while found < max {
             let listing = app
                 .storage
-                .list(&prefix, after.as_deref(), DELETE_KEYS)
+                .list(&prefix, after.as_deref(), (max - found).min(DELETE_KEYS))
                 .await?;
             found += listing.keys.len();
             if !listing.keys.is_empty() {
@@ -563,9 +567,10 @@ async fn purge(app: &App, purge_pk: &str, account: &Id, max: usize) -> Result<Vi
     }
     let pk = store::pk(account);
     let mut start = None;
-    while found < max * 2 {
+    while found < max {
+        let limit = i32::try_from((max - found).min(1_000)).unwrap_or(1_000);
         let (page, next) =
-            store::query_page(app, &pk, &Range::All, start.take(), Some(1_000), true).await?;
+            store::query_page(app, &pk, &Range::All, start.take(), Some(limit), true).await?;
         found += page.len();
         batch_delete(app, page).await?;
         match next {
