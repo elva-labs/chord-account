@@ -1,0 +1,825 @@
+//! The sweep: the hourly run that removes what accounts no longer hold.
+//!
+//! It reads the `sweep` index for items due and handles each by its sort
+//! key. Every step reads the item again, acts on conditions that hold only
+//! while the item is as read, and moves `sweep_due` or deletes the item
+//! last, so a run that stops anywhere leaves the item due and the next run
+//! takes it up again. A run stops at its budget and leaves the rest due.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use aws_sdk_dynamodb::error::SdkError;
+use aws_sdk_dynamodb::types::{
+    AttributeValue, ConditionCheck, Delete, DeleteRequest, TransactWriteItem, Update, WriteRequest,
+};
+use chord_account_wire::Id;
+use serde_json::{Value, json};
+
+use crate::App;
+use crate::error::{ApiError, Result};
+use crate::routes::transcripts;
+use crate::storage::{self, DELETE_KEYS};
+use crate::store::{
+    self, Attrs, DAY, Expr, GENERATION_PREFIXES, Item, META, Meta, PURGE, Range, SWEEP,
+    StoredTranscript,
+};
+
+/// A feed item older than this is past what the feed promises to keep.
+const FEED_AGE: u64 = 89 * DAY;
+/// The index keys one query of the index returns.
+const INDEX_PAGE: i32 = 100;
+/// The items one visit to a `RESET` or `PURGE` item deletes before it
+/// leaves the rest to the next.
+const VISIT_ITEMS: usize = 2_000;
+
+/// How much one run may do.
+#[derive(Debug, Clone, Copy)]
+pub struct Budget {
+    /// The items of the index the run visits at most.
+    pub visits: usize,
+    /// How long the run goes on starting visits.
+    pub time: Duration,
+}
+
+impl Default for Budget {
+    /// Within the five minutes the sweep's function has, with a minute to
+    /// finish the visit under way.
+    fn default() -> Self {
+        Self {
+            visits: 5_000,
+            time: Duration::from_secs(240),
+        }
+    }
+}
+
+/// What a visit to one item came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Visit {
+    /// The item's work is done, and it is gone or due later.
+    Done,
+    /// Work is left, and the item is still due.
+    More,
+}
+
+/// Runs the sweep over the items due now, within `budget`, and answers with
+/// counts of what it did.
+pub async fn run(app: &App, budget: Budget) -> Value {
+    let started = Instant::now();
+    let now = app.clock.now();
+    let mut start = None;
+    let (mut visited, mut done, mut left, mut failed) = (0, 0, 0, 0);
+    let mut out_of_budget = false;
+    'pages: loop {
+        let page = match due(app, now, start.take()).await {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::error!(?error, "the sweep could not read its index");
+                failed += 1;
+                break;
+            }
+        };
+        for key in &page.0 {
+            if visited >= budget.visits || started.elapsed() >= budget.time {
+                out_of_budget = true;
+                break 'pages;
+            }
+            visited += 1;
+            match visit(app, key, now).await {
+                Ok(Visit::Done) => done += 1,
+                Ok(Visit::More) => left += 1,
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!(
+                        ?error,
+                        pk = key.str("pk").unwrap_or_default(),
+                        sk = key.str("sk").unwrap_or_default(),
+                        "the sweep could not finish an item"
+                    );
+                }
+            }
+        }
+        match page.1 {
+            Some(next) => start = Some(next),
+            None => break,
+        }
+    }
+    tracing::info!(visited, done, left, failed, out_of_budget, "swept");
+    json!({
+        "visited": visited,
+        "done": done,
+        "left": left,
+        "failed": failed,
+        "out_of_budget": out_of_budget,
+    })
+}
+
+/// A page of the keys due by `now`.
+async fn due(app: &App, now: u64, start: Option<Item>) -> Result<(Vec<Item>, Option<Item>)> {
+    let mut expr = Expr::default();
+    let pk = expr.name("sweep_pk");
+    let due = expr.name("sweep_due");
+    let sweep = expr.value(store::s(SWEEP));
+    let now = expr.value(store::n(now));
+    let output = app
+        .db
+        .query()
+        .table_name(&app.config.table)
+        .index_name("sweep")
+        .key_condition_expression(format!("{pk} = {sweep} AND {due} <= {now}"))
+        .set_expression_attribute_names(expr.names())
+        .set_expression_attribute_values(expr.values())
+        .set_exclusive_start_key(start)
+        .limit(INDEX_PAGE)
+        .send()
+        .await?;
+    let keys = output
+        .items
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut item| {
+            let mut key = Item::new();
+            for name in ["pk", "sk"] {
+                if let Some(value) = item.remove(name) {
+                    key.insert(name.into(), value);
+                }
+            }
+            key
+        })
+        .collect();
+    Ok((keys, output.last_evaluated_key))
+}
+
+async fn visit(app: &App, key: &Item, now: u64) -> Result<Visit> {
+    let pk = key.str("pk")?;
+    let sk = key.str("sk")?;
+    if let Some(account) = pk.strip_prefix("PURGE#") {
+        return purge(app, pk, &parse_account(account)?).await;
+    }
+    let account = parse_account(pk.strip_prefix("ACCOUNT#").unwrap_or(pk))?;
+    // The index is read eventually consistent, so the item is read again.
+    let Some(item) = store::get(app, key.clone()).await? else {
+        return Ok(Visit::Done);
+    };
+    if item.opt_num("sweep_due")?.is_none_or(|due| due > now) {
+        return Ok(Visit::Done);
+    }
+    let (kind, _) = sk.split_once('#').unwrap_or((sk, ""));
+    match kind {
+        META => account_due(app, &account, now).await,
+        "REC" => tombstone(app, &account, &item, now).await,
+        "RESET" => reset(app, &account, &item).await,
+        "TRANSCRIPT" => transcript(app, &account, &item).await,
+        "UPLOAD" => upload(app, &account, &item).await,
+        _ => {
+            tracing::warn!(sk, "the sweep does not know an item due");
+            Ok(Visit::Done)
+        }
+    }
+}
+
+fn parse_account(text: &str) -> Result<Id> {
+    text.parse()
+        .map_err(|_| ApiError::internal("a key due in the sweep names no account"))
+}
+
+/// The daily visit to an account: the feed floor, the retention, and the
+/// next visit a day later.
+async fn account_due(app: &App, account: &Id, now: u64) -> Result<Visit> {
+    let Some(meta) = store::load_meta(app, account).await? else {
+        return Ok(Visit::Done);
+    };
+    raise_floor(app, account, &meta, now).await?;
+    if let Some(days) = meta.settings.transcript_retention_days {
+        let before = now.saturating_sub(u64::from(days) * DAY);
+        let old = transcripts::held(app, account, meta.generation)
+            .await?
+            .into_iter()
+            .filter(|transcript| transcript.last_upload < before)
+            .map(|transcript| transcript.session)
+            .collect::<Vec<_>>();
+        if !old.is_empty() {
+            let removed = transcripts::remove(app, account, &meta, &old, now, None).await?;
+            tracing::info!(removed = removed.len(), "transcripts past their retention");
+        }
+    }
+    let mut expr = Expr::default();
+    let pk = expr.name("pk");
+    let due = expr.name("sweep_due");
+    let next = expr.value(store::n(now + DAY));
+    update(
+        app,
+        store::key(store::pk(account), META),
+        format!("SET {due} = {next}"),
+        format!("attribute_exists({pk})"),
+        expr,
+    )
+    .await?;
+    Ok(Visit::Done)
+}
+
+/// Raises `feed_floor` to the first feed item younger than [`FEED_AGE`],
+/// or past every item when none is, and never lowers it.
+async fn raise_floor(app: &App, account: &Id, meta: &Meta, now: u64) -> Result<()> {
+    let pk = store::pk(account);
+    let after = meta.feed_floor.checked_sub(1).map(store::feed_sk);
+    let page = store::collect(
+        app,
+        &pk,
+        &Range::Prefix("FEED#".to_owned()),
+        after.as_deref(),
+        1,
+        usize::MAX,
+        |item| {
+            let position = store::sk_rest(item, "FEED#")?
+                .parse::<u64>()
+                .map_err(|_| ApiError::internal("a feed item's position is malformed"))?;
+            Ok((item.num("at")? + FEED_AGE > now).then_some((position, 0)))
+        },
+    )
+    .await?;
+    let floor = match (page.values.first(), &page.last_sk) {
+        (Some(position), _) => *position,
+        // Every item read is older; the floor moves past the last of them.
+        (None, Some(last)) => {
+            last.strip_prefix("FEED#")
+                .and_then(|position| position.parse::<u64>().ok())
+                .ok_or_else(|| ApiError::internal("a feed item's position is malformed"))?
+                + 1
+        }
+        (None, None) => meta.feed + 1,
+    };
+    if floor <= meta.feed_floor {
+        return Ok(());
+    }
+    let mut expr = Expr::default();
+    let floor_name = expr.name("feed_floor");
+    let floor_value = expr.value(store::n(floor));
+    let condition = format!(
+        "{} AND (attribute_not_exists({floor_name}) OR {floor_name} < {floor_value})",
+        generation_is(&mut expr, meta.generation)
+    );
+    let result = update(
+        app,
+        store::key(&pk, META),
+        format!("SET {floor_name} = {floor_value}"),
+        condition,
+        expr,
+    )
+    .await;
+    match result {
+        Err(Failed::Condition) => Ok(()),
+        other => other.map_err(Into::into),
+    }
+}
+
+/// A deleted record that is due. One of the account's generation goes with
+/// its count; one of an earlier generation was counted nowhere since the
+/// reset and goes alone.
+async fn tombstone(app: &App, account: &Id, item: &Item, now: u64) -> Result<Visit> {
+    let Some(meta) = store::load_meta(app, account).await? else {
+        return Ok(Visit::Done);
+    };
+    let pk = store::pk(account);
+    let sk = item.str("sk")?.to_owned();
+    let generation = item.num("gen")?;
+    if generation > meta.generation {
+        return Ok(Visit::More);
+    }
+    let mut expr = Expr::default();
+    let deleted = expr.name("deleted");
+    let yes = expr.value(AttributeValue::Bool(true));
+    let due = expr.name("sweep_due");
+    let now_value = expr.value(store::n(now));
+    let gen_condition = if generation == meta.generation {
+        generation_attr_is(&mut expr, "gen", generation)
+    } else {
+        let name = expr.name("gen");
+        let current = expr.value(store::n(meta.generation));
+        format!("(attribute_not_exists({name}) OR {name} < {current})")
+    };
+    let condition = format!("{deleted} = {yes} AND {due} <= {now_value} AND {gen_condition}");
+    let delete = Delete::builder()
+        .table_name(&app.config.table)
+        .set_key(Some(store::key(&pk, &sk)))
+        .condition_expression(condition)
+        .set_expression_attribute_names(expr.names())
+        .set_expression_attribute_values(expr.values())
+        .build()?;
+    let result = if generation == meta.generation {
+        let mut expr = Expr::default();
+        let records = expr.name("records");
+        let one = expr.value(store::n(-1));
+        let condition = generation_is(&mut expr, meta.generation);
+        let lower = Update::builder()
+            .table_name(&app.config.table)
+            .set_key(Some(store::key(&pk, META)))
+            .update_expression(format!("ADD {records} {one}"))
+            .condition_expression(condition)
+            .set_expression_attribute_names(expr.names())
+            .set_expression_attribute_values(expr.values())
+            .build()?;
+        app.db
+            .transact_write_items()
+            .transact_items(TransactWriteItem::builder().delete(delete).build())
+            .transact_items(TransactWriteItem::builder().update(lower).build())
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                let cancelled = error
+                    .as_service_error()
+                    .is_some_and(|error| error.is_transaction_canceled_exception());
+                if cancelled {
+                    Failed::Condition
+                } else {
+                    Failed::Other(error.into())
+                }
+            })
+    } else {
+        delete_with(app, delete).await
+    };
+    match result {
+        // The record was written again or the account reset meanwhile; the
+        // next run reads it as it is.
+        Err(Failed::Condition) => Ok(Visit::More),
+        other => other.map(|()| Visit::Done).map_err(Into::into),
+    }
+}
+
+/// A reset's leftovers: the objects of its items, its items, then every
+/// object no item names, then the `RESET` item.
+async fn reset(app: &App, account: &Id, marker: &Item) -> Result<Visit> {
+    let pk = store::pk(account);
+    let generation = marker.num("gen")?;
+    let mut left = VISIT_ITEMS;
+    for prefix in GENERATION_PREFIXES {
+        let old = below(app, &pk, prefix, generation, left).await?;
+        let objects = old
+            .iter()
+            .filter_map(|item| item.opt_str("object").ok().flatten().map(str::to_owned))
+            .collect::<Vec<_>>();
+        for chunk in objects.chunks(DELETE_KEYS) {
+            app.storage.delete_many(chunk).await?;
+        }
+        for item in &old {
+            let mut expr = Expr::default();
+            let name = expr.name("gen");
+            let below = expr.value(store::n(generation));
+            let delete = Delete::builder()
+                .table_name(&app.config.table)
+                .set_key(Some(store::key(&pk, item.str("sk")?)))
+                .condition_expression(format!("attribute_not_exists({name}) OR {name} < {below}"))
+                .set_expression_attribute_names(expr.names())
+                .set_expression_attribute_values(expr.values())
+                .build()?;
+            match delete_with(app, delete).await {
+                Ok(()) | Err(Failed::Condition) => {}
+                Err(Failed::Other(error)) => return Err(error),
+            }
+        }
+        left = left.saturating_sub(old.len());
+        if left == 0 {
+            return Ok(Visit::More);
+        }
+    }
+    if delete_orphans(app, account).await? == Visit::More {
+        return Ok(Visit::More);
+    }
+    let mut expr = Expr::default();
+    let name = expr.name("gen");
+    let value = expr.value(store::n(generation));
+    let delete = Delete::builder()
+        .table_name(&app.config.table)
+        .set_key(Some(store::key(&pk, marker.str("sk")?)))
+        .condition_expression(format!("{name} = {value}"))
+        .set_expression_attribute_names(expr.names())
+        .set_expression_attribute_values(expr.values())
+        .build()?;
+    match delete_with(app, delete).await {
+        Ok(()) | Err(Failed::Condition) => Ok(Visit::Done),
+        Err(Failed::Other(error)) => Err(error),
+    }
+}
+
+/// Up to `max` items under `prefix` written before `generation`.
+async fn below(
+    app: &App,
+    pk: &str,
+    prefix: &str,
+    generation: u64,
+    max: usize,
+) -> Result<Vec<Item>> {
+    let mut old = Vec::new();
+    let mut start = None;
+    loop {
+        let (page, next) = store::query_page(
+            app,
+            pk,
+            &Range::Prefix(prefix.to_owned()),
+            start.take(),
+            Some(1_000),
+            false,
+        )
+        .await?;
+        for item in page {
+            if !item.live(generation)? {
+                old.push(item);
+                if old.len() >= max {
+                    return Ok(old);
+                }
+            }
+        }
+        match next {
+            Some(next) => start = Some(next),
+            None => return Ok(old),
+        }
+    }
+}
+
+/// Deletes the account's objects that no segment, asset or upload item
+/// names. An object is put only after the item that names it, and its item
+/// goes only after it, so one listed and then found unnamed is left over.
+async fn delete_orphans(app: &App, account: &Id) -> Result<Visit> {
+    let mut listed = Vec::new();
+    for prefix in storage::account_prefixes(&account.to_string()) {
+        let mut after = None;
+        loop {
+            let listing = app
+                .storage
+                .list(&prefix, after.as_deref(), DELETE_KEYS)
+                .await?;
+            listed.extend(listing.keys);
+            if listed.len() >= VISIT_ITEMS {
+                break;
+            }
+            match listing.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+    }
+    if listed.is_empty() {
+        return Ok(Visit::Done);
+    }
+    let pk = store::pk(account);
+    let mut named = HashSet::new();
+    for prefix in ["SEG#", "ASSET#", "UPLOAD#"] {
+        for item in store::query_all(app, &pk, &Range::Prefix(prefix.to_owned()), false).await? {
+            if let Some(object) = item.opt_str("object")? {
+                named.insert(object.to_owned());
+            }
+        }
+    }
+    let orphans = listed
+        .iter()
+        .filter(|key| !named.contains(*key))
+        .cloned()
+        .collect::<Vec<_>>();
+    for chunk in orphans.chunks(DELETE_KEYS) {
+        app.storage.delete_many(chunk).await?;
+    }
+    Ok(if listed.len() >= VISIT_ITEMS {
+        Visit::More
+    } else {
+        Visit::Done
+    })
+}
+
+/// A deleted account: its objects, its items, then the `PURGE` item once a
+/// visit finds nothing left.
+async fn purge(app: &App, purge_pk: &str, account: &Id) -> Result<Visit> {
+    let mut found = 0;
+    for prefix in storage::account_prefixes(&account.to_string()) {
+        let mut after = None;
+        while found < VISIT_ITEMS {
+            let listing = app
+                .storage
+                .list(&prefix, after.as_deref(), DELETE_KEYS)
+                .await?;
+            found += listing.keys.len();
+            if !listing.keys.is_empty() {
+                app.storage.delete_many(&listing.keys).await?;
+            }
+            match listing.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+    }
+    let pk = store::pk(account);
+    let mut start = None;
+    while found < VISIT_ITEMS * 2 {
+        let (page, next) =
+            store::query_page(app, &pk, &Range::All, start.take(), Some(1_000), true).await?;
+        found += page.len();
+        batch_delete(app, page).await?;
+        match next {
+            Some(next) => start = Some(next),
+            None => break,
+        }
+    }
+    let key = store::key(purge_pk, PURGE);
+    if found == 0 {
+        let delete = Delete::builder()
+            .table_name(&app.config.table)
+            .set_key(Some(key))
+            .build()?;
+        return match delete_with(app, delete).await {
+            Ok(()) | Err(Failed::Condition) => Ok(Visit::Done),
+            Err(Failed::Other(error)) => Err(error),
+        };
+    }
+    // The next run looks again and deletes the item once nothing is left.
+    Ok(Visit::More)
+}
+
+/// A transcript removed or rebased: the segments of its earlier lives and
+/// those before its first, their objects, and then its place in the index.
+async fn transcript(app: &App, account: &Id, item: &Item) -> Result<Visit> {
+    let Some(meta) = store::load_meta(app, account).await? else {
+        return Ok(Visit::Done);
+    };
+    if !item.live(meta.generation)? {
+        // The reset's marker removes it.
+        return Ok(Visit::Done);
+    }
+    let transcript = StoredTranscript::from_item(item)?;
+    let pk = store::pk(account);
+    let segments = store::query_all(
+        app,
+        &pk,
+        &Range::Prefix(store::seg_prefix(&transcript.session)),
+        false,
+    )
+    .await?;
+    let mut gone = Vec::new();
+    for segment in &segments {
+        let rest = store::sk_rest(segment, &store::seg_prefix(&transcript.session))?;
+        let (life, seq) = rest
+            .split_once('#')
+            .and_then(|(life, seq)| Some((life.parse::<u64>().ok()?, seq.parse::<u32>().ok()?)))
+            .ok_or_else(|| ApiError::internal("a segment's sort key is malformed"))?;
+        if life < transcript.life || (life == transcript.life && seq < transcript.first) {
+            gone.push(segment);
+        }
+        if gone.len() >= VISIT_ITEMS {
+            break;
+        }
+    }
+    let objects = gone
+        .iter()
+        .filter_map(|segment| segment.opt_str("object").ok().flatten().map(str::to_owned))
+        .collect::<Vec<_>>();
+    for chunk in objects.chunks(DELETE_KEYS) {
+        app.storage.delete_many(chunk).await?;
+    }
+    for segment in &gone {
+        let mut expr = Expr::default();
+        let upload = expr.name("upload");
+        let value = expr.value(store::s(segment.str("upload")?));
+        let delete = Delete::builder()
+            .table_name(&app.config.table)
+            .set_key(Some(store::key(&pk, segment.str("sk")?)))
+            .condition_expression(format!("{upload} = {value}"))
+            .set_expression_attribute_names(expr.names())
+            .set_expression_attribute_values(expr.values())
+            .build()?;
+        match delete_with(app, delete).await {
+            Ok(()) | Err(Failed::Condition) => {}
+            Err(Failed::Other(error)) => return Err(error),
+        }
+    }
+    if gone.len() >= VISIT_ITEMS {
+        return Ok(Visit::More);
+    }
+    let mut expr = Expr::default();
+    let sweep_pk = expr.name("sweep_pk");
+    let due = expr.name("sweep_due");
+    let rev = expr.name("rev");
+    let value = expr.value(store::n(transcript.rev));
+    let result = update(
+        app,
+        store::key(&pk, store::transcript_sk(&transcript.session)),
+        format!("REMOVE {sweep_pk}, {due}"),
+        format!("{rev} = {value}"),
+        expr,
+    )
+    .await;
+    match result {
+        // The transcript changed meanwhile and is due again if it needs to
+        // be.
+        Ok(()) | Err(Failed::Condition) => Ok(Visit::Done),
+        Err(Failed::Other(error)) => Err(error),
+    }
+}
+
+/// An upload due: its object goes unless the item it belongs to was
+/// committed with it.
+async fn upload(app: &App, account: &Id, item: &Item) -> Result<Visit> {
+    let pk = store::pk(account);
+    let sk = item.str("sk")?;
+    let upload = sk.strip_prefix("UPLOAD#").unwrap_or(sk).to_owned();
+    let object = item.str("object")?.to_owned();
+    let owner_sk = item.str("owner")?.to_owned();
+    let due = item.num("sweep_due")?;
+    let owner = store::get(app, store::key(&pk, &owner_sk)).await?;
+    let names = owner
+        .as_ref()
+        .is_some_and(|owner| owner.opt_str("upload").ok().flatten() == Some(upload.as_str()));
+    let state = owner
+        .as_ref()
+        .and_then(|owner| owner.opt_str("state").ok().flatten().map(str::to_owned));
+    if names && state.as_deref() == Some("committed") {
+        return delete_upload(app, &pk, sk, due).await;
+    }
+    if names {
+        // The owner was begun with this upload and never committed. It goes
+        // in one transaction with a check that the upload was not begun
+        // again since it was read.
+        let mut expr = Expr::default();
+        let condition = transcripts::still_begun(&mut expr, &upload);
+        let delete = Delete::builder()
+            .table_name(&app.config.table)
+            .set_key(Some(store::key(&pk, &owner_sk)))
+            .condition_expression(condition)
+            .set_expression_attribute_names(expr.names())
+            .set_expression_attribute_values(expr.values())
+            .build()?;
+        let mut expr = Expr::default();
+        let condition = due_is(&mut expr, due);
+        let check = ConditionCheck::builder()
+            .table_name(&app.config.table)
+            .set_key(Some(store::key(&pk, sk)))
+            .condition_expression(condition)
+            .set_expression_attribute_names(expr.names())
+            .set_expression_attribute_values(expr.values())
+            .build()?;
+        let result = app
+            .db
+            .transact_write_items()
+            .transact_items(TransactWriteItem::builder().condition_check(check).build())
+            .transact_items(TransactWriteItem::builder().delete(delete).build())
+            .send()
+            .await;
+        if let Err(error) = result {
+            if error
+                .as_service_error()
+                .is_some_and(|error| error.is_transaction_canceled_exception())
+            {
+                // Begun again or committed meanwhile; the next run reads it
+                // as it is.
+                return Ok(Visit::More);
+            }
+            return Err(error.into());
+        }
+    }
+    app.storage.delete(&object).await?;
+    delete_upload(app, &pk, sk, due).await
+}
+
+async fn delete_upload(app: &App, pk: &str, sk: &str, due: u64) -> Result<Visit> {
+    let mut expr = Expr::default();
+    let condition = due_is(&mut expr, due);
+    let delete = Delete::builder()
+        .table_name(&app.config.table)
+        .set_key(Some(store::key(pk, sk)))
+        .condition_expression(condition)
+        .set_expression_attribute_names(expr.names())
+        .set_expression_attribute_values(expr.values())
+        .build()?;
+    match delete_with(app, delete).await {
+        Ok(()) => Ok(Visit::Done),
+        // Given another day meanwhile.
+        Err(Failed::Condition) => Ok(Visit::More),
+        Err(Failed::Other(error)) => Err(error),
+    }
+}
+
+/// Deletes the items with these keys, retrying what DynamoDB leaves.
+async fn batch_delete(app: &App, keys: Vec<Item>) -> Result<()> {
+    for chunk in keys.chunks(25) {
+        let mut requests = chunk
+            .iter()
+            .map(|key| {
+                Ok(WriteRequest::builder()
+                    .delete_request(
+                        DeleteRequest::builder()
+                            .set_key(Some(key.clone()))
+                            .build()?,
+                    )
+                    .build())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut attempt = 0;
+        while !requests.is_empty() {
+            let output = app
+                .db
+                .batch_write_item()
+                .request_items(&app.config.table, requests)
+                .send()
+                .await?;
+            requests = output
+                .unprocessed_items
+                .and_then(|mut left| left.remove(&app.config.table))
+                .unwrap_or_default();
+            if !requests.is_empty() {
+                attempt += 1;
+                store::backoff(attempt).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why a conditional write did not happen.
+enum Failed {
+    Condition,
+    Other(ApiError),
+}
+
+impl From<Failed> for ApiError {
+    fn from(failed: Failed) -> Self {
+        match failed {
+            Failed::Condition => ApiError::internal("a condition of the sweep failed"),
+            Failed::Other(error) => error,
+        }
+    }
+}
+
+async fn delete_with(app: &App, delete: Delete) -> std::result::Result<(), Failed> {
+    let mut request = app
+        .db
+        .delete_item()
+        .table_name(delete.table_name)
+        .set_key(Some(delete.key))
+        .set_expression_attribute_names(delete.expression_attribute_names)
+        .set_expression_attribute_values(delete.expression_attribute_values);
+    if let Some(condition) = delete.condition_expression {
+        request = request.condition_expression(condition);
+    }
+    request
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|error| match &error {
+            SdkError::ServiceError(service)
+                if service.err().is_conditional_check_failed_exception() =>
+            {
+                Failed::Condition
+            }
+            _ => Failed::Other(error.into()),
+        })
+}
+
+async fn update(
+    app: &App,
+    key: Item,
+    expression: String,
+    condition: String,
+    expr: Expr,
+) -> std::result::Result<(), Failed> {
+    app.db
+        .update_item()
+        .table_name(&app.config.table)
+        .set_key(Some(key))
+        .update_expression(expression)
+        .condition_expression(condition)
+        .set_expression_attribute_names(expr.names())
+        .set_expression_attribute_values(expr.values())
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|error| match &error {
+            SdkError::ServiceError(service)
+                if service.err().is_conditional_check_failed_exception() =>
+            {
+                Failed::Condition
+            }
+            _ => Failed::Other(error.into()),
+        })
+}
+
+/// The condition that `META` is at `generation`.
+fn generation_is(expr: &mut Expr, generation: u64) -> String {
+    let pk = expr.name("pk");
+    let condition = generation_attr_is(expr, "generation", generation);
+    format!("attribute_exists({pk}) AND {condition}")
+}
+
+/// The condition that the number `name` is `value`, absent counting as 0.
+fn generation_attr_is(expr: &mut Expr, name: &str, value: u64) -> String {
+    let name = expr.name(name);
+    let number = expr.value(store::n(value));
+    if value == 0 {
+        format!("(attribute_not_exists({name}) OR {name} = {number})")
+    } else {
+        format!("{name} = {number}")
+    }
+}
+
+fn due_is(expr: &mut Expr, due: u64) -> String {
+    let name = expr.name("sweep_due");
+    let value = expr.value(store::n(due));
+    format!("{name} = {value}")
+}

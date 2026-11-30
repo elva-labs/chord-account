@@ -810,6 +810,10 @@ pub fn seg_sk(session: &Id, life: u64, seq: u32) -> String {
     format!("SEG#{session}#{}#{}", pad(life), pad(u64::from(seq)))
 }
 
+pub fn seg_prefix(session: &Id) -> String {
+    format!("SEG#{session}#")
+}
+
 pub fn upload_sk(upload: &str) -> String {
     format!("UPLOAD#{upload}")
 }
@@ -1085,6 +1089,8 @@ pub fn upload_item(account: &Id, upload: &str, object: &str, owner: &str, due: u
 /// The sort keys a query reads.
 #[derive(Debug, Clone)]
 pub enum Range {
+    /// Every item of the partition.
+    All,
     /// Those that begin with the prefix, which ends in `#`.
     Prefix(String),
     /// Those between the two, both included.
@@ -1105,6 +1111,7 @@ pub async fn query_page(
     let sk_name = expr.name("sk");
     let pk_value = expr.value(s(pk));
     let condition = match range {
+        Range::All => format!("{pk_name} = {pk_value}"),
         Range::Prefix(prefix) => {
             let prefix = expr.value(s(prefix));
             format!("{pk_name} = {pk_value} AND begins_with({sk_name}, {prefix})")
