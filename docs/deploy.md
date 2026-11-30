@@ -186,7 +186,7 @@ The sync API's role allows:
 | Actions | On |
 | --- | --- |
 | `dynamodb:BatchGetItem`, `BatchWriteItem`, `ConditionCheckItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
-| `s3:DeleteObject`, `GetObject`, `PutObject` | Objects under `t/` and `a/`. |
+| `s3:GetObject`, `PutObject` | Objects under `t/` and `a/`. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
 
 It has 512 MB, a 29 second timeout and a reserved concurrency of 50. It reads an uploaded object's size and checksum with `HeadObject` and `ChecksumMode=ENABLED`, which needs `s3:GetObject` alone; it is not allowed `GetObjectAttributes`. It cannot list the bucket, so S3 answers its `HeadObject` for a missing object with 403 rather than 404.
@@ -195,7 +195,7 @@ The sweep's role allows:
 
 | Actions | On |
 | --- | --- |
-| `dynamodb:BatchWriteItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
+| `dynamodb:BatchGetItem`, `BatchWriteItem`, `ConditionCheckItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
 | `dynamodb:Query` | The `sweep` index. |
 | `s3:DeleteObject` | Objects under `t/` and `a/`. |
 | `s3:ListBucket` | The bucket, for the prefixes `t/` and `a/`. |
