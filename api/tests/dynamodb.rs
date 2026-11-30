@@ -2087,6 +2087,99 @@ async fn uploads_left_to_the_sweep() {
     account.assert_named().await;
 }
 
+impl Account {
+    /// When the `UPLOAD` item that names `object` is due.
+    async fn upload_due(&self, object: &str) -> Option<u64> {
+        self.items().await.iter().find_map(|item| {
+            let upload = item.get("sk")?.as_s().ok()?.starts_with("UPLOAD#");
+            let names = item.get("object")?.as_s().ok()? == object;
+            (upload && names).then(|| number(item, "sweep_due"))?
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_asset_begun_again_another_way() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let id = Id::from([0x71; 16]);
+    let first: Upload = account.begin_asset(a, id, 10, 1).await.ok(200);
+    account.app.clock.advance(100);
+    let second: Upload = account.begin_asset(a, id, 20, 2).await.ok(200);
+    let second_key = account.upload(&second, 20, Some(digest(2)));
+
+    // The replaced upload is due once the URL issued first is dead.
+    let first_key = account.upload(&first, 10, Some(digest(1)));
+    assert_eq!(account.upload_due(&first_key).await, Some(NOW + URL_DEAD));
+    account.app.clock.advance(URL_DEAD - 101);
+    account.upload(&first, 10, Some(digest(1)));
+    account.sweep().await;
+    assert!(account.bucket.keys().contains(&first_key));
+    account.app.clock.advance(1);
+    let swept = account.sweep().await;
+    assert_eq!(swept["failed"], 0, "{swept}");
+    assert_eq!(account.bucket.keys(), [second_key]);
+    let path = format!("/v1/assets/{id}/commit");
+    account.call(a, "POST", &path, None).await.ok::<Asset>(200);
+    account.assert_named().await;
+}
+
+#[tokio::test]
+async fn an_earlier_generations_item_written_over() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let (session, id) = (Id::from([0x51; 16]), Id::from([0x71; 16]));
+    let segment: Upload = account
+        .begin_segment(a, session, plain(1, 10))
+        .await
+        .ok(200);
+    let segment_key = account.upload(&segment, 10, Some(digest(1)));
+    let asset: Upload = account.begin_asset(a, id, 10, 1).await.ok(200);
+    let asset_key = account.upload(&asset, 10, Some(digest(1)));
+    // An asset item that does not hold when its URL was issued.
+    account
+        .app
+        .db
+        .update_item()
+        .table_name(&account.app.config.table)
+        .key("pk", AttributeValue::S(account.pk()))
+        .key("sk", AttributeValue::S(format!("ASSET#{id}")))
+        .update_expression("REMOVE begun")
+        .send()
+        .await
+        .expect("the asset item is written");
+    let reset = account.call(a, "POST", "/v1/account/reset", None).await;
+    assert_eq!(reset.status, 204, "{}", reset.body);
+    account.first_machine(a).await;
+    account.app.clock.advance(100);
+
+    // Beginning them again in the new generation writes over the earlier
+    // items and makes their uploads due once the URL is dead: the one
+    // issued for the segment, and for the asset, without that time, one
+    // issued now.
+    account
+        .begin_segment(a, session, plain(1, 20))
+        .await
+        .ok::<Upload>(200);
+    account.begin_asset(a, id, 20, 2).await.ok::<Upload>(200);
+    assert_eq!(account.upload_due(&segment_key).await, Some(NOW + URL_DEAD));
+    assert_eq!(
+        account.upload_due(&asset_key).await,
+        Some(NOW + 100 + URL_DEAD)
+    );
+    account.app.clock.advance(URL_DEAD);
+    let swept = account.sweep().await;
+    assert_eq!(swept["failed"], 0, "{swept}");
+    assert!(account.bucket.keys().is_empty());
+    account.assert_named().await;
+}
+
 #[tokio::test]
 async fn removed_and_rebased_transcripts_swept() {
     let Some(account) = account(&[]).await else {
