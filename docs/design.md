@@ -736,8 +736,8 @@ The API and the issuer share one DynamoDB table with a string partition key `pk`
 | `ACCOUNT#<id>` | `PAIRING#<pairing>` | the joiner's device id, platform, Chord version, SPAKE2 messages, sealed key, the answering device, state, created. Its id can start a pairing again once this item's time has passed | a day after it closes |
 | `ACCOUNT#<id>` | `TRANSCRIPT#<session>` | the life, the first and last committed segment, bytes, last upload, removed at, a revision, an open base's start and bytes, and while it is not removed `sweep_pk = HELD#<account id>#<generation>` and `sweep_due` its last upload | |
 | `ACCOUNT#<id>` | `TRIM#<session>` | segments of the transcript's earlier lives or below its first are left to remove: `sweep_pk = SWEEP` and `sweep_due` | |
-| `ACCOUNT#<id>` | `SEG#<session>#<life>#<n>` | size, SHA-256, epoch, base, more, state, upload id, the object's key, committed | |
-| `ACCOUNT#<id>` | `ASSET#<asset>` | size, SHA-256, epoch, state, upload id, the object's key, committed | |
+| `ACCOUNT#<id>` | `SEG#<session>#<life>#<n>` | size, SHA-256, epoch, base, more, state, upload id, the object's key, `begun`, when its last URL was issued, committed | |
+| `ACCOUNT#<id>` | `ASSET#<asset>` | size, SHA-256, epoch, state, upload id, the object's key, `begun`, when its last URL was issued, committed | |
 | `ACCOUNT#<id>` | `UPLOAD#<upload>` | an upload begun: its object's key, the sort key of the item it was begun for, when its URL was last issued, `sweep_pk = SWEEP` and `sweep_due` | |
 | `ACCOUNT#<id>` | `RATE#<counter>#<hour>` | a count | after two hours |
 | `GITHUB#<hash>` | `RATE#deletes#<hour>` | the account deletions of the GitHub user | after two hours |
