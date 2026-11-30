@@ -2237,6 +2237,103 @@ async fn the_daily_visit() {
 }
 
 #[tokio::test]
+async fn a_put_that_ends_after_its_upload_was_swept() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let session = Id::from([0x51; 16]);
+    let first: Upload = account
+        .begin_segment(a, session, plain(1, 10))
+        .await
+        .ok(200);
+    let second: Upload = account
+        .begin_segment(a, session, plain(1, 20))
+        .await
+        .ok(200);
+    account.app.clock.advance(URL_DEAD);
+    let swept = account.sweep().await;
+    assert_eq!(
+        (swept["done"].clone(), swept["failed"].clone()),
+        (json!(1), json!(0)),
+        "{swept}"
+    );
+    let second_key = account.upload(&second, 20, Some(digest(1)));
+    account
+        .commit_segment(a, session, 1)
+        .await
+        .ok::<CommitResult>(200);
+
+    // A PUT through the first URL, begun before it expired, ends after the
+    // sweep deleted the upload's item. The account's daily visit finds it.
+    let late = account.upload(&first, 10, Some(digest(1)));
+    assert!(account.sort_keys("UPLOAD#").await.is_empty());
+    account.app.clock.advance(DAY);
+    let swept = account.sweep().await;
+    assert_eq!(swept["failed"], 0, "{swept}");
+    assert!(!account.bucket.keys().contains(&late), "{late}");
+    assert_eq!(account.bucket.keys(), [second_key]);
+    let meta = account.item(&account.pk(), "META").await.unwrap();
+    assert!(!meta.contains_key("orphans_after"));
+    account.assert_named().await;
+}
+
+#[tokio::test]
+async fn the_daily_search_over_several_days() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let session = Id::from([0x51; 16]);
+    for seq in 1..=3 {
+        account.segment(a, session, seq, 10).await;
+    }
+    let orphans = [
+        format!("a/{}/orphan", account.id),
+        format!("t/{}/{session}/0000000000-0000000002-orphan", account.id),
+        format!("t/{}/~orphan", account.id),
+    ];
+    for orphan in &orphans {
+        account.orphan(orphan);
+    }
+
+    // Each daily visit lists two objects, keeps where it stopped in META
+    // and is next due a day later.
+    let mut days = 0;
+    loop {
+        days += 1;
+        assert!(days <= 3, "the search never reached the end");
+        account.app.clock.advance(DAY);
+        let swept = account.sweep_items(2).await;
+        assert_eq!(
+            (
+                swept["done"].clone(),
+                swept["left"].clone(),
+                swept["failed"].clone()
+            ),
+            (json!(1), json!(0), json!(0)),
+            "{swept}"
+        );
+        let meta = account.item(&account.pk(), "META").await.unwrap();
+        assert_eq!(
+            number(&meta, "sweep_due"),
+            Some(account.app.clock.now() + DAY)
+        );
+        if !meta.contains_key("orphans_after") {
+            break;
+        }
+    }
+    assert_eq!(days, 3);
+    for orphan in &orphans {
+        assert!(!account.bucket.keys().contains(orphan), "{orphan}");
+    }
+    assert_eq!(account.bucket.keys().len(), 3);
+    account.assert_named().await;
+}
+
+#[tokio::test]
 async fn a_reset_swept() {
     let Some(account) = account(&[]).await else {
         return;

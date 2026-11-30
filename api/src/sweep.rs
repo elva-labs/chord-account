@@ -185,12 +185,15 @@ fn parse_account(text: &str) -> Result<Id> {
 }
 
 /// The daily visit to an account: the feed floor, up to `max` transcripts
-/// past the retention, and the next visit a day later once none are left.
+/// past the retention, then with what is left of `max` the next part of the
+/// search for unnamed objects, and the next visit a day later once no
+/// transcript past the retention is left.
 async fn account_due(app: &App, account: &Id, now: u64, max: usize) -> Result<Visit> {
     let Some(meta) = store::load_meta(app, account).await? else {
         return Ok(Visit::Done);
     };
     raise_floor(app, account, &meta, now).await?;
+    let mut left = max;
     if let Some(days) = meta.settings.transcript_retention_days {
         let before = now.saturating_sub(u64::from(days) * DAY);
         let mut old = Vec::new();
@@ -206,15 +209,25 @@ async fn account_due(app: &App, account: &Id, now: u64, max: usize) -> Result<Vi
         if old.len() >= max {
             return Ok(Visit::More);
         }
+        left -= old.len();
     }
+    let reached = delete_orphans(app, account, meta.orphans_after.as_deref(), left).await?;
     let mut expr = Expr::default();
     let pk = expr.name("pk");
     let due = expr.name("sweep_due");
     let next = expr.value(store::n(now + DAY));
+    let after = expr.name("orphans_after");
+    let expression = match reached {
+        Some(last) => {
+            let last = expr.value(store::s(last));
+            format!("SET {due} = {next}, {after} = {last}")
+        }
+        None => format!("SET {due} = {next} REMOVE {after}"),
+    };
     update(
         app,
         store::key(store::pk(account), META),
-        format!("SET {due} = {next}"),
+        expression,
         format!("attribute_exists({pk})"),
         expr,
     )
@@ -387,8 +400,24 @@ async fn reset(app: &App, account: &Id, marker: &Item, max: usize) -> Result<Vis
             return Ok(Visit::More);
         }
     }
-    if delete_orphans(app, account, marker, left).await? == Visit::More {
-        return Ok(Visit::More);
+    let after = marker.opt_str("orphans_after")?;
+    if let Some(last) = delete_orphans(app, account, after, left).await? {
+        let mut expr = Expr::default();
+        let name = expr.name("orphans_after");
+        let value = expr.value(store::s(last));
+        let condition = generation_attr_is(&mut expr, "gen", generation);
+        return match update(
+            app,
+            store::key(&pk, marker.str("sk")?),
+            format!("SET {name} = {value}"),
+            condition,
+            expr,
+        )
+        .await
+        {
+            Ok(()) | Err(Failed::Condition) => Ok(Visit::More),
+            Err(Failed::Other(error)) => Err(error),
+        };
     }
     let mut expr = Expr::default();
     let name = expr.name("gen");
@@ -441,14 +470,20 @@ async fn below(
     }
 }
 
-/// Deletes up to `max` of the account's objects that no segment, asset or
-/// upload item names, from where the marker's `orphans_after` left off, and
-/// moves `orphans_after` past them. An object is put only while an item
-/// names it, and its item goes only after it, so one listed and then found
-/// unnamed is left over. `Done` once the listing has nothing after it.
-async fn delete_orphans(app: &App, account: &Id, marker: &Item, max: usize) -> Result<Visit> {
-    let after = marker.opt_str("orphans_after")?.map(str::to_owned);
-    let (listed, more) = list_from(app, account, after.as_deref(), max).await?;
+/// Lists up to `max` of the account's objects after `after` and deletes
+/// those that no segment, asset or upload item names. Answers with the last
+/// key listed when the listing goes on past it, and `None` once it reaches
+/// the end. An object is put only after the item that names it is written,
+/// and an item goes only after its object, so one listed and then found
+/// unnamed was put after its item went: it is left over, and safe to delete
+/// while URLs to put objects are still in use.
+async fn delete_orphans(
+    app: &App,
+    account: &Id,
+    after: Option<&str>,
+    max: usize,
+) -> Result<Option<String>> {
+    let (mut listed, more) = list_from(app, account, after, max).await?;
     let pk = store::pk(account);
     let account_text = account.to_string();
     for page in listed.chunks(DELETE_KEYS) {
@@ -487,25 +522,7 @@ async fn delete_orphans(app: &App, account: &Id, marker: &Item, max: usize) -> R
             app.storage.delete_many(&orphans).await?;
         }
     }
-    let Some(last) = listed.last().filter(|_| more) else {
-        return Ok(Visit::Done);
-    };
-    let mut expr = Expr::default();
-    let name = expr.name("orphans_after");
-    let value = expr.value(store::s(last));
-    let condition = generation_attr_is(&mut expr, "gen", marker.num("gen")?);
-    match update(
-        app,
-        store::key(&pk, marker.str("sk")?),
-        format!("SET {name} = {value}"),
-        condition,
-        expr,
-    )
-    .await
-    {
-        Ok(()) | Err(Failed::Condition) => Ok(Visit::More),
-        Err(Failed::Other(error)) => Err(error),
-    }
+    Ok(listed.pop().filter(|_| more))
 }
 
 /// Up to `max` of the account's object keys that sort after `after`, in

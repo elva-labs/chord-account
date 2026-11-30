@@ -297,6 +297,9 @@ pub struct Meta {
     pub asset_bytes: u64,
     pub devices: u32,
     pub settings: AccountSettings,
+    /// The last object key the daily search for unnamed objects reached,
+    /// absent when the next search starts from the first.
+    pub orphans_after: Option<String>,
 }
 
 impl Meta {
@@ -337,6 +340,7 @@ impl Meta {
             asset_bytes: item.num("asset_bytes")?,
             devices: item.small("devices")?,
             settings,
+            orphans_after: item.opt_str("orphans_after")?.map(str::to_owned),
         })
     }
 
