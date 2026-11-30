@@ -9,14 +9,15 @@ use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, BillingMode, GlobalSecondaryIndex, KeySchemaElement,
     KeyType, Projection, ProjectionType, ScalarAttributeType,
 };
-use chord_account_api::storage::Memory;
-use chord_account_api::{App, Clock, Config, Storage, handle};
+use chord_account_api::storage::{Memory, Object};
+use chord_account_api::{App, Budget, Clock, Config, Storage, handle, sweep};
 use chord_account_wire::{
-    AccountKeys, AccountSettings, AnswerPairing, Bytes, Change, Changes, CreateKeys,
-    DeviceCertificate, DeviceList, ErrorBody, ErrorCode, FinishPairing, HistoryList, Id, Key,
-    Keyring, Pairing, PairingList, PairingOutcome, PairingState, Platform, PutRecord, RecordPage,
+    AccountKeys, AccountSettings, AnswerPairing, Asset, AssetList, BeginAsset, BeginSegment, Bytes,
+    Change, Changes, CommitResult, CreateKeys, DeviceCertificate, DeviceList, Download, ErrorBody,
+    ErrorCode, EvictResult, EvictTranscripts, FinishPairing, HistoryList, Id, Key, Keyring,
+    Pairing, PairingList, PairingOutcome, PairingState, Platform, PutRecord, RecordPage,
     RegisterDevice, RotateKeys, RotationStatement, SealedAccountKey, SealedKeyFor, Signature,
-    StartPairing, UpdateDevice, WriteResult,
+    StartPairing, Transcript, TranscriptPage, UpdateDevice, Upload, Usage, WriteResult,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use serde::de::DeserializeOwned;
@@ -31,6 +32,8 @@ static TABLES: AtomicU32 = AtomicU32::new(0);
 /// An account on a table of its own, with the account's signing key.
 struct Account {
     app: App,
+    /// The bucket the app's storage stands for.
+    bucket: Memory,
     id: Id,
     aspk: SigningKey,
 }
@@ -110,13 +113,15 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
         .await
         .expect("the META item is written");
 
+    let bucket = Memory::default();
     Some(Account {
         app: App {
             db,
-            storage: Storage::Memory(Memory::default()),
+            storage: Storage::Memory(bucket.clone()),
             config,
             clock: Clock::fixed(NOW),
         },
+        bucket,
         id,
         aspk: SigningKey::from_bytes(&[7; 32]),
     })
@@ -1431,4 +1436,806 @@ async fn a_pairing_at_its_edges() {
         .start_pairing(device(5), device(105))
         .await
         .error(429, ErrorCode::RateLimited);
+}
+
+const DAY: u64 = 86_400;
+
+impl Account {
+    async fn begin_segment(&self, device: Id, session: Id, segment: BeginSegment) -> Answer {
+        self.send(
+            device,
+            "POST",
+            &format!("/v1/transcripts/{session}/segments"),
+            segment,
+        )
+        .await
+    }
+
+    async fn commit_segment(&self, device: Id, session: Id, seq: u32) -> Answer {
+        let path = format!("/v1/transcripts/{session}/segments/{seq}/commit");
+        self.call(device, "POST", &path, None).await
+    }
+
+    /// Puts an object through the URL of `upload`, as a machine would, and
+    /// answers with its key.
+    fn upload(&self, upload: &Upload, size: u64, sha256: Option<[u8; 32]>) -> String {
+        let key = upload
+            .url
+            .strip_prefix("memory:put:")
+            .expect("a URL of the memory store");
+        self.bucket.put(key, Object { size, sha256 });
+        key.to_owned()
+    }
+
+    /// Begins, uploads and commits segment `seq` of `size` bytes, and
+    /// answers with the commit and the object's key.
+    async fn segment(
+        &self,
+        device: Id,
+        session: Id,
+        seq: u32,
+        size: u64,
+    ) -> (CommitResult, String) {
+        let begun: Upload = self
+            .begin_segment(device, session, plain(seq, size))
+            .await
+            .ok(200);
+        let key = self.upload(&begun, size, Some(digest(seq as u8)));
+        let committed = self.commit_segment(device, session, seq).await.ok(200);
+        (committed, key)
+    }
+
+    async fn begin_asset(&self, device: Id, id: Id, size: u64, sha: u8) -> Answer {
+        let asset = BeginAsset {
+            id,
+            size,
+            sha256: Bytes::from(digest(sha).to_vec()),
+            epoch: 1,
+        };
+        self.send(device, "POST", "/v1/assets", asset).await
+    }
+
+    async fn usage(&self, device: Id) -> Usage {
+        let account: chord_account_wire::Account = self.get(device, "/v1/account").await.ok(200);
+        account.usage
+    }
+
+    /// A whole run of the sweep.
+    async fn sweep(&self) -> Value {
+        sweep(&self.app, Budget::default()).await
+    }
+
+    /// A run of the sweep that stops after `visits` items.
+    async fn sweep_some(&self, visits: usize) -> Value {
+        let budget = Budget {
+            visits,
+            ..Budget::default()
+        };
+        sweep(&self.app, budget).await
+    }
+
+    /// The sort keys under the account that begin with `prefix`.
+    async fn sort_keys(&self, prefix: &str) -> Vec<String> {
+        let output = self
+            .app
+            .db
+            .query()
+            .table_name(&self.app.config.table)
+            .key_condition_expression("pk = :pk")
+            .expression_attribute_values(":pk", AttributeValue::S(self.pk()))
+            .consistent_read(true)
+            .send()
+            .await
+            .expect("the account is read");
+        output
+            .items
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|item| item.get("sk")?.as_s().ok().cloned())
+            .filter(|sk| sk.starts_with(prefix))
+            .collect()
+    }
+}
+
+/// A segment that is not part of a base, whose SHA-256 is that of `seq`.
+fn plain(seq: u32, size: u64) -> BeginSegment {
+    BeginSegment {
+        seq,
+        size,
+        sha256: Bytes::from(digest(seq as u8).to_vec()),
+        epoch: 1,
+        base: false,
+        more: false,
+    }
+}
+
+/// A SHA-256 to stand for an object's; the API never hashes the bytes.
+fn digest(n: u8) -> [u8; 32] {
+    [n; 32]
+}
+
+fn number(item: &HashMap<String, AttributeValue>, name: &str) -> Option<u64> {
+    item.get(name)?.as_n().ok()?.parse().ok()
+}
+
+#[tokio::test]
+async fn segments_begun_and_committed() {
+    let Some(account) = account(&[("CHORD_LIMIT_SEGMENT_BYTES", "1000")]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let session = Id::from([0x51; 16]);
+
+    account
+        .get(a, &format!("/v1/transcripts/{session}"))
+        .await
+        .error(404, ErrorCode::NotFound);
+    account
+        .begin_segment(a, session, plain(0, 10))
+        .await
+        .error(400, ErrorCode::BadRequest);
+    account
+        .begin_segment(a, session, plain(2, 10))
+        .await
+        .error(409, ErrorCode::VersionConflict);
+    account
+        .begin_segment(a, session, plain(1, 1001))
+        .await
+        .error(413, ErrorCode::TooLarge);
+    let more_without_base = BeginSegment {
+        more: true,
+        ..plain(1, 10)
+    };
+    account
+        .begin_segment(a, session, more_without_base)
+        .await
+        .error(400, ErrorCode::BadRequest);
+
+    let begun: Upload = account
+        .begin_segment(a, session, plain(1, 100))
+        .await
+        .ok(200);
+    assert_eq!(
+        begun.headers.get("content-length").map(String::as_str),
+        Some("100")
+    );
+    // Beginning it again the same way gives the same upload.
+    let again: Upload = account
+        .begin_segment(a, session, plain(1, 100))
+        .await
+        .ok(200);
+    assert_eq!(again.url, begun.url);
+
+    account
+        .commit_segment(a, session, 1)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    account.upload(&begun, 99, Some(digest(1)));
+    account
+        .commit_segment(a, session, 1)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    account.upload(&begun, 100, Some(digest(9)));
+    account
+        .commit_segment(a, session, 1)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    account.upload(&begun, 100, None);
+    account
+        .commit_segment(a, session, 1)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    let key = account.upload(&begun, 100, Some(digest(1)));
+
+    let committed: CommitResult = account.commit_segment(a, session, 1).await.ok(200);
+    assert_eq!(committed.transcript.bytes, 100);
+    assert_eq!(committed.transcript.segment_count, 1);
+    assert_eq!(committed.transcript.last_upload, NOW);
+    assert!(committed.evicted.is_empty());
+    // A second commit changes nothing and counts nothing again.
+    let twice: CommitResult = account.commit_segment(a, session, 1).await.ok(200);
+    assert_eq!(twice.transcript, committed.transcript);
+    assert_eq!(account.usage(a).await.storage_bytes, 100);
+    assert!(account.sort_keys("UPLOAD#").await.is_empty());
+
+    // A committed segment is not begun again.
+    account
+        .begin_segment(a, session, plain(1, 100))
+        .await
+        .error(409, ErrorCode::VersionConflict);
+    let transcript: Transcript = account
+        .get(a, &format!("/v1/transcripts/{session}"))
+        .await
+        .ok(200);
+    assert_eq!(transcript.segments.len(), 1);
+    assert_eq!(
+        transcript.segments[0].sha256,
+        Bytes::from(digest(1).to_vec())
+    );
+    let download: Download = account
+        .get(a, &format!("/v1/transcripts/{session}/segments/1"))
+        .await
+        .ok(200);
+    assert_eq!(download.url, format!("memory:get:{key}"));
+    account
+        .get(a, &format!("/v1/transcripts/{session}/segments/2"))
+        .await
+        .error(404, ErrorCode::NotFound);
+
+    // Segment 2 begun one way, then another: the first upload is due at
+    // once, the second a day on.
+    let first: Upload = account
+        .begin_segment(a, session, plain(2, 10))
+        .await
+        .ok(200);
+    let second: Upload = account
+        .begin_segment(a, session, plain(2, 20))
+        .await
+        .ok(200);
+    assert_ne!(first.url, second.url);
+    let mut dues = Vec::new();
+    for sk in account.sort_keys("UPLOAD#").await {
+        let item = account.item(&account.pk(), &sk).await.unwrap();
+        dues.push(number(&item, "sweep_due").unwrap());
+    }
+    dues.sort();
+    assert_eq!(dues, [NOW, NOW + DAY]);
+    // The first upload's URL no longer commits the segment.
+    account.upload(&first, 10, Some(digest(2)));
+    account
+        .commit_segment(a, session, 2)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    account.upload(&second, 20, Some(digest(2)));
+    let committed: CommitResult = account.commit_segment(a, session, 2).await.ok(200);
+    assert_eq!(committed.transcript.bytes, 120);
+    assert_eq!(committed.transcript.segment_count, 2);
+}
+
+#[tokio::test]
+async fn transcript_limits_and_counters() {
+    let Some(account) = account(&[
+        ("CHORD_LIMIT_STORAGE_BYTES", "250"),
+        ("CHORD_LIMIT_SEGMENTS_PER_HOUR", "4"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let (older, newer) = (Id::from([0x51; 16]), Id::from([0x52; 16]));
+
+    account.segment(a, older, 1, 100).await;
+    account.segment(a, older, 2, 100).await;
+    assert_eq!(account.usage(a).await.storage_bytes, 200);
+    account.app.clock.advance(60);
+    // The account goes over its limit, and the least recently uploaded
+    // other transcript makes room.
+    let (committed, _) = account.segment(a, newer, 1, 100).await;
+    assert_eq!(committed.evicted, [older]);
+    assert_eq!(account.usage(a).await.storage_bytes, 100);
+
+    // One transcript over the limit is refused.
+    let begun: Upload = account.begin_segment(a, newer, plain(2, 200)).await.ok(200);
+    account.upload(&begun, 200, Some(digest(2)));
+    account
+        .commit_segment(a, newer, 2)
+        .await
+        .error(413, ErrorCode::QuotaExceeded);
+    assert_eq!(account.usage(a).await.storage_bytes, 100);
+
+    // Each begin counts towards the hour's segments.
+    account
+        .begin_segment(a, newer, plain(2, 10))
+        .await
+        .error(429, ErrorCode::RateLimited);
+    account.app.clock.advance(3600);
+    account
+        .begin_segment(a, newer, plain(2, 10))
+        .await
+        .ok::<Upload>(200);
+
+    let page: TranscriptPage = account.get(a, "/v1/transcripts").await.ok(200);
+    assert!(page.next.is_none());
+    let listed: Vec<_> = page
+        .transcripts
+        .iter()
+        .map(|t| (t.session_id, t.bytes, t.removed_at.is_some()))
+        .collect();
+    assert_eq!(listed, [(older, 0, true), (newer, 100, false)]);
+    let changes: Changes = account.get(a, "/v1/changes?since=0").await.ok(200);
+    assert!(changes.changes.iter().any(|change| matches!(
+        change,
+        Change::Transcript { session_id, removed: true, .. } if *session_id == older
+    )));
+
+    // A removed transcript comes back with its next segment, from 1.
+    account
+        .begin_segment(a, older, plain(3, 10))
+        .await
+        .error(409, ErrorCode::VersionConflict);
+    let (revived, _) = account.segment(a, older, 1, 50).await;
+    assert_eq!(revived.transcript.bytes, 50);
+    assert_eq!(revived.transcript.removed_at, None);
+    let changes: Changes = account
+        .get(a, &format!("/v1/changes?since={}", changes.next_since))
+        .await
+        .ok(200);
+    assert!(changes.changes.iter().any(|change| matches!(
+        change,
+        Change::Transcript { session_id, removed: false, .. } if *session_id == older
+    )));
+    assert_eq!(account.usage(a).await.storage_bytes, 150);
+
+    // Eviction by age, then deletion of one.
+    let evicted: EvictResult = account
+        .send(
+            a,
+            "POST",
+            "/v1/transcripts/evict",
+            EvictTranscripts {
+                older_than: account.app.clock.now(),
+            },
+        )
+        .await
+        .ok(200);
+    assert_eq!(evicted.evicted, [newer]);
+    assert_eq!(account.usage(a).await.storage_bytes, 50);
+    let deleted = account
+        .call(a, "DELETE", &format!("/v1/transcripts/{older}"), None)
+        .await;
+    assert_eq!(deleted.status, 204, "{}", deleted.body);
+    assert_eq!(account.usage(a).await.storage_bytes, 0);
+    account
+        .call(
+            a,
+            "DELETE",
+            "/v1/transcripts/00000000000000000000000000000000",
+            None,
+        )
+        .await
+        .error(404, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn assets_and_their_limits() {
+    let Some(account) = account(&[
+        ("CHORD_LIMIT_ASSETS", "2"),
+        ("CHORD_LIMIT_ASSET_BYTES", "100"),
+        ("CHORD_LIMIT_TOTAL_ASSET_BYTES", "150"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let (one, two, three) = (
+        Id::from([0x71; 16]),
+        Id::from([0x72; 16]),
+        Id::from([0x73; 16]),
+    );
+
+    account
+        .begin_asset(a, one, 101, 1)
+        .await
+        .error(413, ErrorCode::TooLarge);
+    let begun: Upload = account.begin_asset(a, one, 100, 1).await.ok(200);
+    account
+        .call(a, "POST", &format!("/v1/assets/{one}/commit"), None)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    let first_key = account.upload(&begun, 100, Some(digest(1)));
+    let committed: Asset = account
+        .call(a, "POST", &format!("/v1/assets/{one}/commit"), None)
+        .await
+        .ok(200);
+    assert_eq!(
+        (committed.id, committed.size, committed.committed),
+        (one, 100, NOW)
+    );
+    // A second commit counts nothing again.
+    account
+        .call(a, "POST", &format!("/v1/assets/{one}/commit"), None)
+        .await
+        .ok::<Asset>(200);
+    let usage = account.usage(a).await;
+    assert_eq!((usage.assets, usage.asset_bytes), (1, 100));
+    account
+        .begin_asset(a, one, 100, 1)
+        .await
+        .error(409, ErrorCode::VersionConflict);
+
+    // Over the bytes of all assets, then a hash that does not match.
+    account
+        .begin_asset(a, two, 60, 2)
+        .await
+        .error(413, ErrorCode::QuotaExceeded);
+    let begun: Upload = account.begin_asset(a, two, 50, 2).await.ok(200);
+    account.upload(&begun, 50, Some(digest(9)));
+    account
+        .call(a, "POST", &format!("/v1/assets/{two}/commit"), None)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    let second_key = account.upload(&begun, 50, Some(digest(2)));
+    account
+        .call(a, "POST", &format!("/v1/assets/{two}/commit"), None)
+        .await
+        .ok::<Asset>(200);
+    // Over the number of assets.
+    account
+        .begin_asset(a, three, 1, 3)
+        .await
+        .error(413, ErrorCode::QuotaExceeded);
+    account
+        .call(a, "POST", &format!("/v1/assets/{three}/commit"), None)
+        .await
+        .error(404, ErrorCode::NotFound);
+
+    let list: AssetList = account.get(a, "/v1/assets").await.ok(200);
+    let ids: Vec<_> = list.assets.iter().map(|asset| asset.id).collect();
+    assert_eq!(ids, [one, two]);
+    let download: Download = account.get(a, &format!("/v1/assets/{one}")).await.ok(200);
+    assert_eq!(download.url, format!("memory:get:{first_key}"));
+
+    // A deleted asset gives back its counts at once and its object at the
+    // sweep.
+    let deleted = account
+        .call(a, "DELETE", &format!("/v1/assets/{one}"), None)
+        .await;
+    assert_eq!(deleted.status, 204, "{}", deleted.body);
+    let usage = account.usage(a).await;
+    assert_eq!((usage.assets, usage.asset_bytes), (1, 50));
+    account
+        .get(a, &format!("/v1/assets/{one}"))
+        .await
+        .error(404, ErrorCode::NotFound);
+    assert!(account.bucket.keys().contains(&first_key));
+    account.sweep().await;
+    assert_eq!(account.bucket.keys(), std::slice::from_ref(&second_key));
+    assert!(account.sort_keys("UPLOAD#").await.is_empty());
+
+    // A begun asset deleted counts nothing back.
+    let begun: Upload = account.begin_asset(a, three, 10, 3).await.ok(200);
+    let third_key = account.upload(&begun, 10, Some(digest(3)));
+    let deleted = account
+        .call(a, "DELETE", &format!("/v1/assets/{three}"), None)
+        .await;
+    assert_eq!(deleted.status, 204, "{}", deleted.body);
+    let usage = account.usage(a).await;
+    assert_eq!((usage.assets, usage.asset_bytes), (1, 50));
+    account.sweep().await;
+    assert!(!account.bucket.keys().contains(&third_key));
+    assert_eq!(account.sort_keys("ASSET#").await.len(), 1);
+}
+
+#[tokio::test]
+async fn transcripts_listed_in_pages() {
+    let Some(mut account) = account(&[]).await else {
+        return;
+    };
+    account.app.config.read_items = 2;
+    let a = device(1);
+    account.first_machine(a).await;
+    let mut sessions: Vec<Id> = (0x61..0x66).map(|n| Id::from([n; 16])).collect();
+    for session in &sessions {
+        account.segment(a, *session, 1, 10).await;
+    }
+    // In the order of their sort keys, which hold the ids as text.
+    sessions.sort_by_key(Id::to_string);
+
+    let mut listed = Vec::new();
+    let mut path = "/v1/transcripts".to_owned();
+    let mut pages = 0;
+    loop {
+        let page: TranscriptPage = account.get(a, &path).await.ok(200);
+        pages += 1;
+        listed.extend(page.transcripts.iter().map(|t| t.session_id));
+        match page.next {
+            Some(next) => path = format!("/v1/transcripts?after={next}"),
+            None => break,
+        }
+    }
+    assert_eq!(listed, sessions);
+    assert!(pages >= 3, "{pages} pages");
+    account
+        .get(a, "/v1/transcripts?after=!!!")
+        .await
+        .error(400, ErrorCode::BadRequest);
+}
+
+#[tokio::test]
+async fn uploads_left_to_the_sweep() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let (stale, replaced) = (Id::from([0x51; 16]), Id::from([0x52; 16]));
+
+    // An upload begun and never committed.
+    let begun: Upload = account.begin_segment(a, stale, plain(1, 10)).await.ok(200);
+    let stale_key = account.upload(&begun, 10, Some(digest(1)));
+    // An upload begun again another way.
+    let first: Upload = account
+        .begin_segment(a, replaced, plain(1, 10))
+        .await
+        .ok(200);
+    let first_key = account.upload(&first, 10, Some(digest(1)));
+    let second: Upload = account
+        .begin_segment(a, replaced, plain(1, 20))
+        .await
+        .ok(200);
+    let second_key = account.upload(&second, 20, Some(digest(1)));
+
+    // Only the replaced upload is due.
+    account.sweep().await;
+    let mut keys = account.bucket.keys();
+    keys.sort();
+    let mut expected = vec![stale_key.clone(), second_key.clone()];
+    expected.sort();
+    assert_eq!(keys, expected);
+    assert!(!keys.contains(&first_key));
+    let committed: CommitResult = account.commit_segment(a, replaced, 1).await.ok(200);
+    assert_eq!(committed.transcript.bytes, 20);
+
+    // A day on, the stale upload goes with its segment.
+    account.app.clock.advance(DAY + 1);
+    let swept = account.sweep().await;
+    assert_eq!(swept["failed"], 0, "{swept}");
+    assert_eq!(account.bucket.keys(), [second_key]);
+    assert!(account.sort_keys("UPLOAD#").await.is_empty());
+    assert_eq!(
+        account.sort_keys(&format!("SEG#{stale}")).await,
+        Vec::<String>::new()
+    );
+    account
+        .commit_segment(a, stale, 1)
+        .await
+        .error(409, ErrorCode::VersionConflict);
+    account.segment(a, stale, 1, 10).await;
+}
+
+#[tokio::test]
+async fn removed_and_rebased_transcripts_swept() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let (removed, rebased) = (Id::from([0x51; 16]), Id::from([0x52; 16]));
+
+    account.segment(a, removed, 1, 100).await;
+    account.segment(a, removed, 2, 100).await;
+    let deleted = account
+        .call(a, "DELETE", &format!("/v1/transcripts/{removed}"), None)
+        .await;
+    assert_eq!(deleted.status, 204, "{}", deleted.body);
+    let transcript: Transcript = account
+        .get(a, &format!("/v1/transcripts/{removed}"))
+        .await
+        .ok(200);
+    assert_eq!(transcript.removed_at, Some(NOW));
+    assert!(transcript.segments.is_empty());
+    assert_eq!(account.usage(a).await.storage_bytes, 0);
+    assert_eq!(account.bucket.keys().len(), 2);
+
+    // A base of two segments replaces the two before it.
+    account.segment(a, rebased, 1, 10).await;
+    account.segment(a, rebased, 2, 10).await;
+    let base = |seq, size, more| BeginSegment {
+        base: true,
+        more,
+        ..plain(seq, size)
+    };
+    let begun: Upload = account
+        .begin_segment(a, rebased, base(3, 30, true))
+        .await
+        .ok(200);
+    account.upload(&begun, 30, Some(digest(3)));
+    let open: CommitResult = account.commit_segment(a, rebased, 3).await.ok(200);
+    assert_eq!(open.transcript.bytes, 50);
+    let begun: Upload = account
+        .begin_segment(a, rebased, base(4, 40, false))
+        .await
+        .ok(200);
+    account.upload(&begun, 40, Some(digest(4)));
+    let closed: CommitResult = account.commit_segment(a, rebased, 4).await.ok(200);
+    assert_eq!(closed.transcript.bytes, 70);
+    assert_eq!(closed.transcript.segment_count, 2);
+    assert_eq!(account.usage(a).await.storage_bytes, 70);
+    assert_eq!(account.bucket.keys().len(), 6);
+
+    let swept = account.sweep().await;
+    assert_eq!(swept["failed"], 0, "{swept}");
+    assert!(
+        account
+            .sort_keys(&format!("SEG#{removed}"))
+            .await
+            .is_empty()
+    );
+    assert_eq!(account.sort_keys(&format!("SEG#{rebased}")).await.len(), 2);
+    assert_eq!(account.bucket.keys().len(), 2);
+    for session in [removed, rebased] {
+        let item = account
+            .item(&account.pk(), &format!("TRANSCRIPT#{session}"))
+            .await
+            .unwrap();
+        assert!(!item.contains_key("sweep_due"), "{session}");
+    }
+    let transcript: Transcript = account
+        .get(a, &format!("/v1/transcripts/{rebased}"))
+        .await
+        .ok(200);
+    let seqs: Vec<_> = transcript.segments.iter().map(|s| s.seq).collect();
+    assert_eq!(seqs, [3, 4]);
+    account
+        .get(a, &format!("/v1/transcripts/{rebased}/segments/2"))
+        .await
+        .error(404, ErrorCode::NotFound);
+    // A run with nothing due does nothing.
+    let swept = account.sweep().await;
+    assert_eq!(swept["visited"], 0, "{swept}");
+}
+
+#[tokio::test]
+async fn the_daily_visit() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let settings = AccountSettings {
+        transcript_retention_days: Some(1),
+    };
+    account
+        .send(a, "PUT", "/v1/account/settings", settings)
+        .await
+        .ok::<AccountSettings>(200);
+    let session = Id::from([0x51; 16]);
+    account.segment(a, session, 1, 100).await;
+    account
+        .put_record(a, "x", 0, b"one".to_vec())
+        .await
+        .ok::<WriteResult>(200);
+    account
+        .call(a, "DELETE", "/v1/records/note/x?if_version=1", None)
+        .await
+        .ok::<WriteResult>(200);
+
+    // Two days on, the transcript is past its retention.
+    account.app.clock.advance(2 * DAY);
+    let swept = account.sweep().await;
+    assert_eq!(swept["failed"], 0, "{swept}");
+    let now = account.app.clock.now();
+    let meta = account.item(&account.pk(), "META").await.unwrap();
+    assert_eq!(number(&meta, "sweep_due"), Some(now + DAY));
+    let transcript: Transcript = account
+        .get(a, &format!("/v1/transcripts/{session}"))
+        .await
+        .ok(200);
+    assert_eq!(transcript.removed_at, Some(now));
+    let usage = account.usage(a).await;
+    assert_eq!((usage.storage_bytes, usage.records), (0, 1));
+    assert!(account.item(&account.pk(), "REC#note#x").await.is_some());
+
+    // Past the tombstone's age and the feed's, the record goes with its
+    // count and the floor passes every feed item.
+    account.app.clock.advance(91 * DAY);
+    let swept = account.sweep().await;
+    assert_eq!(swept["failed"], 0, "{swept}");
+    assert!(account.item(&account.pk(), "REC#note#x").await.is_none());
+    assert_eq!(account.usage(a).await.records, 0);
+    let meta = account.item(&account.pk(), "META").await.unwrap();
+    assert_eq!(
+        number(&meta, "feed_floor"),
+        number(&meta, "feed").map(|feed| feed + 1)
+    );
+    assert!(account.bucket.keys().is_empty());
+}
+
+#[tokio::test]
+async fn a_reset_swept() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let (session, asset) = (Id::from([0x51; 16]), Id::from([0x71; 16]));
+    let (_, segment_key) = account.segment(a, session, 1, 100).await;
+    account.segment(a, session, 2, 100).await;
+    let begun: Upload = account.begin_asset(a, asset, 10, 1).await.ok(200);
+    account.upload(&begun, 10, Some(digest(1)));
+    account
+        .call(a, "POST", &format!("/v1/assets/{asset}/commit"), None)
+        .await
+        .ok::<Asset>(200);
+    account
+        .put_record(a, "x", 0, b"one".to_vec())
+        .await
+        .ok::<WriteResult>(200);
+    account
+        .put_record(a, "y", 0, b"two".to_vec())
+        .await
+        .ok::<WriteResult>(200);
+    account
+        .call(a, "DELETE", "/v1/records/note/y?if_version=1", None)
+        .await
+        .ok::<WriteResult>(200);
+    // An object no item names, as a put after its item went leaves.
+    let orphan = format!("t/{}/{}/0000000009-orphan", account.id, session);
+    account.bucket.put(
+        &orphan,
+        Object {
+            size: 1,
+            sha256: None,
+        },
+    );
+    assert_eq!(account.bucket.keys().len(), 4);
+
+    let reset = account.call(a, "POST", "/v1/account/reset", None).await;
+    assert_eq!(reset.status, 204, "{}", reset.body);
+    // A run that stopped after deleting one of the objects.
+    account.app.storage.delete(&segment_key).await.unwrap();
+
+    let swept = account.sweep().await;
+    assert_eq!(swept["failed"], 0, "{swept}");
+    assert!(account.bucket.keys().is_empty());
+    for prefix in ["REC#", "SEG#", "TRANSCRIPT#", "ASSET#", "UPLOAD#", "RESET#"] {
+        assert!(account.sort_keys(prefix).await.is_empty(), "{prefix}");
+    }
+    account.first_machine(a).await;
+    let usage = account.usage(a).await;
+    assert_eq!(
+        (usage.records, usage.storage_bytes, usage.assets),
+        (0, 0, 0)
+    );
+    // The account holds what is written after the reset.
+    account.segment(a, session, 1, 10).await;
+    let swept = account.sweep().await;
+    assert_eq!(swept["visited"], 0, "{swept}");
+    assert_eq!(account.bucket.keys().len(), 1);
+}
+
+#[tokio::test]
+async fn a_deleted_account_swept() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let session = Id::from([0x51; 16]);
+    account.segment(a, session, 1, 100).await;
+    let begun: Upload = account
+        .begin_asset(a, Id::from([0x71; 16]), 10, 1)
+        .await
+        .ok(200);
+    account.upload(&begun, 10, Some(digest(1)));
+    account
+        .put_record(a, "x", 0, b"one".to_vec())
+        .await
+        .ok::<WriteResult>(200);
+    let deleted = account.call(a, "DELETE", "/v1/account", None).await;
+    assert_eq!(deleted.status, 204, "{}", deleted.body);
+
+    // The first visit deletes what the account held, and the PURGE item
+    // stays until a visit finds nothing.
+    let swept = account.sweep_some(1).await;
+    assert_eq!(
+        (swept["visited"].clone(), swept["left"].clone()),
+        (json!(1), json!(1)),
+        "{swept}"
+    );
+    assert!(account.bucket.keys().is_empty());
+    assert!(account.sort_keys("").await.is_empty());
+    let purge_pk = format!("PURGE#{}", account.id);
+    assert!(account.item(&purge_pk, "PURGE").await.is_some());
+
+    let swept = account.sweep().await;
+    assert_eq!(swept["done"], 1, "{swept}");
+    assert!(account.item(&purge_pk, "PURGE").await.is_none());
+    let swept = account.sweep().await;
+    assert_eq!(swept["visited"], 0, "{swept}");
 }
