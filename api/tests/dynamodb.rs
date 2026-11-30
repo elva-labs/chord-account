@@ -2679,38 +2679,62 @@ async fn retention_over_several_visits() {
 
 #[tokio::test]
 async fn deletions_limited_per_github_user() {
-    let Some(account) = account(&[]).await else {
+    let Some(account) = account(&[
+        ("CHORD_LIMIT_DELETIONS_PER_HOUR", "1"),
+        ("CHORD_LIMIT_RESETS_PER_HOUR", "9"),
+    ])
+    .await
+    else {
         return;
     };
     let a = device(1);
     account.first_machine(a).await;
-    let meta = account.item(&account.pk(), "META").await.unwrap();
-    // Each sign-in after a deletion makes a new account for the same
-    // GitHub user, which the META item put back stands for.
-    let again = || async {
+    // The account the next sign-in of the same GitHub user creates: its
+    // META, a registered device and the link, under a new account id.
+    let other = Id::from([0xB0; 16]);
+    let other_pk = format!("ACCOUNT#{other}");
+    let mut items = Vec::new();
+    for sk in ["META".to_owned(), format!("DEVICE#{a}")] {
+        let mut item = account.item(&account.pk(), &sk).await.unwrap();
+        item.insert("pk".into(), AttributeValue::S(other_pk.clone()));
+        items.push(item);
+    }
+    let link = HashMap::from([
+        ("pk".to_owned(), AttributeValue::S("GITHUB#hash".into())),
+        ("sk".to_owned(), AttributeValue::S("LINK".into())),
+        (
+            "account_id".to_owned(),
+            AttributeValue::S(other.to_string()),
+        ),
+        ("created".to_owned(), AttributeValue::N(NOW.to_string())),
+    ]);
+    items.push(link);
+    let delete = |id: Id| {
+        let mut event = account.event(a, "DELETE", "/v1/account", None);
+        let claims = &mut event["requestContext"]["authorizer"]["jwt"]["claims"];
+        claims["sub"] = json!(id.to_string());
+        claims["auth_time"] = json!(account.app.clock.now().to_string());
+        account.answer(event)
+    };
+
+    assert_eq!(delete(account.id).await.status, 204);
+    for item in items {
         account
             .app
             .db
             .put_item()
             .table_name(&account.app.config.table)
-            .set_item(Some(meta.clone()))
+            .set_item(Some(item))
             .send()
             .await
-            .expect("the META item is written");
-    };
-    let delete = || async {
-        let fresh = account.app.clock.now();
-        account
-            .call_signed_in(a, fresh, "DELETE", "/v1/account")
-            .await
-    };
-    assert_eq!(delete().await.status, 204);
-    again().await;
-    assert_eq!(delete().await.status, 204);
-    again().await;
-    delete().await.error(429, ErrorCode::RateLimited);
+            .expect("the item is written");
+    }
+    // The second deletion of the hour is the GitHub user's, not the new
+    // account's first, and is held to the deletion limit and not the
+    // reset limit.
+    delete(other).await.error(429, ErrorCode::RateLimited);
     account.app.clock.advance(3_600);
-    assert_eq!(delete().await.status, 204);
+    assert_eq!(delete(other).await.status, 204);
 }
 
 /// Runs a step once, as the first transaction with a condition check is
