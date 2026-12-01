@@ -27,13 +27,15 @@ Its trust policy lets only this repository's `prod` environment assume it:
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:elva-labs/chord-account:environment:prod"
+          "token.actions.githubusercontent.com:sub": "repo:elva-labs@<owner id>/chord-account@<repository id>:environment:prod"
         }
       }
     }
   ]
 }
 ```
+
+The subject carries the owner's and the repository's numeric ids, because GitHub issues tokens with an immutable subject for a repository created after 15 July 2026; a policy that names them without ids matches nothing, and the role cannot be assumed. `gh api repos/elva-labs/chord-account/actions/oidc/customization/sub` gives the prefix as GitHub sends it, to which `:environment:prod` is added.
 
 To deploy, it needs only to assume the roles the CDK bootstrap creates, and to store the GitHub App's client secret:
 
