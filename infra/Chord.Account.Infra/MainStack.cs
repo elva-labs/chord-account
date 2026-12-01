@@ -89,15 +89,14 @@ internal sealed class MainStack : Stack
         var web = new Web(this, "Web", new WebProps(
             settings.Domain, settings.Zone(this), edge, issuerHttp, syncHttp, originSecret));
 
-        // Ordering only: the authorizer follows the domain its issuer answers at. It fetches the issuer's signing
-        // keys when it authorizes a request.
+        // API Gateway reads the issuer's discovery document and key set at the domain when it creates or updates the
+        // authorizer, and refuses the authorizer when they do not answer. The authorizer waits for the check that
+        // they do, which itself follows the distribution and the records.
+        var ready = new IssuerReady(this, "IssuerReady", issuerUrl, web.Distribution, web.Serving);
+        ready.Check.Node.AddDependency(issuerHttp);
         foreach (var authorizer in syncHttp.Node.FindAll().OfType<CfnAuthorizer>())
         {
-            authorizer.Node.AddDependency(issuerHttp);
-            foreach (var part in web.Serving)
-            {
-                authorizer.Node.AddDependency(part);
-            }
+            authorizer.Node.AddDependency(ready.Check);
         }
     }
 

@@ -272,6 +272,22 @@ internal static partial class Checks
                 && authorizer["JwtConfiguration"]!["Audience"]!.ToJsonString() == $"""["{MainStack.Audience}"]""",
             "the authorizer takes the issuer's tokens for this API");
 
+        // A dependency orders creation and nothing more: the distribution and the records can exist before the
+        // domain answers. The check waits until the issuer answers there, and the authorizer waits for the check.
+        var (authorizerId, _) = main.OfType("AWS::ApiGatewayV2::Authorizer").Single();
+        var ready = main.OfType("Custom::IssuerReady").ToList();
+        Require(
+            ready.Count == 1
+                && Text(ready[0].Resource["Properties"]!["Issuer"]) == issuer
+                && Render(ready[0].Resource["Properties"]!["Distribution"]) == "WebDistribution",
+            "one check waits for the issuer at its domain and asks again when the distribution changes");
+        Require(DependsOn(main, authorizerId).Contains(Short(ready[0].Id)),
+            "the authorizer is created once the issuer answers at its domain");
+        Require(
+            new[] { "WebDistribution", "WebAddress", "WebAddress6", "IssuerHttpApiStage" }
+                .All(DependsOn(main, ready[0].Id).Contains),
+            "the check follows the distribution, the records and the issuer's API");
+
         var routes = main.OfType("AWS::ApiGatewayV2::Route").Select(route => route.Resource["Properties"]!).ToList();
         var sync = routes.Where(route => Render(route["ApiId"]) == "SyncHttpApi").ToList();
         Require(
@@ -431,6 +447,10 @@ internal static partial class Checks
 
     private static IEnumerable<JsonNode> Statements(JsonNode properties) =>
         properties["PolicyDocument"]!["Statement"]!.AsArray().Select(statement => statement!);
+
+    /// <summary>The logical IDs, without CDK's hash, that a resource names in its <c>DependsOn</c>.</summary>
+    private static string[] DependsOn(Template template, string logicalId) =>
+        Many(template.Resources[logicalId]!["DependsOn"]).OfType<JsonNode>().Select(id => Short(Text(id))).ToArray();
 
     private static IEnumerable<JsonNode?> Many(JsonNode? node) => node is JsonArray many ? many : new[] { node };
 

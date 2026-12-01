@@ -123,8 +123,11 @@ internal sealed class Web : Construct
             RecordName = $"{props.Domain}.",
             Target = target,
         });
+        Distribution = distribution;
         Serving = new IConstruct[] { distribution, a, aaaa };
     }
+
+    public Distribution Distribution { get; }
 
     /// <summary>What has to exist for the domain to answer.</summary>
     public IConstruct[] Serving { get; }

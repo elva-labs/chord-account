@@ -864,6 +864,8 @@ CloudFront sends a secret header to both HTTP APIs, and the functions behind the
 
 A request reaches the issuer at its HTTP API's own host, because CloudFront sends API Gateway's host rather than the viewer's. The issuer therefore builds every absolute address it gives out, the ones in its discovery document among them, from its configured URL and never from the host a request arrived at.
 
+API Gateway reads the issuer's discovery document and key set at the domain when it creates or updates the JWT authorizer, and refuses the authorizer when they do not answer. A stack dependency orders creation but does not wait for a new distribution or new records to answer, so the main stack holds a custom resource that waits, after the distribution and the records, until the issuer answers at the domain: the discovery document names the issuer, its key set is under the issuer's URL, and the key set holds a key. It waits up to 12 minutes, and fails at once when the document names an address elsewhere. The authorizer depends on it.
+
 Nothing is deployed from a laptop. The Deploy workflow builds the API and the issuer and deploys both stacks from `main` once the repository's variables are set; the [deploy notes](deploy.md) list them and what the AWS account needs.
 
 ## Threats
