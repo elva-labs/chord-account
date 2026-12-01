@@ -98,6 +98,8 @@ Sign-in uses a GitHub App with no permissions. Its callback URL is `https://<dom
 
 A deployment that is to serve needs an issuer that serves its discovery document and signing keys and that refuses a request without the origin secret. API Gateway reads both at the domain when it creates the sync API's authorizer, so the main stack waits until they answer there before creating it; the design's deployment section describes the wait. The authorizer also fetches the signing keys when it authorizes a request and caches them for up to two hours.
 
+When the main stack's first creation fails, CloudFormation rolls it back and deletes what it made, but for what outlives the stack, below. Those resources have names CloudFormation generated, so they do not stop the next creation. While nobody has signed in they hold nothing that needs keeping, and can be deleted.
+
 Every later push to `main` that passes CI deploys.
 
 ## Changing the domain

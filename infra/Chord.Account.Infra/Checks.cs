@@ -142,6 +142,13 @@ internal static partial class Checks
                 $"{id} refuses plain HTTP");
         }
 
+        // The pages bucket is deleted with the stack, which needs it empty.
+        Require(
+            Text(main.Named("WebPages")["DeletionPolicy"]) == "Delete"
+                && DependsOn(main, main.OfType("Custom::CDKBucketDeployment").Single().Id)
+                    .Contains("WebPagesAutoDeleteObjectsCustomResource"),
+            "the pages bucket is filled only once the resource that empties it exists");
+
         var rule = main.Named("StorageBucket")["Properties"]!["LifecycleConfiguration"]!["Rules"]!.AsArray().Single()!;
         var transition = rule["Transitions"]!.AsArray().Single()!;
         Require(
