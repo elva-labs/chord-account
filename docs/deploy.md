@@ -59,7 +59,7 @@ Bootstrapping creates IAM roles, an S3 bucket and an ECR repository, which this 
 
 ## What the repository needs
 
-An environment named `prod`, limited to the `main` branch under its deployment branch rules. Add a required reviewer to it. The workflow deploys with `--require-approval never`, so CDK applies changes to IAM policies and security groups without asking, and the reviewer on the environment is the only person who sees a deploy before it happens.
+An environment named `prod`, limited to the `main` branch under its deployment branch rules. It has no required reviewer. The workflow deploys with `--require-approval never`, so CDK applies changes to IAM policies and security groups without asking, and nobody sees a deploy before it happens: what stands between a change and production is CI passing on `main`, and the checks the CDK app runs on its own templates at synthesis, which fail the deploy when a template is not what they require.
 
 Repository variables, set under Settings, Secrets and variables, Actions, on the Variables tab. They are repository variables rather than `prod` environment variables because the workflow reads them to decide whether to run at all, before any job has an environment.
 
