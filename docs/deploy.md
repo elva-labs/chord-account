@@ -27,13 +27,15 @@ Its trust policy lets only this repository's `prod` environment assume it:
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:elva-labs/chord-account:environment:prod"
+          "token.actions.githubusercontent.com:sub": "repo:elva-labs@<owner id>/chord-account@<repository id>:environment:prod"
         }
       }
     }
   ]
 }
 ```
+
+The subject carries the owner's and the repository's numeric ids, because GitHub issues tokens with an immutable subject for a repository created after 15 July 2026; a policy that names them without ids matches nothing, and the role cannot be assumed. `gh api repos/elva-labs/chord-account/actions/oidc/customization/sub` gives the prefix as GitHub sends it, to which `:environment:prod` is added.
 
 To deploy, it needs only to assume the roles the CDK bootstrap creates, and to store the GitHub App's client secret:
 
@@ -59,7 +61,7 @@ Bootstrapping creates IAM roles, an S3 bucket and an ECR repository, which this 
 
 ## What the repository needs
 
-An environment named `prod`, limited to the `main` branch under its deployment branch rules. Add a required reviewer to it. The workflow deploys with `--require-approval never`, so CDK applies changes to IAM policies and security groups without asking, and the reviewer on the environment is the only person who sees a deploy before it happens.
+An environment named `prod`, limited to the `main` branch under its deployment branch rules. It has no required reviewer. The workflow deploys with `--require-approval never`, so CDK applies changes to IAM policies and security groups without asking, and nobody sees a deploy before it happens: what stands between a change and production is CI passing on `main`, and the checks the CDK app runs on its own templates at synthesis, which fail the deploy when a template is not what they require.
 
 Repository variables, set under Settings, Secrets and variables, Actions, on the Variables tab. They are repository variables rather than `prod` environment variables because the workflow reads them to decide whether to run at all, before any job has an environment.
 
