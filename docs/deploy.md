@@ -136,7 +136,7 @@ The functions take their settings from environment variables. The issuer and the
 
 | Variable | Holds |
 | --- | --- |
-| `CHORD_ISSUER` | The issuer's URL, `https://<domain>/` with the trailing slash. It is the `iss` claim as the authorizer compares it. |
+| `CHORD_ISSUER` | The issuer's URL, `https://<domain>/` with the trailing slash. It is the `iss` claim as the authorizer compares it, and every address the issuer gives out is built on it. |
 | `CHORD_ORIGIN_SECRET` | The expected value of `x-chord-origin-secret`. |
 | `CHORD_ACCOUNT_TABLE` | The account table's name. |
 | `CHORD_OPENIDDICT_TABLE` | The OpenIddict table's name. |

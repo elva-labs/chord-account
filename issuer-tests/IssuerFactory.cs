@@ -19,6 +19,9 @@ public sealed class IssuerFactory : WebApplicationFactory<Program>, IAsyncLifeti
 {
     public const string Issuer = "https://localhost/";
     public const string Origin = "https://localhost";
+
+    /// <summary>The HTTP API's own address, the host a request has when it reaches the issuer through CloudFront.</summary>
+    public const string ApiGatewayAddress = "https://5esjjjk3n9.execute-api.eu-north-1.amazonaws.com/";
     public const string OriginSecretValue = "test-origin-secret";
     public const string GitHubClientId = "Iv23-test-client";
     public const string GitHubClientSecret = "test-client-secret";
@@ -90,16 +93,25 @@ public sealed class IssuerFactory : WebApplicationFactory<Program>, IAsyncLifeti
         DynamoDb.Dispose();
     }
 
-    /// <summary>A browser: cookies kept, redirects not followed, and every request carrying the origin secret as CloudFront sends it.</summary>
+    /// <summary>
+    /// A browser: cookies kept, redirects not followed, and every request arriving as it does in AWS. CloudFront
+    /// sends it to the HTTP API's own host with the origin secret, the viewer's headers but not its host, and the
+    /// headers CloudFront and API Gateway add.
+    /// </summary>
     public HttpClient Browser(bool handleCookies = true)
     {
         var client = CreateClient(new WebApplicationFactoryClientOptions
         {
-            BaseAddress = new Uri(Issuer),
+            BaseAddress = new Uri(ApiGatewayAddress),
             AllowAutoRedirect = false,
             HandleCookies = handleCookies,
         });
         client.DefaultRequestHeaders.Add(OriginSecret.HeaderName, OriginSecretValue);
+        client.DefaultRequestHeaders.Add("Via", "2.0 0123456789abcdef0123456789abcdef.cloudfront.net (CloudFront)");
+        client.DefaultRequestHeaders.Add("X-Amz-Cf-Id", "q0aYvRJ6Yzv2N9cYxNUhpw1Jt0JZp2xH0Vd1oQ0b3s9m2V5l3nKqWA==");
+        client.DefaultRequestHeaders.Add("X-Forwarded-For", "203.0.113.7, 130.176.0.1");
+        client.DefaultRequestHeaders.Add("X-Forwarded-Proto", "https");
+        client.DefaultRequestHeaders.Add("X-Forwarded-Port", "443");
         return client;
     }
 

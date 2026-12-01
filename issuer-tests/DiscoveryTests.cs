@@ -31,6 +31,18 @@ public sealed class DiscoveryTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Every_address_in_discovery_is_under_the_issuer()
+    {
+        using var client = _factory.Browser(handleCookies: false);
+
+        using var json = JsonDocument.Parse(await client.GetStringAsync("/.well-known/openid-configuration", Cancel));
+        var addresses = Strings(json.RootElement).Where(value => value.Contains("://", StringComparison.Ordinal)).ToList();
+
+        Assert.Contains(IssuerFactory.Issuer + ".well-known/jwks", addresses);
+        Assert.All(addresses, address => Assert.StartsWith(IssuerFactory.Issuer, address, StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Discovery_lists_only_the_code_flow_and_its_endpoints()
     {
         using var client = _factory.Browser(handleCookies: false);
@@ -58,6 +70,14 @@ public sealed class DiscoveryTests : IAsyncLifetime
         Assert.Equal("RS256", key.GetProperty("alg").GetString());
         Assert.False(key.TryGetProperty("d", out _));
     }
+
+    private static IEnumerable<string> Strings(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.String => [element.GetString()!],
+        JsonValueKind.Array => element.EnumerateArray().SelectMany(Strings),
+        JsonValueKind.Object => element.EnumerateObject().SelectMany(property => Strings(property.Value)),
+        _ => [],
+    };
 
     [Fact]
     public async Task Sign_in_waits_for_the_client_secret()

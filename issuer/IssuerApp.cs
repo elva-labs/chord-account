@@ -16,6 +16,18 @@ public static class IssuerApp
     public static void Configure(WebApplication app)
     {
         _ = app.UseMiddleware<OriginSecret>();
+
+        // A request reaches the issuer at its HTTP API's own host, which answers only a request that carries the
+        // origin secret. Every address built from the request, such as those OpenIddict writes into discovery, is
+        // built on the issuer's URL instead.
+        var issuer = app.Services.GetRequiredService<IssuerSettings>().Issuer;
+        _ = app.Use((context, next) =>
+        {
+            context.Request.Scheme = issuer.Scheme;
+            context.Request.Host = new HostString(issuer.Authority);
+            return next(context);
+        });
+
         _ = app.UseAuthentication();
         _ = app.MapGet(HealthPath, () => TypedResults.Json(new HealthResponse("ok"), IssuerJsonContext.Default.HealthResponse));
         SignInEndpoints.Map(app);
