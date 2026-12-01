@@ -88,4 +88,30 @@ jobs:
         run: |
           mkdir -p ../out/api ../out/issuer
           touch ../out/api/bootstrap ../out/issuer/bootstrap
-      - run: npx cdk synth --ci -c domain=account.example.com -c hostedZone=example.com -c githubClientId=Iv1.example
+      - name: Synthesise without an account
+        run: |
+          for reserve in false true; do
+            npx cdk synth --ci -c domain=account.example.com -c hostedZone=example.com -c githubClientId=Iv1.example \
+              -c reserveConcurrency=$reserve
+          done
+      # A deploy synthesises with the account and region the CDK CLI resolves, which changes how the templates render
+      # the account, the partition and the asset bucket. The hosted zone lookup's answer is given in the context file
+      # the CLI would have cached, so that no credentials are needed.
+      - name: Synthesise with an account
+        env:
+          CDK_DEFAULT_ACCOUNT: "123456789012"
+          CDK_DEFAULT_REGION: eu-north-1
+        run: |
+          cat > cdk.context.json <<EOF
+          {
+            "hosted-zone:account=$CDK_DEFAULT_ACCOUNT:domainName=example.com:region=us-east-1":
+              {"Id": "/hostedzone/Z0000000000000EXAMPLE", "Name": "example.com."},
+            "hosted-zone:account=$CDK_DEFAULT_ACCOUNT:domainName=example.com:region=eu-north-1":
+              {"Id": "/hostedzone/Z0000000000000EXAMPLE", "Name": "example.com."}
+          }
+          EOF
+          for reserve in false true; do
+            npx cdk synth --ci -c domain=account.example.com -c hostedZone=example.com -c githubClientId=Iv1.example \
+              -c reserveConcurrency=$reserve
+          done
+          ! grep -rq DUMMY cdk.out
