@@ -58,7 +58,7 @@ internal static partial class Checks
         Tables(main);
         Buckets(main);
         Keys(main);
-        Functions(main);
+        Functions(main, settings);
         Apis(main, $"https://{settings.Domain}/");
         Distribution(main);
         Records(main, $"{settings.Domain}.");
@@ -185,22 +185,23 @@ internal static partial class Checks
         }
     }
 
-    private static void Functions(Template main)
+    private static void Functions(Template main, Settings settings)
     {
         var expected = new[]
         {
-            ("Issuer", IssuerGrants, 29), ("Api", ApiGrants, 29), ("Sweeper", SweeperGrants, 300),
+            ("Issuer", IssuerGrants, 29, 20), ("Api", ApiGrants, 29, 50), ("Sweeper", SweeperGrants, 300, 1),
         };
         Require(main.Resources.Count(resource => Short(resource.Key).EndsWith("Function", StringComparison.Ordinal)
             && Text(resource.Value!["Type"]) == "AWS::Lambda::Function") == expected.Length, "there are three functions");
-        foreach (var (name, grants, timeout) in expected)
+        foreach (var (name, grants, timeout, reserved) in expected)
         {
             var function = main.Named($"{name}Function")["Properties"]!;
             Require(
                 Text(function["Runtime"]) == "provided.al2023"
                     && function["Architectures"]!.ToJsonString() == """["arm64"]"""
-                    && function["ReservedConcurrentExecutions"]!.GetValue<int>() > 0,
-                $"{name} runs on provided.al2023 and arm64 with reserved concurrency");
+                    && function["ReservedConcurrentExecutions"]?.GetValue<int>() == settings.Reserved(reserved),
+                $"{name} runs on provided.al2023 and arm64 "
+                    + (settings.ReserveConcurrency ? $"with {reserved} reserved" : "with no reserved concurrency"));
             Require(function["Timeout"]!.GetValue<int>() == timeout, $"{name} times out after {timeout} seconds");
 
             var role = main.Named($"{name}Role")["Properties"]!;

@@ -60,5 +60,5 @@ internal sealed record ServiceFunctionProps(
     string CodePath,
     int MemorySize,
     Duration Timeout,
-    int ReservedConcurrency,
+    int? ReservedConcurrency,
     Dictionary<string, string> Environment);
