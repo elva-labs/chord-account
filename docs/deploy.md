@@ -86,7 +86,7 @@ With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent exec
 
 ## The GitHub App
 
-Sign-in uses a GitHub App with no permissions. Its callback URL is `https://<domain>/auth/github/callback`, it requests no user permissions, it has no webhook, "Request user authorization (OAuth) during installation" is off, and "Expire user authorization tokens" is on, so a GitHub token the issuer fails to revoke expires after eight hours. Its client id goes in `GH_APP_CLIENT_ID`, and a client secret generated for it goes in `GH_APP_CLIENT_SECRET`.
+Sign-in uses a GitHub App with no permissions. Its callback URL is `https://<domain>/auth/github/callback`, it requests no user permissions, it has no webhook, "Request user authorization (OAuth) during installation" is off, and "Expire user authorization tokens" is on, so a GitHub token the issuer fails to revoke expires after eight hours. The App must be public, so that any GitHub account can install and authorize it. GitHub's documentation says a private App can be installed only on the account that owns it and that only members of the organisation that owns it can authorize it, so a private App would lock every other user out; see [Making a GitHub App public or private](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private). Its client id goes in `GH_APP_CLIENT_ID`, and a client secret generated for it goes in `GH_APP_CLIENT_SECRET`.
 
 ## The first deploy
 
