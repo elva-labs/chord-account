@@ -862,6 +862,10 @@ In the same way, the first thing proved in the API is the presigned PUT: that S3
 
 CloudFront sends a secret header to both HTTP APIs, and the functions behind them refuse a request without it. This keeps a request that did not come through CloudFront from being served. It does not keep it from arriving: each HTTP API also answers at its own `execute-api` address, which the web ACL does not cover, and on `/v1/*` the JWT authorizer runs before the function sees the header. A caller who finds that address skips the web ACL's per-address limits and is bounded by the stage throttle and, when reserved concurrency is on, the function's reserved concurrency alone; with it off, the account's concurrency limit stands in for it. Turning the default endpoint off needs a custom domain on the API, which is as public as the address it replaces. See the open questions.
 
+A request reaches the issuer at its HTTP API's own host, because CloudFront sends API Gateway's host rather than the viewer's. The issuer therefore builds every absolute address it gives out, the ones in its discovery document among them, from its configured URL and never from the host a request arrived at.
+
+API Gateway reads the issuer's discovery document and key set at the domain when it creates or updates the JWT authorizer, and refuses the authorizer when they do not answer. A stack dependency orders creation but does not wait for a new distribution or new records to answer, so the main stack holds a custom resource that waits, after the distribution and the records, until the issuer answers at the domain: the discovery document names the issuer, its key set is under the issuer's URL, and the key set holds a key. It waits up to 12 minutes, and fails at once when the document names an address elsewhere. The authorizer depends on it.
+
 Nothing is deployed from a laptop. The Deploy workflow builds the API and the issuer and deploys both stacks from `main` once the repository's variables are set; the [deploy notes](deploy.md) list them and what the AWS account needs.
 
 ## Threats

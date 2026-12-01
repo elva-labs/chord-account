@@ -96,7 +96,9 @@ Sign-in uses a GitHub App with no permissions. Its callback URL is `https://<dom
 4. Detach `AdministratorAccess` from the deploy role.
 5. Confirm that `https://<domain>/.well-known/openid-configuration` answers.
 
-A deployment that is to serve needs an issuer that serves its discovery document and signing keys and that refuses a request without the origin secret. The sync API's authorizer fetches the signing keys when it authorizes a request and caches them for up to two hours, so every request under `/v1/` is answered 401 until the issuer serves them at the domain.
+A deployment that is to serve needs an issuer that serves its discovery document and signing keys and that refuses a request without the origin secret. API Gateway reads both at the domain when it creates the sync API's authorizer, so the main stack waits until they answer there before creating it; the design's deployment section describes the wait. The authorizer also fetches the signing keys when it authorizes a request and caches them for up to two hours.
+
+When the main stack's first creation fails, CloudFormation rolls it back and deletes what it made, but for what outlives the stack, below. Those resources have names CloudFormation generated, so they do not stop the next creation. While nobody has signed in they hold nothing that needs keeping, and can be deleted.
 
 Every later push to `main` that passes CI deploys.
 
@@ -136,7 +138,7 @@ The functions take their settings from environment variables. The issuer and the
 
 | Variable | Holds |
 | --- | --- |
-| `CHORD_ISSUER` | The issuer's URL, `https://<domain>/` with the trailing slash. It is the `iss` claim as the authorizer compares it. |
+| `CHORD_ISSUER` | The issuer's URL, `https://<domain>/` with the trailing slash. It is the `iss` claim as the authorizer compares it, and every address the issuer gives out is built on it. |
 | `CHORD_ORIGIN_SECRET` | The expected value of `x-chord-origin-secret`. |
 | `CHORD_ACCOUNT_TABLE` | The account table's name. |
 | `CHORD_OPENIDDICT_TABLE` | The OpenIddict table's name. |

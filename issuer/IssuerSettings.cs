@@ -3,7 +3,7 @@ namespace Chord.Account.Issuer;
 /// <summary>The issuer's settings, read from the environment variables the deployment sets.</summary>
 internal sealed class IssuerSettings
 {
-    /// <summary>The issuer's URL with its trailing slash, exactly as the <c>iss</c> claim carries it.</summary>
+    /// <summary>The issuer's URL, an HTTPS origin and a slash, exactly as the <c>iss</c> claim carries it.</summary>
     public required Uri Issuer { get; init; }
 
     /// <summary>The value CloudFront sends in <see cref="OriginSecret.HeaderName"/>.</summary>
@@ -35,9 +35,10 @@ internal sealed class IssuerSettings
         string Read(string name) => configuration[name] ?? string.Empty;
 
         var issuer = Read("CHORD_ISSUER");
-        if (!Uri.TryCreate(issuer, UriKind.Absolute, out var issuerUri) || !issuer.EndsWith('/'))
+        if (!Uri.TryCreate(issuer, UriKind.Absolute, out var issuerUri) || issuerUri.Scheme != Uri.UriSchemeHttps
+            || issuer != issuerUri.GetLeftPart(UriPartial.Authority) + "/")
         {
-            throw new InvalidOperationException("CHORD_ISSUER is the issuer's absolute URL, ending with a slash.");
+            throw new InvalidOperationException("CHORD_ISSUER is the issuer's origin over HTTPS, followed by a slash.");
         }
 
         return new IssuerSettings

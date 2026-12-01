@@ -102,13 +102,16 @@ internal sealed class Web : Construct
             },
         });
 
-        _ = new BucketDeployment(this, "PagesContent", new BucketDeploymentProps
+        // The bucket is filled only once the resource that empties it on delete exists, so that a stack whose
+        // creation fails can still delete the bucket as it rolls back.
+        var content = new BucketDeployment(this, "PagesContent", new BucketDeploymentProps
         {
             Sources = new[] { Source.Asset(PagesDirectory) },
             DestinationBucket = pages,
             // Short enough that a deploy needs no invalidation.
             CacheControl = new[] { CacheControl.MaxAge(Duration.Minutes(5)) },
         });
+        content.Node.AddDependency(pages.Node.FindChild("AutoDeleteObjectsCustomResource"));
 
         var target = RecordTarget.FromAlias(new CloudFrontTarget(distribution));
         var a = new ARecord(this, "Address", new ARecordProps
@@ -123,8 +126,11 @@ internal sealed class Web : Construct
             RecordName = $"{props.Domain}.",
             Target = target,
         });
+        Distribution = distribution;
         Serving = new IConstruct[] { distribution, a, aaaa };
     }
+
+    public Distribution Distribution { get; }
 
     /// <summary>What has to exist for the domain to answer.</summary>
     public IConstruct[] Serving { get; }
