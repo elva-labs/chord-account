@@ -10,7 +10,7 @@ A run builds the sync API as a static musl binary and the issuer with Native AOT
 - **The GitHub OIDC provider**, `token.actions.githubusercontent.com`, with the audience `sts.amazonaws.com`.
 - **A deploy role** that the provider can assume, described below.
 - **The CDK bootstrap**, in both `us-east-1` and `eu-north-1`. The workflow does this when started by hand with the bootstrap option ticked.
-- **A Lambda concurrency limit of at least 171** in `eu-north-1`. The three functions reserve 71, and AWS keeps 100 unreserved. A new account may have a lower limit, which is raised through Service Quotas.
+- **A Lambda concurrency limit of at least 171** in `eu-north-1`, only when `RESERVE_CONCURRENCY` is `true`. The three functions then reserve 71, and AWS keeps 100 unreserved. A new account may have a lower limit, which is raised through Service Quotas. With the variable unset, the stack deploys under any limit, including the 10 of a new account.
 
 ### The deploy role
 
@@ -70,6 +70,7 @@ Repository variables, set under Settings, Secrets and variables, Actions, on the
 | `ACCOUNT_DOMAIN` | yes | The domain the service runs on, such as `account.example.com`. |
 | `ACCOUNT_HOSTED_ZONE` | no | The hosted zone's name, when it is a parent of the domain. It defaults to the domain. |
 | `GH_APP_CLIENT_ID` | yes | The GitHub App's client id. The CDK app refuses a domain without it. |
+| `RESERVE_CONCURRENCY` | no | `true` makes the three functions reserve concurrency, which needs an account limit of at least 171 in `eu-north-1`. Unset, empty or `false`, they reserve none. |
 
 One secret, on the `prod` environment:
 
@@ -77,7 +78,11 @@ One secret, on the `prod` environment:
 | --- | --- |
 | `GH_APP_CLIENT_SECRET` | A client secret of the GitHub App. |
 
-The CDK app receives the domain, the hosted zone and the client id as context values named `domain`, `hostedZone` and `githubClientId`. A fourth, `minChordVersion`, sets the oldest Chord that may sync; it is `0.0.0` when not given, and the workflow does not pass it. Without `domain`, `npx cdk synth` uses a placeholder domain and stand-ins for the functions, so it needs nothing built. The client secret never passes through the CDK or CloudFormation. The main stack creates an empty Secrets Manager secret named `chord-account/github-app-client-secret`, and after each deploy the workflow writes the environment secret into it. When that secret does not exist yet, the step is skipped.
+The CDK app receives the domain, the hosted zone and the client id as context values named `domain`, `hostedZone` and `githubClientId`. A fourth, `reserveConcurrency`, is `true` or `false` and is `false` when not given. A fifth, `minChordVersion`, sets the oldest Chord that may sync; it is `0.0.0` when not given, and the workflow does not pass it. Without `domain`, `npx cdk synth` uses a placeholder domain and stand-ins for the functions, so it needs nothing built. The client secret never passes through the CDK or CloudFormation. The main stack creates an empty Secrets Manager secret named `chord-account/github-app-client-secret`, and after each deploy the workflow writes the environment secret into it. When that secret does not exist yet, the step is skipped.
+
+### Reserved concurrency
+
+With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent executions, the sync API 50 and the sweep 1. A reservation is a ceiling for the function and is taken out of the account's pool for the others, so a flood on one function cannot starve the rest, and the cost of a flood is bounded. Without it the functions share the account's concurrency limit, and a flood on one can use it up and throttle the others. Turning the variable on or off changes the functions at the next deploy. To turn it on, the account's limit has to be at least 171, because AWS keeps 100 unreserved; a deploy with a lower limit fails when Lambda rejects the reservation.
 
 ## The GitHub App
 
@@ -155,7 +160,7 @@ Its role allows:
 | `secretsmanager:GetSecretValue` | The hash key and the client secret. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
 
-It has 1,024 MB, a 29 second timeout and a reserved concurrency of 20.
+It has 1,024 MB, a 29 second timeout and, when `RESERVE_CONCURRENCY` is on, a reserved concurrency of 20.
 
 ### The sync API and the sweep
 
@@ -193,7 +198,7 @@ The sync API's role allows:
 
 The API queries the `sweep` index only under the `HELD#<account id>#<generation>` partitions, to find the transcripts the limit removes, but the grant covers the whole index. AWS's documentation defines `dynamodb:LeadingKeys` as the table's partition key and does not say whether a query on a global secondary index is checked against the index's partition key, so the grant carries no condition that would rely on it. The role can therefore also query the `SWEEP` partition, where every account's `META` item is, and list every account id and when each account's sweep is next due. The index projects the keys only, so that is all it exposes: the `pk` and `sk` of each item in it, and its `sweep_pk` and `sweep_due`. The role has no `Scan`.
 
-It has 512 MB, a 29 second timeout and a reserved concurrency of 50. It reads an uploaded object's size and checksum with `HeadObject` and `ChecksumMode=ENABLED`, which needs `s3:GetObject` alone; it is not allowed `GetObjectAttributes`. It cannot list the bucket, so S3 answers its `HeadObject` for a missing object with 403 rather than 404.
+It has 512 MB, a 29 second timeout and, when `RESERVE_CONCURRENCY` is on, a reserved concurrency of 50. It reads an uploaded object's size and checksum with `HeadObject` and `ChecksumMode=ENABLED`, which needs `s3:GetObject` alone; it is not allowed `GetObjectAttributes`. It cannot list the bucket, so S3 answers its `HeadObject` for a missing object with 403 rather than 404.
 
 The sweep's role allows:
 
@@ -205,4 +210,4 @@ The sweep's role allows:
 | `s3:ListBucket` | The bucket, for the prefixes `t/` and `a/`. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
 
-It has 512 MB, a 5 minute timeout and a reserved concurrency of 1, and no HTTP API. Once an hour EventBridge invokes it with `{"source":"chord.sweep"}`, which is how the program tells a sweep from a request.
+It has 512 MB, a 5 minute timeout and, when `RESERVE_CONCURRENCY` is on, a reserved concurrency of 1, which keeps its runs from overlapping. It has no HTTP API. Once an hour EventBridge invokes it with `{"source":"chord.sweep"}`, which is how the program tells a sweep from a request.
