@@ -108,7 +108,7 @@ internal sealed class MainStack : Stack
             CodePath(settings, "issuer"),
             MemorySize: 1024,
             Timeout: Duration.Seconds(29),
-            ReservedConcurrency: 20,
+            ReservedConcurrency: settings.Reserved(20),
             new Dictionary<string, string>
             {
                 ["CHORD_ISSUER"] = issuerUrl,
@@ -201,7 +201,7 @@ internal sealed class MainStack : Stack
             CodePath(settings, "api"),
             MemorySize: 512,
             Timeout: Duration.Seconds(29),
-            ReservedConcurrency: 50,
+            ReservedConcurrency: settings.Reserved(50),
             environment));
 
         api.Allow(
@@ -225,13 +225,13 @@ internal sealed class MainStack : Stack
 
     private ServiceFunction Sweeper(Settings settings, Storage storage, Dictionary<string, string> environment)
     {
-        // One run at a time: the schedule is the only caller.
+        // The schedule is the only caller. With reserved concurrency on, one run goes at a time.
         var sweeper = new ServiceFunction(this, "Sweeper", new ServiceFunctionProps(
             "Chord account: the sweep",
             CodePath(settings, "api"),
             MemorySize: 512,
             Timeout: Duration.Minutes(5),
-            ReservedConcurrency: 1,
+            ReservedConcurrency: settings.Reserved(1),
             environment));
 
         sweeper.Allow(
