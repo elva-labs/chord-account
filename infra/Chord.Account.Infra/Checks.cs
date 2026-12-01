@@ -57,7 +57,7 @@ internal static partial class Checks
         Require(!main.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");
         Tables(main);
         Buckets(main);
-        Keys(main);
+        Keys(main, settings);
         Functions(main, settings);
         Apis(main, $"https://{settings.Domain}/");
         Distribution(main);
@@ -152,7 +152,7 @@ internal static partial class Checks
             "objects over 128 KiB move to Infrequent Access after 30 days");
     }
 
-    private static void Keys(Template main)
+    private static void Keys(Template main, Settings settings)
     {
         // A replaced hash key loses every link between a GitHub account and its account here, so neither the
         // secret's logical ID nor how it is generated may change.
@@ -179,7 +179,7 @@ internal static partial class Checks
             Require(
                 Text(statement["Effect"]) == "Allow"
                     && Text(statement["Action"]) == "kms:*"
-                    && Render(statement["Principal"]?["AWS"]) == "arn:aws:iam::AWS::AccountId:root"
+                    && IsOwnAccountRoot(statement["Principal"], settings)
                     && statement["Condition"] is null,
                 $"{id} is governed by IAM alone");
         }
@@ -385,6 +385,37 @@ internal static partial class Checks
         JsonObject o when o["Fn::GetAtt"] is JsonArray attribute => Short(Text(attribute[0])),
         JsonObject o when o["Fn::Join"] is JsonArray join =>
             string.Join(Text(join[0]), join[1]!.AsArray().Select(Render)),
+        _ => Text(node),
+    };
+
+    /// <summary>
+    /// Whether a principal is exactly the root of the stack's own account: a bare string, written either as a literal
+    /// ARN of the account the stack is given or, when it has none, with the account and partition left to the
+    /// template's pseudo parameters.
+    /// </summary>
+    private static bool IsOwnAccountRoot(JsonNode? principal, Settings settings)
+    {
+        if (principal is not JsonObject { Count: 1 } only || only["AWS"] is not { } aws)
+        {
+            return false;
+        }
+
+        var account = settings.Account ?? "";
+        var written = Flatten(aws);
+        return written == "arn:aws:iam::{AWS::AccountId}:root"
+            || written == "arn:{AWS::Partition}:iam::{AWS::AccountId}:root"
+            || (account.Length > 0
+                && (written == $"arn:aws:iam::{account}:root" || written == $"arn:{{AWS::Partition}}:iam::{account}:root"));
+    }
+
+    /// <summary>A value as one string, with each pseudo parameter reference as <c>{name}</c> and any other as <c>{?}</c>.</summary>
+    private static string Flatten(JsonNode? node) => node switch
+    {
+        JsonObject o when o["Ref"] is { } name && Text(name).StartsWith("AWS::", StringComparison.Ordinal) =>
+            $"{{{Text(name)}}}",
+        JsonObject o when o["Fn::Join"] is JsonArray join =>
+            string.Join(Text(join[0]), join[1]!.AsArray().Select(Flatten)),
+        JsonObject => "{?}",
         _ => Text(node),
     };
 
