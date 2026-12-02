@@ -45,7 +45,7 @@ The server never holds a key that opens what it stores. Chord encrypts everythin
 - **Ids** are 16 random bytes from the operating system's generator, written as 22 characters of base64url. This holds for account ids, device ids, pairing ids, asset ids and session ids.
 - **Times** are whole seconds since the Unix epoch, as unsigned integers.
 - **Kinds** match `^[a-z][a-z0-9-]{0,31}$`.
-- **Record ids** match `^[A-Za-z0-9_-]{1,43}$`. A named thing's record id is an id as above, written the same way. A kind with one record per account (a singleton) uses the id `main`. A session's record id is the session's id.
+- **Record ids** match `^[A-Za-z0-9_-]{1,43}$`. A named thing's record id is drawn from its kind and its name, not chosen at random: the first 16 bytes of HKDF-SHA256 with the account's epoch 1 key as input key material, the account id as salt, and as info `chord record id v1` followed by `lp(kind)` and `lp(name)`, written as 32 lowercase hex characters. The name is taken as the settings compare it: an agent's title, a team's name and a workflow's name trimmed and with ASCII letters lowercased, a theme's name as it is, the style sheet as `user`. So the same name has the same record on every machine, two machines that make it write one record, and a rename is a deletion of the old id and the creation of the new. A client that does not hold the epoch 1 key draws no ids and syncs no named records. Rotation keeps every id; a reset, which makes a new epoch 1, changes them all, with the records gone. The accepted cost: a device that once held epoch 1, removed or not, keeps that key for good, so given the ids it can test a guessed name for presence and link a name deleted and made again later. Random ids would leak neither, but would not give one record per name across machines. A kind with one record per account (a singleton) uses the id `main`. A session's record id is the session's id.
 - **Length-prefixed** byte strings, written `lp(x)` below, are a 4-byte big-endian length followed by the bytes. An id in a byte string is its 16 bytes; a kind, a record id or a label is its ASCII text. Integers in byte strings are big-endian.
 
 ## Keys
@@ -374,7 +374,7 @@ Everything that syncs, apart from transcripts and images, is a record. The kinds
 | `look` | appearance, look, palette, fonts, cards, background settings | yes | no |
 | `prefs` | notifications, past and inactive session preferences, compact thresholds, sessions in Chord, the notes and agents switches | yes | no |
 | `key-chords` | key chords | yes | no |
-| `plugins` | which plugins are on, by plugin id | yes | no |
+| `plugins` | which plugins are on, by plugin id | yes | turning one on |
 | `hooks` | which hooks are on for every project | yes | yes |
 | `project-hooks` | which hooks are on in one project | no | yes |
 | `theme` | a saved theme | no | no |
@@ -388,7 +388,7 @@ Everything that syncs, apart from transcripts and images, is a record. The kinds
 
 A `project-hooks` record has the id of its project's record, so the switches follow the project by its identity and never by its folder. A project with no identity keeps its hook switches on the machine.
 
-These stay on the machine and never sync: account folders, the hook switches of a project with no identity, Codex profiles, plugin paths, a project's folder, and anything else that names a folder. One path does sync, inside a session's encrypted record: the worktree the session ran in, relative to the project. The kinds are visible to the server; what is in them is not.
+These stay on the machine and never sync: account folders, the hook switches of a project with no identity, Codex profiles, plugin paths, which workflow is the default, a project's folder, and anything else that names a folder. One path does sync, inside a session's encrypted record: the worktree the session ran in, relative to the project. The kinds are visible to the server; what is in them is not.
 
 ### What a machine syncs
 
@@ -439,7 +439,7 @@ The same rule serves singletons and named things. Two machines that change diffe
 
 ### Approval
 
-When a record of a kind that waits for approval arrives from another machine, Chord shows what changed and applies it only once the user approves it on this machine. There is no "approve all". Chord keeps the SHA-256 of what was approved, locally, so a record already approved is not asked about again. A plugin turned on elsewhere that is missing here is offered for install and never installed silently.
+When a record of a kind that waits for approval arrives from another machine, Chord shows what changed and applies it only once the user approves it on this machine. There is no "approve all". Chord keeps the SHA-256 of what was approved, locally, so a record already approved is not asked about again. A plugin turned on elsewhere waits for approval like these kinds; one turned off elsewhere is turned off here without asking. A plugin turned on elsewhere that is missing here is offered for install and never installed silently. A deletion of a record of a kind that waits for approval waits for approval too.
 
 ### Projects and sessions
 
