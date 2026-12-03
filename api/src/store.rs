@@ -783,6 +783,20 @@ impl StoredPairing {
             "expired" => PairingState::Expired,
             _ => PairingState::Unknown,
         };
+        let msg_b = item.opt_bytes("msg_b")?.map(Bytes);
+        let enc = item.opt_fixed("enc")?;
+        let sealed = item.opt_fixed("sealed")?;
+        let approver = item.opt_id("approver")?;
+        // A pairing past its answer holds the whole answer, so a joiner is
+        // never shown part of one.
+        let answered = matches!(
+            state,
+            PairingState::Answered | PairingState::Joined | PairingState::Mismatch
+        );
+        if answered && (msg_b.is_none() || enc.is_none() || sealed.is_none() || approver.is_none())
+        {
+            return Err(malformed("an answered pairing's answer"));
+        }
         Ok(Self {
             id: sk_rest(item, "PAIRING#")?
                 .parse()
@@ -792,10 +806,10 @@ impl StoredPairing {
             chord_version: item.str("chord_version")?.to_owned(),
             msg_a: Bytes(item.bytes("msg_a")?),
             xwing: item.fixed("xwing")?,
-            msg_b: item.opt_bytes("msg_b")?.map(Bytes),
-            enc: item.opt_fixed("enc")?,
-            sealed: item.opt_fixed("sealed")?,
-            approver: item.opt_id("approver")?,
+            msg_b,
+            enc,
+            sealed,
+            approver,
             state,
             created: item.num("created")?,
             ttl: item.num("ttl")?,
@@ -1574,6 +1588,43 @@ mod tests {
         assert_eq!(seen.msg_b, Some(Bytes(vec![2])));
         assert_eq!(seen.enc, Some(Fixed::from([6; 1120])));
         assert_eq!(seen.sealed, Some(Fixed::from([3; 56])));
+    }
+
+    #[test]
+    fn an_answered_pairing_without_its_whole_answer_does_not_read() {
+        let pairing = StoredPairing {
+            id: Id::from([2; 16]),
+            joiner: Id::from([3; 16]),
+            platform: Platform::Macos,
+            chord_version: "1.0.0".into(),
+            msg_a: Bytes(vec![1]),
+            xwing: Fixed::from([5; 1216]),
+            msg_b: Some(Bytes(vec![2])),
+            enc: Some(Fixed::from([6; 1120])),
+            sealed: Some(Fixed::from([3; 56])),
+            approver: Some(Id::from([4; 16])),
+            state: PairingState::Answered,
+            created: 1000,
+            ttl: 1000 + 600 + DAY,
+        };
+        let item = pairing.to_item(&Id::from([1; 16]));
+        for state in ["answered", "joined", "mismatch"] {
+            for missing in ["msg_b", "enc", "sealed", "approver"] {
+                let mut item = item.clone();
+                item.insert("state".into(), s(state));
+                item.remove(missing);
+                assert!(
+                    StoredPairing::from_item(&item).is_err(),
+                    "{state} without {missing}"
+                );
+            }
+        }
+        let mut pending = item.clone();
+        pending.insert("state".into(), s("pending"));
+        for missing in ["msg_b", "enc", "sealed", "approver"] {
+            pending.remove(missing);
+        }
+        assert!(StoredPairing::from_item(&pending).is_ok());
     }
 
     #[test]
