@@ -46,6 +46,11 @@ fn enc() -> String {
     run("CQkJ", 373, "CQ")
 }
 
+/// 56 bytes of 12.
+fn pairing_seal() -> String {
+    run("DAwM", 18, "DAw")
+}
+
 /// 1,216 bytes of 11.
 fn pairing_key() -> String {
     run("CwsL", 405, "Cw")
@@ -599,11 +604,12 @@ fn pairings() {
         &AnswerPairing {
             msg_b: bytes("body"),
             enc: Fixed([9; 1120]),
-            sealed: bytes("wrapped"),
+            sealed: Fixed([12; 56]),
         },
         &format!(
-            r#"{{"msg_b":"Ym9keQ","enc":"{}","sealed":"d3JhcHBlZA"}}"#,
-            enc()
+            r#"{{"msg_b":"Ym9keQ","enc":"{}","sealed":"{}"}}"#,
+            enc(),
+            pairing_seal()
         ),
     );
     pin(
@@ -639,13 +645,14 @@ fn pairings() {
             approver_device_id: Some(id(1)),
             msg_b: Some(bytes("body")),
             enc: Some(Fixed([9; 1120])),
-            sealed: Some(bytes("wrapped")),
+            sealed: Some(Fixed([12; 56])),
             ..pending.clone()
         },
         &format!(
-            r#"{{"id":"{OTHER}","state":"answered","joiner_device_id":"{DEVICE}","platform":"macos","chord_version":"1.0.0","msg_a":"Ym9keQ","xwing":"{}","created":1764316800,"expires":1764317400,"approver_device_id":"{ACCOUNT}","msg_b":"Ym9keQ","enc":"{}","sealed":"d3JhcHBlZA"}}"#,
+            r#"{{"id":"{OTHER}","state":"answered","joiner_device_id":"{DEVICE}","platform":"macos","chord_version":"1.0.0","msg_a":"Ym9keQ","xwing":"{}","created":1764316800,"expires":1764317400,"approver_device_id":"{ACCOUNT}","msg_b":"Ym9keQ","enc":"{}","sealed":"{}"}}"#,
             pairing_key(),
-            enc()
+            enc(),
+            pairing_seal()
         ),
     );
     pin(
@@ -919,8 +926,11 @@ fn a_key_or_signature_is_read_whole_or_not_at_all() {
         "a pairing started without an X-Wing key"
     );
     assert!(
-        serde_json::from_str::<AnswerPairing>(r#"{"msg_b":"Ym9keQ","sealed":"d3JhcHBlZA"}"#)
-            .is_err(),
+        serde_json::from_str::<AnswerPairing>(&format!(
+            r#"{{"msg_b":"Ym9keQ","sealed":"{}"}}"#,
+            pairing_seal()
+        ))
+        .is_err(),
         "a pairing answered without an encapsulation"
     );
 }
