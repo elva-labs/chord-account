@@ -1,5 +1,5 @@
 //! The hourly counters: record writes, segments and assets begun, pairings
-//! started and resets, per account, and account deletions per GitHub user.
+//! started, rotations and resets, per account, and account deletions per GitHub user.
 
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::ReturnValue;
@@ -11,6 +11,7 @@ use crate::store::{self, Expr};
 
 pub const WRITES: &str = "writes";
 pub const PAIRINGS: &str = "pairings";
+pub const ROTATIONS: &str = "rotations";
 pub const RESETS: &str = "resets";
 pub const SEGMENTS: &str = "segments";
 pub const DELETES: &str = "deletes";

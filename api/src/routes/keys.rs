@@ -12,6 +12,7 @@ use super::{Context, LABEL_BYTES, VERSION_BYTES, check_size};
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
+use crate::rate;
 use crate::signing;
 use crate::store::{self, Attrs, Expr, Range, StoredDevice, StoredKeys};
 
@@ -127,6 +128,13 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
     let account = ctx.account();
     let caller = ctx.caller.device_id();
     let statement = &request.statement;
+    rate::count(
+        ctx.app,
+        &account,
+        rate::ROTATIONS,
+        ctx.app.config.limits.rotations_per_hour,
+    )
+    .await?;
     feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
         let keys = store::load_keys(ctx.app, &account)
             .await?

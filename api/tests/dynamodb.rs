@@ -679,8 +679,46 @@ async fn a_pairing_through_every_state() {
 }
 
 #[tokio::test]
+async fn rotations_are_counted_by_the_hour() {
+    let Some(account) = account(&[("CHORD_LIMIT_ROTATIONS_PER_HOUR", "1")]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let new_aspk = HybridKey::from_seeds([8; 32], [0x18; 32]);
+    let rotation = || RotateKeys {
+        statement: support::statement(
+            &account.aspk,
+            &new_aspk,
+            account.id,
+            1,
+            account.app.clock.now(),
+            [9; 32],
+        ),
+        keyring: keyring(2),
+        certificates: vec![account.certificate(&new_aspk, a)],
+        sealed: Vec::new(),
+        devices_version: 0,
+    };
+    // A refused rotation counts as well.
+    account
+        .send(a, "POST", "/v1/account/keys/rotate", rotation())
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+    account
+        .send(a, "POST", "/v1/account/keys/rotate", rotation())
+        .await
+        .error(429, ErrorCode::RateLimited);
+    account.app.clock.advance(3600);
+    account
+        .send(a, "POST", "/v1/account/keys/rotate", rotation())
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+}
+
+#[tokio::test]
 async fn a_rotation_with_a_stale_devices_version() {
-    let Some(account) = account(&[]).await else {
+    let Some(account) = account(&[("CHORD_LIMIT_ROTATIONS_PER_HOUR", "20")]).await else {
         return;
     };
     let (a, b, c) = (device(1), device(2), device(3));
