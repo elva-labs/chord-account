@@ -1427,6 +1427,25 @@ pub async fn load_devices(app: &App, account: &Id) -> Result<Vec<StoredDevice>> 
     .collect()
 }
 
+/// The ids of the account's registered devices, read from the items' keys
+/// alone.
+pub async fn load_device_ids(app: &App, account: &Id) -> Result<Vec<Id>> {
+    query_all(
+        app,
+        &pk(account),
+        &Range::Prefix("DEVICE#".to_owned()),
+        true,
+    )
+    .await?
+    .iter()
+    .map(|item| {
+        sk_rest(item, "DEVICE#")?
+            .parse()
+            .map_err(|_| malformed("sk"))
+    })
+    .collect()
+}
+
 /// A page's cursor: the sort key it ends at, opaque to Chord.
 pub fn encode_cursor(text: &str) -> String {
     URL_SAFE_NO_PAD.encode(text)
