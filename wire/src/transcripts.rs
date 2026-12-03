@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +28,7 @@ pub struct BeginSegment {
 }
 
 /// A presigned PUT. The request sends every header here, unchanged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Upload {
     pub url: String,
     #[serde(default)]
@@ -35,11 +36,52 @@ pub struct Upload {
     pub expires: u64,
 }
 
+impl fmt::Debug for Upload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            url,
+            headers,
+            expires,
+        } = self;
+        f.debug_struct("Upload")
+            .field("url", &without_query(url))
+            .field("headers", headers)
+            .field("expires", expires)
+            .finish()
+    }
+}
+
 /// A presigned GET.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Download {
     pub url: String,
     pub expires: u64,
+}
+
+impl fmt::Debug for Download {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { url, expires } = self;
+        f.debug_struct("Download")
+            .field("url", &without_query(url))
+            .field("expires", expires)
+            .finish()
+    }
+}
+
+/// A URL as its scheme, host and path. A presigned URL's query grants access
+/// to the object, so it is not printed, and neither are a fragment or user
+/// info.
+fn without_query(url: &str) -> String {
+    let end = url.find(['?', '#']).unwrap_or(url.len());
+    let url = &url[..end];
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host}{path}")
 }
 
 /// A committed segment.
@@ -168,5 +210,35 @@ mod tests {
         assert_eq!(list.transcripts, page.transcripts);
         let last: TranscriptPage = serde_json::from_str(r#"{"transcripts":[]}"#).unwrap();
         assert_eq!(last, TranscriptPage::default());
+    }
+
+    #[test]
+    fn debug_leaves_out_the_query_of_a_presigned_url() {
+        let url = "https://user:pass@bucket.s3.example.com:443/t/a%20b?X-Amz-Signature=5ec2e7#frag";
+        let shown = r#"url: "https://bucket.s3.example.com:443/t/a%20b""#;
+        let upload = Upload {
+            url: url.to_owned(),
+            headers: BTreeMap::from([("content-length".to_owned(), "10".to_owned())]),
+            expires: 1_700_000_000,
+        };
+        let download = Download {
+            url: url.to_owned(),
+            expires: 1_700_000_000,
+        };
+        assert_eq!(
+            format!("{upload:?}"),
+            format!(
+                r#"Upload {{ {shown}, headers: {{"content-length": "10"}}, expires: 1700000000 }}"#
+            )
+        );
+        assert_eq!(
+            format!("{download:?}"),
+            format!("Download {{ {shown}, expires: 1700000000 }}")
+        );
+        for output in [format!("{upload:?}"), format!("{download:#?}")] {
+            for secret in ["X-Amz-Signature", "5ec2e7", "?", "frag", "pass"] {
+                assert!(!output.contains(secret), "{secret} in {output}");
+            }
+        }
     }
 }
