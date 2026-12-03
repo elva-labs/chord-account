@@ -2,6 +2,8 @@
 //! makes a table of its own. Without `AWS_ENDPOINT_URL_DYNAMODB` the tests
 //! do nothing, and fail where `CI` is set.
 
+mod support;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,18 +17,18 @@ use aws_sdk_dynamodb::types::{
     KeyType, Projection, ProjectionType, ScalarAttributeType,
 };
 use chord_account_api::storage::{Memory, Object};
-use chord_account_api::{App, Budget, Clock, Config, Storage, handle, sweep};
+use chord_account_api::{App, Budget, Clock, Config, Storage, handle, signing, sweep};
 use chord_account_wire::{
     AccountKeys, AccountSettings, AnswerPairing, Asset, AssetList, BeginAsset, BeginSegment, Bytes,
     Change, Changes, CommitResult, CreateKeys, DeviceCertificate, DeviceList, Download, ErrorBody,
-    ErrorCode, EvictResult, EvictTranscripts, FinishPairing, HistoryList, Id, Key, Keyring,
+    ErrorCode, EvictResult, EvictTranscripts, FinishPairing, Fixed, HistoryList, Id, Keyring,
     Pairing, PairingList, PairingOutcome, PairingState, Platform, PutRecord, RecordPage,
-    RegisterDevice, RotateKeys, RotationStatement, SealedAccountKey, SealedKeyFor, Signature,
-    StartPairing, Transcript, TranscriptPage, UpdateDevice, Upload, Usage, WriteResult,
+    RegisterDevice, RotateKeys, SealedAccountKey, SealedKeyFor, StartPairing, Transcript,
+    TranscriptPage, UpdateDevice, Upload, Usage, WriteResult,
 };
-use ed25519_dalek::{Signer, SigningKey};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use support::HybridKey;
 
 const NOW: u64 = 1_800_000_000;
 const SECRET: &str = "the-origin-secret";
@@ -40,7 +42,7 @@ struct Account {
     /// The bucket the app's storage stands for.
     bucket: Memory,
     id: Id,
-    aspk: SigningKey,
+    aspk: HybridKey,
 }
 
 /// A response's status and its JSON body, `null` when it has none.
@@ -128,7 +130,7 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
         },
         bucket,
         id,
-        aspk: SigningKey::from_bytes(&[7; 32]),
+        aspk: HybridKey::from_seeds([7; 32], [0x17; 32]),
     })
 }
 
@@ -266,18 +268,18 @@ impl Account {
         format!("ACCOUNT#{}", self.id)
     }
 
-    fn certificate(&self, signer: &SigningKey, device: Id) -> DeviceCertificate {
-        let mut certificate = DeviceCertificate {
-            account_id: self.id,
-            device_id: device,
-            dsk: device_key(device, 1),
-            dxk: device_key(device, 2),
-            created: self.app.clock.now(),
-            signature: Signature::from([0; 64]),
-        };
-        certificate.signature =
-            Signature::from(signer.sign(&certificate.signing_bytes()).to_bytes());
-        certificate
+    /// A certificate for the device's keys, signed by `signer` as Chord
+    /// signs one.
+    fn certificate(&self, signer: &HybridKey, device: Id) -> DeviceCertificate {
+        let seed = |salt| device_seed(device, salt);
+        support::certificate(
+            signer,
+            self.id,
+            device,
+            support::device_keys(seed(1), seed(2), seed(3)),
+            self.app.clock.now(),
+            seed(4),
+        )
     }
 
     fn registration(&self, device: Id) -> RegisterDevice {
@@ -292,7 +294,7 @@ impl Account {
     /// The first machine sets the account's keys up with its device.
     async fn first_machine(&self, device: Id) {
         let keys = CreateKeys {
-            aspk: Key::from(self.aspk.verifying_key().to_bytes()),
+            aspk: self.aspk.public(),
             keyring: keyring(1),
             device: self.registration(device),
         };
@@ -321,6 +323,7 @@ impl Account {
         let start = StartPairing {
             pairing_id: pairing,
             msg_a: Bytes::from(b"msg a".to_vec()),
+            xwing: Fixed::from([5; 1216]),
             platform: Platform::Linux,
             chord_version: VERSION.into(),
         };
@@ -330,7 +333,8 @@ impl Account {
     async fn answer_pairing(&self, approver: Id, pairing: Id) -> Answer {
         let answer = AnswerPairing {
             msg_b: Bytes::from(b"msg b".to_vec()),
-            sealed: Bytes::from(b"sealed".to_vec()),
+            enc: Fixed::from([6; 1120]),
+            sealed: Fixed::from([7; 56]),
         };
         self.send(
             approver,
@@ -352,10 +356,11 @@ impl Account {
     }
 }
 
-fn device_key(device: Id, salt: u8) -> Key {
-    let mut key = [salt; 32];
-    key[..16].copy_from_slice(device.as_bytes());
-    Key::from(key)
+/// A seed of the device's own, one for each `salt`.
+fn device_seed(device: Id, salt: u8) -> [u8; 32] {
+    let mut seed = [salt; 32];
+    seed[..16].copy_from_slice(device.as_bytes());
+    seed
 }
 
 fn keyring(epoch: u32) -> Keyring {
@@ -418,7 +423,7 @@ async fn conflicts() {
         .error(409, ErrorCode::SchemaNewer);
 
     let again = CreateKeys {
-        aspk: Key::from(account.aspk.verifying_key().to_bytes()),
+        aspk: account.aspk.public(),
         keyring: keyring(1),
         device: account.registration(a),
     };
@@ -557,13 +562,36 @@ async fn a_pairing_through_every_state() {
     assert_eq!(open.pairings.len(), 1);
     let answered: Pairing = account.answer_pairing(a, pairing).await.ok(200);
     assert_eq!(answered.state, PairingState::Answered);
+    assert_eq!(
+        (answered.msg_b, answered.enc, answered.sealed),
+        (None, None, None)
+    );
+    let listed: PairingList = account.get(a, "/v1/pairings").await.ok(200);
+    assert_eq!(listed.pairings[0].xwing, Fixed::from([5; 1216]));
+    assert_eq!(
+        (
+            &listed.pairings[0].msg_b,
+            listed.pairings[0].enc,
+            listed.pairings[0].sealed
+        ),
+        (&None, None, None)
+    );
+    let item = account
+        .item(&account.pk(), &format!("PAIRING#{pairing}"))
+        .await
+        .expect("the pairing's item");
+    assert_eq!(item["xwing"].as_b().unwrap().as_ref(), [5; 1216]);
+    assert_eq!(item["enc"].as_b().unwrap().as_ref(), [6; 1120]);
+    assert_eq!(item["sealed"].as_b().unwrap().as_ref(), [7; 56]);
     let seen: Pairing = account
         .get(joiner, &format!("/v1/pairings/{pairing}"))
         .await
         .ok(200);
     assert_eq!(seen.state, PairingState::Answered);
     assert_eq!(seen.approver_device_id, Some(a));
-    assert_eq!(seen.sealed, Some(Bytes::from(b"sealed".to_vec())));
+    assert_eq!(seen.msg_b, Some(Bytes::from(b"msg b".to_vec())));
+    assert_eq!(seen.enc, Some(Fixed::from([6; 1120])));
+    assert_eq!(seen.sealed, Some(Fixed::from([7; 56])));
     account
         .finish_pairing(joiner, pairing, PairingOutcome::Joined)
         .await
@@ -662,18 +690,16 @@ async fn a_rotation_with_a_stale_devices_version() {
     // A device registers after the rotating one read the list.
     account.register(c).await;
 
-    let new_aspk = SigningKey::from_bytes(&[8; 32]);
+    let new_aspk = HybridKey::from_seeds([8; 32], [0x18; 32]);
     let rotation = |devices_version| {
-        let mut statement = RotationStatement {
-            account_id: account.id,
-            from_epoch: 1,
-            to_epoch: 2,
-            aspk: Key::from(new_aspk.verifying_key().to_bytes()),
-            created: account.app.clock.now(),
-            signature: Signature::from([0; 64]),
-        };
-        statement.signature =
-            Signature::from(account.aspk.sign(&statement.signing_bytes()).to_bytes());
+        let statement = support::statement(
+            &account.aspk,
+            &new_aspk,
+            account.id,
+            1,
+            account.app.clock.now(),
+            [9; 32],
+        );
         RotateKeys {
             statement,
             keyring: keyring(2),
@@ -685,8 +711,8 @@ async fn a_rotation_with_a_stale_devices_version() {
                 device_id: b,
                 key: SealedAccountKey {
                     epoch: 2,
-                    enc: Bytes::from(vec![3; 32]),
-                    ciphertext: Bytes::from(vec![4; 48]),
+                    enc: Fixed::from([3; 1120]),
+                    ciphertext: Fixed::from([4; 32]),
                 },
             }],
             devices_version,
@@ -717,12 +743,36 @@ async fn a_rotation_with_a_stale_devices_version() {
         .send(a, "POST", "/v1/account/keys/rotate", twice)
         .await
         .error(400, ErrorCode::BadRequest);
-    let mut large = rotation(read.version);
-    large.sealed[0].key.ciphertext = Bytes::from(vec![4; 257]);
-    account
-        .send(a, "POST", "/v1/account/keys/rotate", large)
-        .await
-        .error(413, ErrorCode::TooLarge);
+    // A sealed key of any other length does not parse.
+    for (part, length) in [("enc", 1119), ("enc", 1121), ("ciphertext", 48)] {
+        let mut wrong = serde_json::to_value(rotation(read.version)).unwrap();
+        wrong["sealed"][0]["key"][part] = json!(Bytes::from(vec![3; length]));
+        account
+            .send(a, "POST", "/v1/account/keys/rotate", wrong)
+            .await
+            .error(400, ErrorCode::BadRequest);
+    }
+    // A statement or a certificate with either half of its signature wrong
+    // is refused.
+    let mut statement_ml_dsa = rotation(read.version);
+    statement_ml_dsa.statement.signature.ml_dsa_65.0[0] ^= 1;
+    let mut statement_ed25519 = rotation(read.version);
+    statement_ed25519.statement.signature.ed25519.0[0] ^= 1;
+    let mut certificate_ml_dsa = rotation(read.version);
+    certificate_ml_dsa.certificates[1].signature.ml_dsa_65.0[0] ^= 1;
+    let mut certificate_ed25519 = rotation(read.version);
+    certificate_ed25519.certificates[1].signature.ed25519.0[0] ^= 1;
+    for refused in [
+        statement_ml_dsa,
+        statement_ed25519,
+        certificate_ml_dsa,
+        certificate_ed25519,
+    ] {
+        account
+            .send(a, "POST", "/v1/account/keys/rotate", refused)
+            .await
+            .error(400, ErrorCode::BadRequest);
+    }
     account
         .send(a, "POST", "/v1/account/keys/rotate", rotation(read.version))
         .await
@@ -733,13 +783,52 @@ async fn a_rotation_with_a_stale_devices_version() {
         .await
         .ok(200);
     assert_eq!(keys.keyring.latest, 2);
-    assert_eq!(keys.aspk, Key::from(new_aspk.verifying_key().to_bytes()));
-    assert_eq!(keys.rotations.len(), 1);
-    assert_eq!(keys.rotations[0].to_epoch, 2);
+    assert_eq!(keys.aspk, new_aspk.public());
+    assert_eq!(keys.rotations, vec![rotation(read.version).statement]);
+    assert!(signing::statement_verifies(
+        &keys.rotations[0],
+        &account.aspk.public()
+    ));
+
+    let pk = account.pk();
+    let stored = account.item(&pk, "KEYS").await.expect("the keys");
+    assert_eq!(stored["aspk"].as_b().unwrap().as_ref().len(), 32);
+    assert_eq!(stored["aspk_ml_dsa"].as_b().unwrap().as_ref().len(), 1952);
+    let stored = account
+        .item(&pk, "ROTATION#00000000000000000002")
+        .await
+        .expect("the rotation");
+    assert_eq!(stored["aspk_ml_dsa"].as_b().unwrap().as_ref().len(), 1952);
+    assert_eq!(stored["signature"].as_b().unwrap().as_ref().len(), 64);
+    assert_eq!(
+        stored["signature_ml_dsa"].as_b().unwrap().as_ref().len(),
+        3309
+    );
+    let stored = account
+        .item(&pk, &format!("DEVICE#{b}"))
+        .await
+        .expect("the device");
+    for (name, length) in [
+        ("dsk", 32),
+        ("dsk_ml_dsa", 1952),
+        ("dxk", 1216),
+        ("signature", 64),
+        ("signature_ml_dsa", 3309),
+    ] {
+        assert_eq!(
+            stored[name].as_b().unwrap().as_ref().len(),
+            length,
+            "{name}"
+        );
+    }
+    let sealed = stored["sealed"].as_m().unwrap();
+    assert_eq!(sealed["enc"].as_b().unwrap().as_ref().len(), 1120);
+    assert_eq!(sealed["key"].as_b().unwrap().as_ref().len(), 32);
 
     let sealed: SealedAccountKey = account.get(b, "/v1/devices/me/sealed-key").await.ok(200);
     assert_eq!(sealed.epoch, 2);
-    assert_eq!(sealed.enc, Bytes::from(vec![3; 32]));
+    assert_eq!(sealed.enc, Fixed::from([3; 1120]));
+    assert_eq!(sealed.ciphertext, Fixed::from([4; 32]));
     account
         .get(c, "/v1/account")
         .await
@@ -747,13 +836,11 @@ async fn a_rotation_with_a_stale_devices_version() {
 
     let devices: DeviceList = account.get(a, "/v1/devices").await.ok(200);
     assert_eq!(devices.devices.len(), 2);
-    let new_key = new_aspk.verifying_key();
     for device in &devices.devices {
-        let signature =
-            ed25519_dalek::Signature::from_bytes(device.certificate.signature.as_bytes());
-        new_key
-            .verify_strict(&device.certificate.signing_bytes(), &signature)
-            .expect("each device kept holds a certificate from the new key");
+        assert!(
+            signing::certificate_verifies(&device.certificate, &new_aspk.public()),
+            "each device kept holds a certificate from the new key"
+        );
     }
 
     let changes: Changes = account.get(a, "/v1/changes?since=0").await.ok(200);
@@ -1382,6 +1469,7 @@ async fn a_pairing_at_its_edges() {
     let large = StartPairing {
         pairing_id: pairing,
         msg_a: Bytes::from(vec![1; 65]),
+        xwing: Fixed::from([5; 1216]),
         platform: Platform::Linux,
         chord_version: VERSION.into(),
     };
@@ -1394,14 +1482,34 @@ async fn a_pairing_at_its_edges() {
         .start_pairing(joiner, pairing)
         .await
         .ok::<Pairing>(201);
-    let large = AnswerPairing {
-        msg_b: Bytes::from(b"msg b".to_vec()),
-        sealed: Bytes::from(vec![1; 257]),
-    };
+    // An X-Wing key, an encapsulation or a seal of any other length does not
+    // parse.
+    let mut short = serde_json::to_value(StartPairing {
+        pairing_id: device(110),
+        msg_a: Bytes::from(b"msg a".to_vec()),
+        xwing: Fixed::from([5; 1216]),
+        platform: Platform::Linux,
+        chord_version: VERSION.into(),
+    })
+    .unwrap();
+    short["xwing"] = json!(Bytes::from(vec![5; 1215]));
     account
-        .send(a, "POST", &format!("/v1/pairings/{pairing}/answer"), large)
+        .send(joiner, "POST", "/v1/pairings", short)
         .await
-        .error(413, ErrorCode::TooLarge);
+        .error(400, ErrorCode::BadRequest);
+    let answer = AnswerPairing {
+        msg_b: Bytes::from(b"msg b".to_vec()),
+        enc: Fixed::from([6; 1120]),
+        sealed: Fixed::from([7; 56]),
+    };
+    for (part, length) in [("enc", 1119), ("sealed", 57), ("sealed", 256)] {
+        let mut wrong = serde_json::to_value(&answer).unwrap();
+        wrong[part] = json!(Bytes::from(vec![1; length]));
+        account
+            .send(a, "POST", &format!("/v1/pairings/{pairing}/answer"), wrong)
+            .await
+            .error(400, ErrorCode::BadRequest);
+    }
     account.answer_pairing(a, pairing).await.ok::<Pairing>(200);
 
     // Only the device that started a pairing sees its answer or finishes it.
@@ -1441,6 +1549,32 @@ async fn a_pairing_at_its_edges() {
         .start_pairing(device(5), device(105))
         .await
         .error(429, ErrorCode::RateLimited);
+}
+
+#[tokio::test]
+async fn a_registration_needs_both_halves_of_its_signature() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b) = (device(1), device(2));
+    account.first_machine(a).await;
+
+    let mut ml_dsa = account.registration(b);
+    ml_dsa.certificate.signature.ml_dsa_65.0[0] ^= 1;
+    let mut ed25519 = account.registration(b);
+    ed25519.certificate.signature.ed25519.0[0] ^= 1;
+    // Signed by a key whose Ed25519 half is the account's and whose ML-DSA
+    // half is not.
+    let mut mixed = account.registration(b);
+    let other = HybridKey::from_seeds([7; 32], [0x27; 32]);
+    mixed.certificate = account.certificate(&other, b);
+    for refused in [ml_dsa, ed25519, mixed] {
+        account
+            .send(b, "POST", "/v1/devices", refused)
+            .await
+            .error(400, ErrorCode::BadRequest);
+    }
+    account.register(b).await;
 }
 
 const DAY: u64 = 86_400;

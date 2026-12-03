@@ -5,7 +5,7 @@ use chord_account_wire::{
     AnswerPairing, FinishPairing, Id, PairingList, PairingOutcome, PairingState, StartPairing,
 };
 
-use super::{Context, PAIRING_SEALED_BYTES, SPAKE_BYTES, VERSION_BYTES, check_size};
+use super::{Context, SPAKE_BYTES, VERSION_BYTES, check_size};
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
@@ -35,7 +35,9 @@ pub async fn start(ctx: &Context<'_>) -> Result<Response> {
         platform: request.platform,
         chord_version: request.chord_version,
         msg_a: request.msg_a,
+        xwing: request.xwing,
         msg_b: None,
+        enc: None,
         sealed: None,
         approver: None,
         state: PairingState::Pending,
@@ -110,16 +112,12 @@ pub async fn get(ctx: &Context<'_>, id: Id) -> Result<Response> {
 pub async fn answer(ctx: &Context<'_>, id: Id) -> Result<Response> {
     let request: AnswerPairing = ctx.request.json()?;
     check_size("The message", request.msg_b.0.len(), SPAKE_BYTES)?;
-    check_size(
-        "The sealed key",
-        request.sealed.0.len(),
-        PAIRING_SEALED_BYTES,
-    )?;
     let account = ctx.account();
     let approver = ctx.caller.device_id();
     let moved = move_pairing(ctx, id, &[PairingState::Pending], async |pairing| {
         pairing.msg_b = Some(request.msg_b.clone());
-        pairing.sealed = Some(request.sealed.clone());
+        pairing.enc = Some(request.enc);
+        pairing.sealed = Some(request.sealed);
         pairing.approver = Some(approver);
         pairing.state = PairingState::Answered;
         let mut write = Write::new(());

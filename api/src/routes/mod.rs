@@ -46,10 +46,6 @@ pub const LABEL_BYTES: usize = 1024;
 pub const VERSION_BYTES: usize = 64;
 /// The most bytes of a SPAKE2 message, which is 33.
 pub const SPAKE_BYTES: usize = 64;
-/// The most bytes of the account key sealed in a pairing's answer.
-pub const PAIRING_SEALED_BYTES: usize = 256;
-/// The most bytes of either part of an account key sealed to a device.
-pub const SEALED_BYTES: usize = 256;
 
 /// Refuses a field of `len` bytes that may hold `max`.
 pub fn check_size(what: &str, len: usize, max: usize) -> Result<()> {

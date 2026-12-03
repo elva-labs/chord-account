@@ -6,6 +6,7 @@ pub mod clock;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod signing;
 pub mod storage;
 pub mod version;
 
@@ -13,7 +14,6 @@ mod auth;
 mod feed;
 mod rate;
 mod routes;
-mod signing;
 mod store;
 mod sweep;
 

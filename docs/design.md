@@ -751,14 +751,14 @@ The API and the issuer share one DynamoDB table with a string partition key `pk`
 |---|---|---|---|
 | `GITHUB#<hash>` | `LINK` | the account id, created | |
 | `ACCOUNT#<id>` | `META` | the account; see below | |
-| `ACCOUNT#<id>` | `KEYS` | the ASPK, the keyring, the newest epoch | |
-| `ACCOUNT#<id>` | `ROTATION#<to epoch>` | a rotation statement | |
+| `ACCOUNT#<id>` | `KEYS` | the ASPK, its Ed25519 half as `aspk` and its ML-DSA-65 half as `aspk_ml_dsa`; the keyring, the newest epoch | |
+| `ACCOUNT#<id>` | `ROTATION#<to epoch>` | a rotation statement: the epochs, created, the new ASPK as `aspk` and `aspk_ml_dsa`, and the signature's Ed25519 half as `signature` and its ML-DSA-65 half as `signature_ml_dsa` | |
 | `ACCOUNT#<id>` | `DEVICE#<device>` | a registered device; see below | |
 | `ACCOUNT#<id>` | `REVOKED#<device>` | removed at | after 31 days |
 | `ACCOUNT#<id>` | `REC#<kind>#<record>` | the record, with its size and the Chord version that wrote it | |
 | `ACCOUNT#<id>` | `HIST#<kind>#<record>#<version>` | a replaced version with its schema and writer, why, when | after 30 days |
 | `ACCOUNT#<id>` | `FEED#<n>` | the change | after 90 days |
-| `ACCOUNT#<id>` | `PAIRING#<pairing>` | the joiner's device id, platform, Chord version, SPAKE2 messages, X-Wing public key, the encapsulation `enc` and the sealed key, the answering device, state, created. Its id can start a pairing again once this item's time has passed | a day after it closes |
+| `ACCOUNT#<id>` | `PAIRING#<pairing>` | the joiner's device id, platform, Chord version, SPAKE2 messages, the joiner's X-Wing public key as `xwing`, once answered the encapsulation `enc` and the sealed key `sealed`, the answering device, state, created. Its id can start a pairing again once this item's time has passed | a day after it closes |
 | `ACCOUNT#<id>` | `TRANSCRIPT#<session>` | the life, the first and last committed segment, bytes, last upload, removed at, a revision, an open base's start and bytes, and while it is not removed `sweep_pk = HELD#<account id>#<generation>` and `sweep_due` its last upload | |
 | `ACCOUNT#<id>` | `TRIM#<session>` | segments of the transcript's earlier lives or below its first are left to remove: `sweep_pk = SWEEP` and `sweep_due` | |
 | `ACCOUNT#<id>` | `SEG#<session>#<life>#<n>` | size, SHA-256, epoch, base, more, state, upload id, the object's key, `begun`, when its last URL was issued, committed | |
@@ -813,13 +813,16 @@ The four items both functions read are fixed attribute by attribute, since each 
 
 | Attribute | Type | Holds |
 |---|---|---|
-| `dsk`, `dxk` | B | the public keys, 32 bytes each |
+| `dsk` | B | the DSK's Ed25519 public key, 32 bytes |
+| `dsk_ml_dsa` | B | the DSK's ML-DSA-65 public key, 1,952 bytes |
+| `dxk` | B | the DXK, an X-Wing public key, 1,216 bytes |
 | `created` | N | the certificate's time |
-| `signature` | B | the certificate's signature, 64 bytes |
+| `signature` | B | the certificate's Ed25519 signature, 64 bytes |
+| `signature_ml_dsa` | B | the certificate's ML-DSA-65 signature, 3,309 bytes |
 | `platform`, `chord_version` | S | |
 | `label` | B | the label's envelope |
 | `registered`, `last_seen` | N | |
-| `sealed` | M | after a rotation that kept the device: `epoch` N, and `enc` B and `key` B, the HPKE encapsulated key and the account key sealed with it |
+| `sealed` | M | after a rotation that kept the device: `epoch` N, and `enc` B and `key` B, the HPKE encapsulated key (1,120 bytes) and the account key sealed with it (32 bytes) |
 
 `REVOKED#<device>`. Only the API writes it, when a device is removed, when a pairing is declined, for every device at a sign-out everywhere, and at a reset for every device but the one that resets, which goes on as the first machine. The API reads it on every request, and the issuer when a refresh token is redeemed and when a sign-in carries a device hint.
 
