@@ -11,6 +11,7 @@ mod bytes;
 mod changes;
 mod devices;
 mod error;
+mod hybrid;
 mod keys;
 mod pairings;
 mod records;
@@ -23,6 +24,10 @@ pub use bytes::{Bytes, Fixed, Id, Key, ParseFixedError, Signature};
 pub use changes::{Change, Changes};
 pub use devices::{Device, DeviceCertificate, DeviceList, Platform, RegisterDevice, UpdateDevice};
 pub use error::{ErrorBody, ErrorCode};
+pub use hybrid::{
+    Encapsulated, ExchangeKey, HybridSignature, MlDsa65PublicKey, MlDsa65Signature,
+    SigningPublicKey,
+};
 pub use keys::{
     AccountKeys, CreateKeys, Keyring, OlderKey, RotateKeys, RotationStatement, SealedAccountKey,
     SealedKeyFor,

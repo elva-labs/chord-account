@@ -64,16 +64,17 @@ Chord keeps the key in the operating system's keychain, together with the accoun
 
 ### What is derived from it
 
-Two keys are derived with HKDF-SHA256 (RFC 5869), with the account key as input keying material and the 16 bytes of the account id as salt:
+Three keys are derived with HKDF-SHA256 (RFC 5869), with the account key as input keying material and the 16 bytes of the account id as salt:
 
 | Info | Length | Key |
 |---|---|---|
 | `chord account v1 kek` | 32 | the key-encryption key (KEK) |
 | `chord account v1 signing` | 32 | the Ed25519 seed of the account signing key (ASK) |
+| `chord account v1 signing ml-dsa-65` | 32 | the ML-DSA-65 seed ξ of the ASK, expanded with ML-DSA.KeyGen_internal of FIPS 204 |
 
-The server holds the public half of the account signing key, called the account signing public key (ASPK). It never holds the account key, the KEK or the ASK.
+The ASK is a hybrid key: an Ed25519 key and an ML-DSA-65 key, which sign together as described in [Signatures](#signatures). The server holds its public half, called the account signing public key (ASPK): the 32-byte Ed25519 public key and the 1,952-byte ML-DSA-65 public key. It never holds the account key, the KEK or the ASK.
 
-A machine that is given an account key checks it by deriving the ASK and comparing its public key with the ASPK the server returns. A wrong key is found this way without trying to decrypt anything.
+A machine that is given an account key checks it by deriving both halves of the ASK and comparing both public keys with the ASPK the server returns. A wrong key is found this way without trying to decrypt anything.
 
 ### Epoch keys and the keyring
 
@@ -130,24 +131,35 @@ A device label is padded to a fixed size instead: the name in UTF-8, cut at a ch
 
 ### Devices
 
-Each machine signed in to the account is a device. It has two key pairs of its own, generated on the machine and kept in its keychain:
+Each machine signed in to the account is a device. It has two keys of its own, generated on the machine and kept in its keychain:
 
-- the device signing key (DSK), Ed25519, which relay and remote sessions will use to prove which device is speaking;
-- the device exchange key (DXK), X25519, which a new account key is sealed to.
+- the device signing key (DSK), which relay and remote sessions will use to prove which device is speaking. Like the ASK it is a hybrid key: an Ed25519 key from 32 random bytes and an ML-DSA-65 key from a 32-byte random seed ξ. The keychain holds the two 32-byte seeds.
+- the device exchange key (DXK), an X-Wing key pair (draft-connolly-cfrg-xwing-kem), which a new account key is sealed to. Its secret is a 32-byte X-Wing decapsulation seed from the operating system's generator, from which X-Wing expands an ML-KEM-768 key and an X25519 key. Its public half is 1,216 bytes: the ML-KEM-768 encapsulation key (1,184) followed by the X25519 public key (32).
 
 A device is trusted only through a certificate signed by the account signing key. The certificate holds the account id, the device id, both public keys and the time it was made. The bytes signed are:
 
 ```
-lp("chord device v1") || lp(account id) || lp(device id) || DSK public (32) || DXK public (32) || created (u64)
+lp("chord device v2") || lp(account id) || lp(device id) || DSK Ed25519 public (32) || DSK ML-DSA-65 public (1,952) || DXK public (1,216) || created (u64)
 ```
 
-The API verifies the signature against the ASPK when a device registers and refuses a certificate that does not verify. The API's check keeps honest mistakes out; it is not what a machine relies on. A machine verifies a certificate itself, against the ASPK it trusts, before it uses a key from it for anything, and it trusts no key that comes without a certificate that verifies. Relay will do the same.
+The keys are written raw, without a length prefix, since each has a fixed length.
+
+The API verifies both signatures against the ASPK when a device registers and refuses a certificate that does not verify. The API's check keeps honest mistakes out; it is not what a machine relies on. A machine verifies a certificate itself, against the ASPK it trusts, before it uses a key from it for anything, and it trusts no key that comes without a certificate that verifies. Relay will do the same.
 
 A device's record on the server carries, in clear, its platform (`macos`, `linux`, `windows`), the Chord version it last reported, when it registered and when it was last seen. Its name, such as "Mac mini", is a label encrypted as above, because a machine's name is personal.
 
 A machine that signs in again registers its new device id and deletes the one before. A registration that a removal overtakes, because another machine removed the machine while it was out, ends with the removal winning: the machine drops its tokens and device keys as in [When a machine finds itself removed](#when-a-machine-finds-itself-removed), and keeps the device id the registration got, to delete at the next sign-in or registration, since the registration may have gone through. A sign-out waits for a registration that is out and then removes the device it made, so a registration never outlives the sign-out.
 
 The account counts the changes to its set of devices: the devices version starts at 0 and goes up by one each time a device registers, each time devices are removed, and each time the keys are rotated. The device list carries it.
+
+### Signatures
+
+A certificate and a rotation statement each carry two signatures over the same signed bytes, one by each half of the signing key:
+
+- Ed25519 as in RFC 8032. Verification uses `verify_strict`, which refuses small-order keys and non-canonical signatures.
+- ML-DSA-65 as in FIPS 204: ML-DSA.Sign, the pure variant and not the pre-hash one, with an empty context string. Signing is hedged, with the 32-byte `rnd` from the operating system's generator. Verification is ML-DSA.Verify with the empty context, which refuses a signature whose encoding is malformed.
+
+A verifier requires both. It checks that every key and signature has its exact length, then checks both signatures, and refuses when either fails. There is no form of a certificate or a statement that carries one half. The context string is empty because the signed bytes begin with a length-prefixed label of their own, which already tells every kind of message apart. The halves are not bound to each other, because no verifier accepts one half alone.
 
 ### A new account key
 
@@ -159,12 +171,12 @@ A person makes a new account key when the old one may be known to someone else, 
 4. shows the user the machines that will keep the key, each by its decrypted label and the time in its certificate, which the server cannot change, and below them the machines left out and why. The user can take a machine out of the list. Nothing is generated or sent until the user confirms;
 5. generates a new account key, derives the new KEK and ASK, and generates a new epoch key numbered one higher;
 6. builds a new keyring: the new epoch key under the wrap key from the new KEK, and every older epoch key, the previous newest one included, under the wrap key from the new epoch key;
-7. signs a rotation statement with the old ASK, over `lp("chord rotate v1") || lp(account id) || from epoch (u32) || to epoch (u32) || new ASPK (32) || created (u64)`;
+7. signs a rotation statement with both halves of the old ASK, over `lp("chord rotate v2") || lp(account id) || from epoch (u32) || to epoch (u32) || new ASPK Ed25519 (32) || new ASPK ML-DSA-65 (1,952) || created (u64)`;
 8. signs a new certificate with the new ASK for every device that stays, itself included;
-9. seals the new account key to every other device that stays with HPKE (RFC 9180, base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305: KEM id `0x0020`, KDF id `0x0001`, AEAD id `0x0003`) to the DXK in the certificate it verified, with info `lp("chord rekey v1") || lp(account id) || lp(device id) || to epoch (u32)` and no associated data;
+9. seals the new account key to every other device that stays with HPKE (RFC 9180, base mode, X-Wing, HKDF-SHA256, ChaCha20-Poly1305: KEM id `0x647a` as draft-ietf-hpke-pq gives it, KDF id `0x0001`, AEAD id `0x0003`) to the DXK in the certificate it verified, with info `lp("chord rekey v2") || lp(account id) || lp(device id) || to epoch (u32)` and no associated data. The sealed key is the 1,120-byte encapsulated key `enc` and 32 bytes of ciphertext, the 16-byte account key and its tag;
 10. sends all of it in one request, with the devices version it read.
 
-The API checks the statement's signature against the current ASPK, checks every new certificate against the new ASPK, and then replaces the ASPK, the keyring and the certificates in one transaction, which is conditioned on the devices version. When a device registered or was removed after the list was read, the request fails with `409 devices_changed`. The machine throws away the account key and the epoch key it generated and starts again from step 1, the confirmation included, so a device the rotating machine never saw cannot be dropped or kept by accident. Devices left out of the request are removed, which is how a machine is removed and the key replaced in one step.
+The API checks the statement's signatures against the current ASPK, checks every new certificate against the new ASPK, and then replaces the ASPK, the keyring and the certificates in one transaction, which is conditioned on the devices version. When a device registered or was removed after the list was read, the request fails with `409 devices_changed`. The machine throws away the account key and the epoch key it generated and starts again from step 1, the confirmation included, so a device the rotating machine never saw cannot be dropped or kept by accident. Devices left out of the request are removed, which is how a machine is removed and the key replaced in one step.
 
 Step 2 is what stops the server from adding a device of its own to the list and being handed the new key. The server cannot sign a certificate, so a device it invents fails the check.
 
@@ -182,24 +194,28 @@ A machine that has taken up the new epoch can still receive a record written und
 
 ### Libraries
 
-Chord implements the above with these crates, at these versions or later ones in the same series:
+Chord implements the above with these crates, at these versions or later ones in the same series, except where a version is exact:
 
 | Crate | Version | Used for | Notes |
 |---|---|---|---|
 | `hkdf`, `sha2` | 0.13, 0.11 | every derivation | |
 | `chacha20poly1305` | 0.11 | the envelope and the pairing seal, as `XChaCha20Poly1305` | audited by NCC Group in 2020 |
-| `ed25519-dalek` | 3.0 | certificates and rotation statements | every verification uses `verify_strict`, which refuses small-order keys and non-canonical signatures |
-| `x25519-dalek` | 3.0 | the DXK | needs the `static_secrets` feature, since the key is kept |
-| `hpke` | 0.15 | sealing a new account key | base mode, with the suite named above |
+| `ed25519-dalek` | 3.0 | the Ed25519 half of the ASK and the DSK | every verification uses `verify_strict` |
+| `ml-dsa` | 0.1.2 exactly | the ML-DSA-65 half of the ASK and the DSK | with the `zeroize` feature; see below |
+| `hpke` | 0.15.2 exactly | sealing a new account key | base mode, with the suite named above; with the features `x25519`, `mlkem`, `chacha` and `hkdfsha2` |
+| `x-wing` | 0.1.1 exactly | the DXK and the pairing's X-Wing key; also what `hpke` uses for X-Wing | see below |
+| `ml-kem` | 0.3.4 exactly | ML-KEM-768 inside X-Wing | see below |
 | `spake2` | 0.4.0 exactly | pairing | see below |
 | `zstd` | | transcript segments | |
 | `getrandom` | | every random value | |
 
+`ml-dsa`, `x-wing` and `ml-kem` have not been independently audited, and say so. They are accepted because each is used only beside a classical part that is audited or long reviewed: ML-DSA-65 signs beside Ed25519 and a verifier requires both, and X-Wing combines ML-KEM-768 with X25519 so that its secret holds while either does. A flaw in one of them loses the protection against a quantum computer and nothing more. That holds only if the combination is right, which the known-answer tests below check. They are pinned to exact versions so that an update is a decision.
+
 `spake2` has not been audited and says so. It is accepted because what it protects is narrow: one pairing, with one guess per pairing, bounded by the pairing's lifetime and the limits on starting one, and a flaw in it exposes nothing already stored. It is pinned to an exact version so that an update is a decision. The crate does not refuse every degenerate message, so Chord checks the other side's message itself before using it and ends the pairing when it does not decode to a point, or decodes to the identity or another point of small order.
 
-The API uses `ed25519-dalek`, with `verify_strict`, to verify certificates and rotation statements, and nothing else from this list.
+The API uses `ed25519-dalek`, with `verify_strict`, and `ml-dsa` to verify certificates and rotation statements as [Signatures](#signatures) describes, and nothing else from this list.
 
-The Chord implementation is published with test vectors: the account key's text form and checksum, every derivation (KEK, ASK, both wrap keys, each content key), the Padmé length and the label padding, an envelope of each kind with its associated data, a keyring with an older epoch, a certificate, a rotation statement, a sealed account key, a pairing exchange from code to opened seal, and a transcript head.
+The Chord implementation is published with test vectors: the account key's text form and checksum, every derivation (KEK, both halves of the ASK, both wrap keys, each content key), the Padmé length and the label padding, an envelope of each kind with its associated data, a keyring with an older epoch, a certificate, a rotation statement, a sealed account key, a pairing exchange from code to opened seal, and a transcript head. Every randomized step in them, ML-DSA's `rnd` and each X-Wing encapsulation, takes its randomness from the vector. Certificates and statements with one half corrupted, or with a half taken from another valid certificate, are among them and must be refused. Chord and the API also run known-answer tests against outside sources: the NIST ACVP vectors for ML-DSA-65 key generation, signing and verification, the test vectors of draft-connolly-cfrg-xwing-kem for X-Wing, and those of draft-ietf-hpke-pq for HPKE with X-Wing.
 
 ## Signing in
 
@@ -325,15 +341,15 @@ A machine that signs in to an account with keys needs the account key. It gets i
 - **The user types it.** Chord checks it against the ASPK, signs its own certificate and registers.
 - **Another machine approves it.** This is the default.
 
-Approval is a pairing over SPAKE2 with a six-digit code, using the `spake2` crate's Ed25519 group:
+Approval is a pairing over SPAKE2 with a six-digit code, using the `spake2` crate's Ed25519 group, combined with an X-Wing key so that a recorded pairing cannot be opened by solving discrete logarithms alone:
 
 1. The joining machine draws the code from the operating system's generator: it takes a random u32, draws again while the value is 4,294,000,000 or more, and keeps the value modulo 1,000,000, zero-padded to six digits. It shows the code as two groups of three, `482 913`. The code never leaves the machine.
-2. It chooses a pairing id and starts SPAKE2 as side A, with the code as password, identity A `lp("chord pairing v1 joiner") || lp(pairing id) || lp(joiner device id)` and identity B `lp("chord pairing v1 approver") || lp(pairing id) || lp(account id)`. It posts the pairing id, its SPAKE2 message, its platform and its Chord version to `POST /v1/pairings`. It does not send its name.
+2. It generates an ephemeral X-Wing key pair, kept in memory only, and chooses a pairing id. It starts SPAKE2 as side A, with the code as password, identity A `lp("chord pairing v2 joiner") || lp(pairing id) || lp(joiner device id) || lp(SHA-256 of the X-Wing public key)` and identity B `lp("chord pairing v1 approver") || lp(pairing id) || lp(account id)`. It posts the pairing id, its SPAKE2 message, the X-Wing public key, its platform and its Chord version to `POST /v1/pairings`. It does not send its name. Since the key's hash is in identity A, a server that swaps the key makes the two sides' SPAKE2 keys differ, as a wrong code does.
 3. The joining machine shows the code and tells the user to open Chord on a machine that is signed in. It names no machine and shows no list: device names are encrypted under a key it does not have yet, and the server keeps no record of which machines are running. Every registered machine sees the pairing through the change feed and shows a request with the platform, the Chord version and the time, a field for the code, "Not me" and "Approve".
-4. The user types the code shown on the new machine and presses Approve. The approving machine runs SPAKE2 as side B with the same identities and the typed code, derives `K = HKDF-SHA256(ikm = SPAKE2 key, salt = pairing id, info = "chord pairing v1 key")`, and posts its SPAKE2 message and the account key sealed under `K` to `POST /v1/pairings/<id>/answer`. The seal is XChaCha20-Poly1305 with a random nonce, written as nonce followed by ciphertext and tag, with associated data `lp("chord pairing v1 answer") || lp(account id) || lp(pairing id) || lp(joiner device id) || lp(approver device id)`.
-5. The joining machine polls its pairing, reads the answer, finishes SPAKE2, derives `K` and opens the seal. If the seal opens and the key derives the account's ASPK, it signs its certificate, registers, and reports `joined`. If not, the code was typed wrong or the answer did not come from a machine that knew it; it reports `mismatch`, and the pairing is over. The SPAKE2 state lives in memory only, so a restart of the joining machine ends the pairing and the user is shown a new code.
+4. The user types the code shown on the new machine and presses Approve. The approving machine runs SPAKE2 as side B with the same identities, the X-Wing key's hash taken from the pairing, and the typed code, and derives `K = HKDF-SHA256(ikm = SPAKE2 key, salt = pairing id, info = "chord pairing v1 key")`. It encapsulates to the joining machine's X-Wing key, which gives a 32-byte shared secret and a 1,120-byte ciphertext `enc`, and derives the seal key `S = HKDF-SHA256(ikm = K || X-Wing shared secret, salt = pairing id, info = "chord pairing v2 key")`, 32 bytes. It posts its SPAKE2 message, `enc` and the account key sealed under `S` to `POST /v1/pairings/<id>/answer`. The seal is XChaCha20-Poly1305 with a random nonce, written as nonce followed by ciphertext and tag, with associated data `lp("chord pairing v1 answer") || lp(account id) || lp(pairing id) || lp(joiner device id) || lp(approver device id)`.
+5. The joining machine polls its pairing, reads the answer, finishes SPAKE2, derives `K`, decapsulates `enc` with its X-Wing key, derives `S` and opens the seal. If the seal opens and the key derives the account's ASPK, it signs its certificate, registers, and reports `joined`. If not, the code was typed wrong or the answer did not come from a machine that knew it; it reports `mismatch`, and the pairing is over. The SPAKE2 state and the X-Wing key live in memory only, so a restart of the joining machine ends the pairing and the user is shown a new code.
 
-The seal is the key confirmation, in one direction. It opens only under the `K` both sides derive from the same code, so a seal that opens to a key deriving the account's ASPK proves to the joining machine that the answer came from a holder of the account key who knew the code. The approving machine gets its proof afterwards: it reads the pairing, and when the state is `joined` it fetches the new device and verifies its certificate against the ASPK. Only a machine that opened the seal could have signed it. The approving machine says the new machine has joined only after that check, and says the code did not match when the state is `mismatch`.
+The seal is the key confirmation, in one direction. It opens only under the `S` both sides derive from the same code, so a seal that opens to a key deriving the account's ASPK proves to the joining machine that the answer came from a holder of the account key who knew the code. The approving machine gets its proof afterwards: it reads the pairing, and when the state is `joined` it fetches the new device and verifies its certificate against the ASPK. Only a machine that opened the seal could have signed it. The approving machine says the new machine has joined only after that check, and says the code did not match when the state is `mismatch`.
 
 A pairing has one of these states, kept on the server, plus expired, which is `pending` or `answered` once the pairing's ten minutes have passed and is worked out when the pairing is read. A pairing that ended as `joined`, `mismatch` or `declined` reads as that for as long as it is kept:
 
@@ -355,7 +371,7 @@ A joining device has no certificate until it opens the seal. So "Not me" and "Ap
 
 A decline of an `answered` pairing can reach the server after the joining machine has read the answer and opened the seal. That machine then holds the account key, removed or not, and the declining machine cannot tell whether it does. So after "Not me" on a pairing that was `answered`, Chord suggests a new account key. It does so when this machine answered the pairing itself, when the server reports the pairing as answered, closed or declined by a device, and when the decline finds it closed already. What the server reports is not trusted to be whole: it can hide an answer given by another of the user's machines, and then no suggestion is made.
 
-A pairing takes one answer. An approving machine notes the pairing id when it answers, and answers a given id at most once, whatever state the server reports and however often it shows the pairing as pending again with a new SPAKE2 message, since each answer would be one more guess at the code for a server that answers in its place. It does not answer a pairing whose ten minutes have passed by its own clock, or a device it has removed. A pairing lives ten minutes, and an account can start five an hour. A server that answers in place of a machine has one guess at the code per pairing, a chance of one in a million.
+A pairing takes one answer. An approving machine notes the pairing id when it answers, and answers a given id at most once, whatever state the server reports and however often it shows the pairing as pending again with a new SPAKE2 message, since each answer would be one more guess at the code for a server that answers in its place. It does not answer a pairing whose ten minutes have passed by its own clock, or a device it has removed. A pairing lives ten minutes, and an account can start five an hour. A server that answers in place of a machine has one guess at the code per pairing, a chance of one in a million. A server that keeps the messages of a pairing, to try every code offline later, needs to break both SPAKE2's group and ML-KEM-768 to open the seal.
 
 While a pairing on the account is `pending` or `answered`, registered machines poll the change feed every three seconds instead of every five minutes, so the request appears while the user walks from one machine to the other and the outcome appears as it happens. The joining machine, which has no feed until it registers, polls `GET /v1/pairings/<id>` every three seconds.
 
@@ -720,7 +736,7 @@ The records limit is set where notes and the session list never meet it. Each se
 
 The API counts writes, uploads begun, pairings and resets in hourly counters on the account and answers `429 rate_limited` past them. Account deletions are counted under the `GITHUB#<hash>` partition instead, since each deletion lets the next sign-in create a new account, and a count on the account would go with it. The counters of records, bytes and assets say what the account holds now; what a reset left is counted nowhere until the sweep removes it, and the limit on resets bounds how much of it there can be.
 
-Some fields have limits of their own, in bytes: a device's label 1,024, a Chord version 64, a SPAKE2 message 64, the account key sealed in a pairing 256, and each part of an account key sealed in a rotation 256. The limit on registered devices can be set no higher than 32, because a reset removes every device in one transaction, and a DynamoDB transaction holds 100 items.
+Some fields have limits of their own, in bytes: a device's label 1,024, a Chord version 64, a SPAKE2 message 64, and the account key sealed in a pairing 256. Every key, signature and X-Wing ciphertext has its exact length and no other: an Ed25519 key 32 and signature 64, an ML-DSA-65 key 1,952 and signature 3,309, an X-Wing public key 1,216 and ciphertext 1,120, and the ciphertext of an account key sealed in a rotation 32. A certificate is about 8.8 KiB in JSON and a rotation statement about 7.2 KiB, so a rotation that keeps 32 devices is about 340 KiB, within the limit on a request body. The limit on registered devices can be set no higher than 32, because a reset removes every device in one transaction, and a DynamoDB transaction holds 100 items.
 
 In front of that are three coarser bounds. CloudFront's web ACL limits each IP address to 100 requests in five minutes on `/connect/*` and `/auth/*` and 1,500 on `/v1/*`. Each HTTP API throttles its stage to a burst of 2,000 and 1,000 requests a second; that throttle is one bucket for every caller, so it is set well above ordinary traffic and is there to bound cost, not to be fair. When the deployment reserves concurrency, each function has a reserved concurrency, which is the ceiling on what a flood can cost. When it does not, the functions share the account's concurrency limit, so a flood on one can use it up and throttle the others; the web ACL, the stage throttle and that limit are then the bounds. The reservation is to be switched on once the account's limit allows it.
 
