@@ -134,7 +134,7 @@ A device label is padded to a fixed size instead: the name in UTF-8, cut at a ch
 Each machine signed in to the account is a device. It has two keys of its own, generated on the machine and kept in its keychain:
 
 - the device signing key (DSK), which relay and remote sessions will use to prove which device is speaking. Like the ASK it is a hybrid key: an Ed25519 key from 32 random bytes and an ML-DSA-65 key from a 32-byte random seed ξ. The keychain holds the two 32-byte seeds.
-- the device exchange key (DXK), an X-Wing key pair (draft-connolly-cfrg-xwing-kem), which a new account key is sealed to. Its secret is a 32-byte X-Wing decapsulation seed from the operating system's generator, from which X-Wing expands an ML-KEM-768 key and an X25519 key. Its public half is 1,216 bytes: the ML-KEM-768 encapsulation key (1,184) followed by the X25519 public key (32).
+- the device exchange key (DXK), an X-Wing key pair (draft-connolly-cfrg-xwing-kem-11), which a new account key is sealed to. Its secret is a 32-byte X-Wing decapsulation seed from the operating system's generator, from which X-Wing expands an ML-KEM-768 key and an X25519 key. Its public half is 1,216 bytes: the ML-KEM-768 encapsulation key (1,184) followed by the X25519 public key (32).
 
 A device is trusted only through a certificate signed by the account signing key. The certificate holds the account id, the device id, both public keys and the time it was made. The bytes signed are:
 
@@ -202,7 +202,7 @@ Chord implements the above with these crates, at these versions or later ones in
 | `chacha20poly1305` | 0.11 | the envelope and the pairing seal, as `XChaCha20Poly1305` | audited by NCC Group in 2020 |
 | `ed25519-dalek` | 3.0 | the Ed25519 half of the ASK and the DSK | every verification uses `verify_strict` |
 | `ml-dsa` | 0.1.2 exactly | the ML-DSA-65 half of the ASK and the DSK | with the `zeroize` feature; see below |
-| `hpke` | 0.15.2 exactly | sealing a new account key | base mode, with the suite named above; with the features `x25519`, `mlkem`, `chacha` and `hkdfsha2` |
+| `hpke` | 0.15.2 exactly | sealing a new account key | base mode, with the suite named above; with `default-features = false` and the features `x25519`, `mlkem`, `chacha`, `hkdfsha2` and `alloc`, the last for single-shot `seal` and `open` |
 | `x-wing` | 0.1.1 exactly | the DXK and the pairing's X-Wing key; also what `hpke` uses for X-Wing | see below |
 | `ml-kem` | 0.3.4 exactly | ML-KEM-768 inside X-Wing | see below |
 | `spake2` | 0.4.0 exactly | pairing | see below |
@@ -215,7 +215,7 @@ Chord implements the above with these crates, at these versions or later ones in
 
 The API uses `ed25519-dalek`, with `verify_strict`, and `ml-dsa` to verify certificates and rotation statements as [Signatures](#signatures) describes, and nothing else from this list.
 
-The Chord implementation is published with test vectors: the account key's text form and checksum, every derivation (KEK, both halves of the ASK, both wrap keys, each content key), the Padmé length and the label padding, an envelope of each kind with its associated data, a keyring with an older epoch, a certificate, a rotation statement, a sealed account key, a pairing exchange from code to opened seal, and a transcript head. Every randomized step in them, ML-DSA's `rnd` and each X-Wing encapsulation, takes its randomness from the vector. Certificates and statements with one half corrupted, or with a half taken from another valid certificate, are among them and must be refused. Chord and the API also run known-answer tests against outside sources: the NIST ACVP vectors for ML-DSA-65 key generation, signing and verification, the test vectors of draft-connolly-cfrg-xwing-kem for X-Wing, and those of draft-ietf-hpke-pq for HPKE with X-Wing.
+The Chord implementation is published with test vectors: the account key's text form and checksum, every derivation (KEK, both halves of the ASK, both wrap keys, each content key), the Padmé length and the label padding, an envelope of each kind with its associated data, a keyring with an older epoch, a certificate, a rotation statement, a sealed account key, a pairing exchange from code to opened seal, and a transcript head. Every randomized step in them, ML-DSA's `rnd` and each X-Wing encapsulation, takes its randomness from the vector. Certificates and statements with one half corrupted, or with a half taken from another valid certificate, are among them and must be refused. Chord and the API also run known-answer tests against outside sources: the NIST ACVP vectors for ML-DSA-65 key generation, signing and verification, the test vectors of draft-connolly-cfrg-xwing-kem-11 for X-Wing, and those of draft-ietf-hpke-pq for HPKE with X-Wing.
 
 ## Signing in
 
