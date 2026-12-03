@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Bytes, Id, Platform};
+use crate::{Bytes, Encapsulated, ExchangeKey, Fixed, Id, Platform};
 
 /// `POST /v1/pairings`, made by the joining machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -8,6 +8,9 @@ pub struct StartPairing {
     pub pairing_id: Id,
     /// The joiner's SPAKE2 message.
     pub msg_a: Bytes,
+    /// The joiner's ephemeral X-Wing public key, which the approver
+    /// encapsulates to.
+    pub xwing: ExchangeKey,
     pub platform: Platform,
     pub chord_version: String,
 }
@@ -17,8 +20,11 @@ pub struct StartPairing {
 pub struct AnswerPairing {
     /// The approver's SPAKE2 message.
     pub msg_b: Bytes,
-    /// The account key, sealed under the key both sides derive.
-    pub sealed: Bytes,
+    /// The encapsulation to the joiner's X-Wing key.
+    pub enc: Encapsulated,
+    /// The account key, sealed under the key both sides derive: the 24-byte
+    /// nonce, then the 16-byte key and the 16-byte tag.
+    pub sealed: Fixed<56>,
 }
 
 /// `POST /v1/pairings/<id>/finish`, accepted only from the joining machine
@@ -61,6 +67,7 @@ pub struct Pairing {
     pub platform: Platform,
     pub chord_version: String,
     pub msg_a: Bytes,
+    pub xwing: ExchangeKey,
     pub created: u64,
     pub expires: u64,
     /// Present once answered.
@@ -69,8 +76,12 @@ pub struct Pairing {
     /// Present once answered, and only to the device that started it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msg_b: Option<Bytes>,
+    /// Present once answered, and only to the device that started it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sealed: Option<Bytes>,
+    pub enc: Option<Encapsulated>,
+    /// Present once answered, and only to the device that started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<Fixed<56>>,
 }
 
 /// `GET /v1/pairings`, those pending or answered.

@@ -80,7 +80,7 @@ One secret, on the `prod` environment:
 | --- | --- |
 | `GH_APP_CLIENT_SECRET` | A client secret of the GitHub App. |
 
-The CDK app receives the domain, the hosted zone and the client id as context values named `domain`, `hostedZone` and `githubClientId`. A fourth, `reserveConcurrency`, is `true` or `false` and is `false` when not given. A fifth, `minChordVersion`, sets the oldest Chord that may sync; it is `0.0.0` when not given, and the workflow does not pass it. Without `domain`, `npx cdk synth` uses a placeholder domain and stand-ins for the functions, so it needs nothing built. The client secret never passes through the CDK or CloudFormation. The main stack creates an empty Secrets Manager secret named `chord-account/github-app-client-secret`, and after each deploy the workflow writes the environment secret into it. When that secret does not exist yet, the step is skipped.
+The CDK app receives the domain, the hosted zone and the client id as context values named `domain`, `hostedZone` and `githubClientId`. A fourth, `reserveConcurrency`, is `true` or `false` and is `false` when not given. A fifth, `minChordVersion`, sets the oldest Chord that may sync. `cdk.json` sets it to `1.0.0-beta.16`, the first Chord built with wire 0.2.0, and the workflow does not pass it; it is `0.0.0` when given nowhere. Without `domain`, `npx cdk synth` uses a placeholder domain and stand-ins for the functions, so it needs nothing built. The client secret never passes through the CDK or CloudFormation. The main stack creates an empty Secrets Manager secret named `chord-account/github-app-client-secret`, and after each deploy the workflow writes the environment secret into it. When that secret does not exist yet, the step is skipped.
 
 ### Reserved concurrency
 
@@ -115,6 +115,8 @@ Its value is in no template, but anyone who can read a function's configuration 
 ## What outlives the stack
 
 The tables, the bucket for transcripts and assets, the KMS keys, the GitHub hash key and the client secret are retained when the main stack is deleted. The account table also has point-in-time recovery: it can be restored, as a new table, to any moment in the last 35 days, and deleted items stay in that history for as long. A re-created stack makes new, empty ones, without any existing account, unless the retained resources are imported into it, as `cdk import` does.
+
+The account table and the bucket for transcripts and assets are the second of each. The first pair holds the accounts made before wire 0.2.0, in a shape the API no longer reads. The stack no longer manages them, and they are retained, with the table's deletion protection still on, until they are deleted by hand.
 
 The client secret has a fixed name, so creating the stack again fails while a secret of that name exists. It is kept from the moment the stack that made it stands: when the stack's first creation fails and rolls back, the secret is deleted with it, so a second attempt does not meet the name. If it is scheduled for deletion, restore it first:
 
@@ -188,6 +190,7 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_LIMIT_WRITES_PER_HOUR` | Record writes and deletes an hour: 1200. |
 | `CHORD_LIMIT_SEGMENTS_PER_HOUR` | Segments begun an hour: 240. |
 | `CHORD_LIMIT_PAIRINGS_PER_HOUR` | Pairings started an hour: 5. |
+| `CHORD_LIMIT_ROTATIONS_PER_HOUR` | Rotations of the account key an hour: 5. |
 | `CHORD_LIMIT_RESETS_PER_HOUR` | Resets an hour: 2. |
 | `CHORD_LIMIT_DELETIONS_PER_HOUR` | Account deletions an hour by one GitHub user: 2. |
 

@@ -19,7 +19,9 @@ internal sealed class Storage : Construct
     public Storage(Construct scope, string id)
         : base(scope, id)
     {
-        AccountTable = NewTable("AccountTable", "pk", "sk", "ttl", pointInTimeRecovery: true);
+        // The account table and the bucket are the second of each. The first, which holds accounts in the
+        // shape from before wire 0.2.0, is retained outside the stack and read by nothing.
+        AccountTable = NewTable("AccountTableV2", "pk", "sk", "ttl", pointInTimeRecovery: true);
         // Keys only: an item's other attributes change on every write, and the sweep reads the item itself.
         AccountTable.AddGlobalSecondaryIndex(new GlobalSecondaryIndexProps
         {
@@ -46,7 +48,7 @@ internal sealed class Storage : Construct
 
         KeyRingTable = NewTable("KeyRingTable", "id");
 
-        Bucket = new Bucket(this, "Bucket", new BucketProps
+        Bucket = new Bucket(this, "BucketV2", new BucketProps
         {
             BlockPublicAccess = BlockPublicAccess.BLOCK_ALL,
             Encryption = BucketEncryption.S3_MANAGED,

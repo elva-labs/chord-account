@@ -33,6 +33,7 @@ internal sealed class MainStack : Stack
         ["CHORD_LIMIT_WRITES_PER_HOUR"] = 1_200,
         ["CHORD_LIMIT_SEGMENTS_PER_HOUR"] = 240,
         ["CHORD_LIMIT_PAIRINGS_PER_HOUR"] = 5,
+        ["CHORD_LIMIT_ROTATIONS_PER_HOUR"] = 5,
     };
 
     public MainStack(Construct scope, string id, Settings settings, EdgeStack edge, IStackProps props)

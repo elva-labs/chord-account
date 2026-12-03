@@ -64,7 +64,7 @@ pub struct Fixed<const N: usize>(pub [u8; N]);
 /// An account, device, pairing, asset or session id: 16 random bytes.
 pub type Id = Fixed<16>;
 
-/// An Ed25519 or X25519 public key.
+/// 32 bytes, such as an Ed25519 public key.
 pub type Key = Fixed<32>;
 
 /// An Ed25519 signature.

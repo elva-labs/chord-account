@@ -1,0 +1,324 @@
+//! The API's signature checks against pinned hybrid certificates and a
+//! pinned rotation statement. The vectors in `vectors/hybrid.json` are made
+//! from the fixed seeds and `rnd` values below with `ed25519-dalek`,
+//! `ml-dsa` and `x-wing` at the versions the design pins, and Chord's own
+//! signing gives the same bytes from the same inputs.
+//!
+//! `CHORD_WRITE_VECTORS=1 cargo test -p chord-account-api --test signing the_vectors_are`
+//! writes the file again.
+
+mod support;
+
+use chord_account_api::signing::{certificate_verifies, statement_verifies};
+use chord_account_wire::{DeviceCertificate, Fixed, Id, RotationStatement, SigningPublicKey};
+use serde_json::{Value, json};
+use support::{HybridKey, device_keys, hex};
+
+const VECTORS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/hybrid.json");
+
+const ACCOUNT: [u8; 16] = [0x0a; 16];
+const ASK: ([u8; 32], [u8; 32]) = ([0x11; 32], [0x12; 32]);
+const NEW_ASK: ([u8; 32], [u8; 32]) = ([0x21; 32], [0x22; 32]);
+const ROTATION_CREATED: u64 = 1_800_000_100;
+const ROTATION_RND: [u8; 32] = [0x51; 32];
+
+/// A device's inputs: its id, the seeds of its DSK's two halves and of its
+/// DXK, the certificate's time, and ML-DSA's `rnd` for its signature.
+struct DeviceInputs {
+    id: [u8; 16],
+    dsk_ed25519: [u8; 32],
+    dsk_ml_dsa: [u8; 32],
+    dxk: [u8; 32],
+    created: u64,
+    rnd: [u8; 32],
+}
+
+const DEVICES: [DeviceInputs; 2] = [
+    DeviceInputs {
+        id: [0x31; 16],
+        dsk_ed25519: [0x32; 32],
+        dsk_ml_dsa: [0x33; 32],
+        dxk: [0x34; 32],
+        created: 1_800_000_000,
+        rnd: [0x35; 32],
+    },
+    DeviceInputs {
+        id: [0x41; 16],
+        dsk_ed25519: [0x42; 32],
+        dsk_ml_dsa: [0x43; 32],
+        dxk: [0x44; 32],
+        created: 1_800_000_050,
+        rnd: [0x45; 32],
+    },
+];
+
+fn key_vector((ed25519, ml_dsa): ([u8; 32], [u8; 32])) -> Value {
+    json!({
+        "ed25519_seed": hex(&ed25519),
+        "ml_dsa_seed": hex(&ml_dsa),
+        "public": HybridKey::from_seeds(ed25519, ml_dsa).public(),
+    })
+}
+
+/// The vectors as the inputs give them.
+fn generate() -> Value {
+    let account = Id::from(ACCOUNT);
+    let ask = HybridKey::from_seeds(ASK.0, ASK.1);
+    let new_ask = HybridKey::from_seeds(NEW_ASK.0, NEW_ASK.1);
+    let certificates: Vec<Value> = DEVICES
+        .iter()
+        .map(|device| {
+            let certificate = support::certificate(
+                &ask,
+                account,
+                Id::from(device.id),
+                device_keys(device.dsk_ed25519, device.dsk_ml_dsa, device.dxk),
+                device.created,
+                device.rnd,
+            );
+            json!({
+                "dsk_ed25519_seed": hex(&device.dsk_ed25519),
+                "dsk_ml_dsa_seed": hex(&device.dsk_ml_dsa),
+                "dxk_seed": hex(&device.dxk),
+                "ml_dsa_rnd": hex(&device.rnd),
+                "signing_bytes": hex(&certificate.signing_bytes()),
+                "certificate": certificate,
+            })
+        })
+        .collect();
+    let statement = support::statement(&ask, &new_ask, account, 1, ROTATION_CREATED, ROTATION_RND);
+    json!({
+        "account_id": hex(&ACCOUNT),
+        "ask": key_vector(ASK),
+        "new_ask": key_vector(NEW_ASK),
+        "certificates": certificates,
+        "rotation": {
+            "ml_dsa_rnd": hex(&ROTATION_RND),
+            "signing_bytes": hex(&statement.signing_bytes()),
+            "statement": statement,
+        },
+    })
+}
+
+struct Vectors {
+    aspk: SigningPublicKey,
+    new_aspk: SigningPublicKey,
+    certificates: Vec<DeviceCertificate>,
+    statement: RotationStatement,
+}
+
+fn vectors() -> Vectors {
+    let text = std::fs::read_to_string(VECTORS).expect("the vectors are there");
+    let file: Value = serde_json::from_str(&text).expect("the vectors are JSON");
+    fn read<T: serde::de::DeserializeOwned>(value: &Value) -> T {
+        serde_json::from_value(value.clone()).expect("a wire type")
+    }
+    Vectors {
+        aspk: read(&file["ask"]["public"]),
+        new_aspk: read(&file["new_ask"]["public"]),
+        certificates: file["certificates"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|entry| read(&entry["certificate"]))
+            .collect(),
+        statement: read(&file["rotation"]["statement"]),
+    }
+}
+
+#[test]
+fn the_vectors_are_what_the_inputs_give() {
+    let generated = generate();
+    if std::env::var_os("CHORD_WRITE_VECTORS").is_some() {
+        let text = serde_json::to_string_pretty(&generated).expect("JSON") + "\n";
+        std::fs::write(VECTORS, text).expect("the vectors are written");
+    }
+    let text = std::fs::read_to_string(VECTORS).expect("the vectors are there");
+    let pinned: Value = serde_json::from_str(&text).expect("the vectors are JSON");
+    assert_eq!(pinned, generated);
+}
+
+#[test]
+fn the_vectors_have_the_lengths_the_design_gives() {
+    let text = std::fs::read_to_string(VECTORS).expect("the vectors are there");
+    let file: Value = serde_json::from_str(&text).expect("the vectors are JSON");
+    let bytes = |value: &Value| value.as_str().expect("hex").len() / 2;
+    for entry in file["certificates"].as_array().expect("a list") {
+        assert_eq!(bytes(&entry["signing_bytes"]), 3_267);
+    }
+    assert_eq!(bytes(&file["rotation"]["signing_bytes"]), 2_039);
+}
+
+#[test]
+fn pinned_certificates_and_statement_verify() {
+    let v = vectors();
+    for certificate in &v.certificates {
+        assert!(certificate_verifies(certificate, &v.aspk));
+        assert!(!certificate_verifies(certificate, &v.new_aspk));
+    }
+    assert!(statement_verifies(&v.statement, &v.aspk));
+    assert!(!statement_verifies(&v.statement, &v.new_aspk));
+    assert_eq!(v.statement.aspk, v.new_aspk);
+}
+
+/// Whether one half alone verifies, checked outside the API, so a refusal
+/// below is shown to come from the other half.
+fn ed25519_alone(key: &SigningPublicKey, message: &[u8], signature: &Fixed<64>) -> bool {
+    let key = ed25519_dalek::VerifyingKey::from_bytes(key.ed25519.as_bytes()).expect("a key");
+    key.verify_strict(
+        message,
+        &ed25519_dalek::Signature::from_bytes(signature.as_bytes()),
+    )
+    .is_ok()
+}
+
+fn ml_dsa_alone(key: &SigningPublicKey, message: &[u8], signature: &Fixed<3309>) -> bool {
+    use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65};
+    let key = EncodedVerifyingKey::<MlDsa65>::try_from(&key.ml_dsa_65.as_bytes()[..]).unwrap();
+    let signature = EncodedSignature::<MlDsa65>::try_from(&signature.as_bytes()[..]).unwrap();
+    ml_dsa::Signature::<MlDsa65>::decode(&signature).is_some_and(|signature| {
+        ml_dsa::VerifyingKey::<MlDsa65>::decode(&key).verify_with_context(message, b"", &signature)
+    })
+}
+
+#[test]
+fn a_certificate_with_one_bad_half_is_refused() {
+    let v = vectors();
+    let good = &v.certificates[0];
+    let message = good.signing_bytes();
+
+    let mut ml_dsa_corrupted = good.clone();
+    ml_dsa_corrupted.signature.ml_dsa_65.0[0] ^= 1;
+    assert!(ed25519_alone(
+        &v.aspk,
+        &message,
+        &ml_dsa_corrupted.signature.ed25519
+    ));
+    assert!(!certificate_verifies(&ml_dsa_corrupted, &v.aspk));
+
+    let mut ed25519_corrupted = good.clone();
+    ed25519_corrupted.signature.ed25519.0[0] ^= 1;
+    assert!(ml_dsa_alone(
+        &v.aspk,
+        &message,
+        &ed25519_corrupted.signature.ml_dsa_65
+    ));
+    assert!(!certificate_verifies(&ed25519_corrupted, &v.aspk));
+}
+
+#[test]
+fn a_half_taken_from_another_valid_certificate_is_refused() {
+    let v = vectors();
+    let (first, second) = (&v.certificates[0], &v.certificates[1]);
+    assert!(certificate_verifies(second, &v.aspk));
+
+    let mut ml_dsa_swapped = first.clone();
+    ml_dsa_swapped.signature.ml_dsa_65 = second.signature.ml_dsa_65;
+    assert!(!certificate_verifies(&ml_dsa_swapped, &v.aspk));
+
+    let mut ed25519_swapped = first.clone();
+    ed25519_swapped.signature.ed25519 = second.signature.ed25519;
+    assert!(!certificate_verifies(&ed25519_swapped, &v.aspk));
+
+    // The statement's halves are valid signatures by the same key, over
+    // other bytes.
+    let mut from_statement = first.clone();
+    from_statement.signature.ml_dsa_65 = v.statement.signature.ml_dsa_65;
+    assert!(!certificate_verifies(&from_statement, &v.aspk));
+}
+
+#[test]
+fn a_key_whose_halves_are_from_two_keys_is_refused() {
+    let v = vectors();
+    let mixed = SigningPublicKey {
+        ed25519: v.aspk.ed25519,
+        ml_dsa_65: v.new_aspk.ml_dsa_65,
+    };
+    assert!(!certificate_verifies(&v.certificates[0], &mixed));
+    let mixed = SigningPublicKey {
+        ed25519: v.new_aspk.ed25519,
+        ml_dsa_65: v.aspk.ml_dsa_65,
+    };
+    assert!(!certificate_verifies(&v.certificates[0], &mixed));
+}
+
+#[test]
+fn a_malformed_ml_dsa_hint_is_refused() {
+    use ml_dsa::{EncodedSignature, MlDsa65};
+    let v = vectors();
+    let mut malformed = v.certificates[0].clone();
+    // The last byte of an ML-DSA-65 signature is the hint's count for its
+    // last row, which is at most ω = 55.
+    malformed.signature.ml_dsa_65.0[3308] = 0xff;
+    let encoded =
+        EncodedSignature::<MlDsa65>::try_from(&malformed.signature.ml_dsa_65.as_bytes()[..])
+            .unwrap();
+    assert!(ml_dsa::Signature::<MlDsa65>::decode(&encoded).is_none());
+    assert!(!certificate_verifies(&malformed, &v.aspk));
+}
+
+#[test]
+fn a_certificate_changed_after_signing_is_refused() {
+    let v = vectors();
+    let good = &v.certificates[0];
+
+    let mut later = good.clone();
+    later.created += 1;
+    assert!(!certificate_verifies(&later, &v.aspk));
+
+    let mut other_dxk = good.clone();
+    other_dxk.dxk = v.certificates[1].dxk;
+    assert!(!certificate_verifies(&other_dxk, &v.aspk));
+
+    let mut other_dsk = good.clone();
+    other_dsk.dsk.ml_dsa_65 = v.certificates[1].dsk.ml_dsa_65;
+    assert!(!certificate_verifies(&other_dsk, &v.aspk));
+}
+
+#[test]
+fn the_same_fields_under_the_v1_label_are_refused() {
+    let v = vectors();
+    let ask = HybridKey::from_seeds(ASK.0, ASK.1);
+    let good = &v.certificates[0];
+    let v2 = good.signing_bytes();
+    let label = b"chord device v2";
+    assert_eq!(&v2[4..4 + label.len()], label);
+    let mut v1 = v2.clone();
+    v1[4..4 + label.len()].copy_from_slice(b"chord device v1");
+    let mut relabelled = good.clone();
+    relabelled.signature = ask.sign(&v1, DEVICES[0].rnd);
+    assert!(!certificate_verifies(&relabelled, &v.aspk));
+}
+
+#[test]
+fn a_statement_with_one_bad_half_is_refused() {
+    let v = vectors();
+    let good = &v.statement;
+    let message = good.signing_bytes();
+
+    let mut ml_dsa_corrupted = good.clone();
+    ml_dsa_corrupted.signature.ml_dsa_65.0[100] ^= 1;
+    assert!(ed25519_alone(
+        &v.aspk,
+        &message,
+        &ml_dsa_corrupted.signature.ed25519
+    ));
+    assert!(!statement_verifies(&ml_dsa_corrupted, &v.aspk));
+
+    let mut ed25519_corrupted = good.clone();
+    ed25519_corrupted.signature.ed25519.0[10] ^= 1;
+    assert!(ml_dsa_alone(
+        &v.aspk,
+        &message,
+        &ed25519_corrupted.signature.ml_dsa_65
+    ));
+    assert!(!statement_verifies(&ed25519_corrupted, &v.aspk));
+
+    let mut from_certificate = good.clone();
+    from_certificate.signature.ed25519 = v.certificates[0].signature.ed25519;
+    assert!(!statement_verifies(&from_certificate, &v.aspk));
+
+    let mut other_key = good.clone();
+    other_key.aspk.ml_dsa_65 = v.aspk.ml_dsa_65;
+    assert!(!statement_verifies(&other_key, &v.aspk));
+}

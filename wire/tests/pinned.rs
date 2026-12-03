@@ -1,5 +1,7 @@
 //! The serialized form of every type, pinned. A test here changes only in a
-//! way the version before can still read.
+//! way the version before can still read. The forms of 0.2.0, pinned before
+//! the account's 1.0 launch, are the one exception, which `docs/design.md`
+//! records under "Older and newer Chord".
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -12,10 +14,47 @@ use serde_json::Value;
 const ACCOUNT: &str = "AQEBAQEBAQEBAQEBAQEBAQ";
 const DEVICE: &str = "AgICAgICAgICAgICAgICAg";
 const OTHER: &str = "AwMDAwMDAwMDAwMDAwMDAw";
-const DSK: &str = "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ";
-const DXK: &str = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU";
-const SIG: &str =
+const ED_KEY: &str = "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ";
+const ED_SIG: &str =
     "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBg";
+const SEALED_KEY: &str = "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo";
+
+/// The base64url of a run of one byte value: its four characters for every
+/// three bytes, then the characters of what is left over. Written out rather
+/// than encoded, so the pinned forms do not depend on the encoder they test.
+fn run(four: &str, times: usize, rest: &str) -> String {
+    format!("{}{rest}", four.repeat(times))
+}
+
+/// 1,952 bytes of 7.
+fn ml_dsa_key() -> String {
+    run("BwcH", 650, "Bwc")
+}
+
+/// 3,309 bytes of 8.
+fn ml_dsa_sig() -> String {
+    run("CAgI", 1103, "")
+}
+
+/// 1,216 bytes of 5.
+fn dxk() -> String {
+    run("BQUF", 405, "BQ")
+}
+
+/// 1,120 bytes of 9.
+fn enc() -> String {
+    run("CQkJ", 373, "CQ")
+}
+
+/// 56 bytes of 12.
+fn pairing_seal() -> String {
+    run("DAwM", 18, "DAw")
+}
+
+/// 1,216 bytes of 11.
+fn pairing_key() -> String {
+    run("CwsL", 405, "Cw")
+}
 
 fn id(byte: u8) -> Id {
     Fixed([byte; 16])
@@ -64,20 +103,60 @@ fn reads<T: DeserializeOwned + PartialEq + Debug>(json: &str, value: &T) {
     assert_eq!(&serde_json::from_str::<T>(json).unwrap(), value, "{json}");
 }
 
+fn signing_key() -> SigningPublicKey {
+    SigningPublicKey {
+        ed25519: Fixed([4; 32]),
+        ml_dsa_65: Fixed([7; 1952]),
+    }
+}
+
+fn signing_key_json() -> String {
+    format!(r#"{{"ed25519":"{ED_KEY}","ml_dsa_65":"{}"}}"#, ml_dsa_key())
+}
+
+fn signature() -> HybridSignature {
+    HybridSignature {
+        ed25519: Fixed([6; 64]),
+        ml_dsa_65: Fixed([8; 3309]),
+    }
+}
+
+fn signature_json() -> String {
+    format!(r#"{{"ed25519":"{ED_SIG}","ml_dsa_65":"{}"}}"#, ml_dsa_sig())
+}
+
 fn certificate() -> DeviceCertificate {
     DeviceCertificate {
         account_id: id(1),
         device_id: id(2),
-        dsk: Fixed([4; 32]),
-        dxk: Fixed([5; 32]),
+        dsk: signing_key(),
+        dxk: Fixed([5; 1216]),
         created: 1_764_316_800,
-        signature: Fixed([6; 64]),
+        signature: signature(),
     }
 }
 
 fn certificate_json() -> String {
     format!(
-        r#"{{"account_id":"{ACCOUNT}","device_id":"{DEVICE}","dsk":"{DSK}","dxk":"{DXK}","created":1764316800,"signature":"{SIG}"}}"#
+        r#"{{"account_id":"{ACCOUNT}","device_id":"{DEVICE}","dsk":{},"dxk":"{}","created":1764316800,"signature":{}}}"#,
+        signing_key_json(),
+        dxk(),
+        signature_json()
+    )
+}
+
+fn sealed_key() -> SealedAccountKey {
+    SealedAccountKey {
+        epoch: 2,
+        enc: Fixed([9; 1120]),
+        ciphertext: Fixed([10; 32]),
+    }
+}
+
+fn sealed_key_json() -> String {
+    format!(
+        r#"{{"epoch":2,"enc":"{}","ciphertext":"{SEALED_KEY}"}}"#,
+        enc()
     )
 }
 
@@ -137,15 +216,17 @@ fn statement() -> RotationStatement {
         account_id: id(1),
         from_epoch: 1,
         to_epoch: 2,
-        aspk: Fixed([4; 32]),
+        aspk: signing_key(),
         created: 1_764_316_800,
-        signature: Fixed([6; 64]),
+        signature: signature(),
     }
 }
 
 fn statement_json() -> String {
     format!(
-        r#"{{"account_id":"{ACCOUNT}","from_epoch":1,"to_epoch":2,"aspk":"{DSK}","created":1764316800,"signature":"{SIG}"}}"#
+        r#"{{"account_id":"{ACCOUNT}","from_epoch":1,"to_epoch":2,"aspk":{},"created":1764316800,"signature":{}}}"#,
+        signing_key_json(),
+        signature_json()
     )
 }
 
@@ -272,35 +353,41 @@ fn keys() {
     pin(&keyring(), KEYRING_JSON);
     pin(
         &AccountKeys {
-            aspk: Fixed([4; 32]),
+            aspk: signing_key(),
             keyring: keyring(),
             rotations: vec![],
         },
-        &format!(r#"{{"aspk":"{DSK}","keyring":{KEYRING_JSON}}}"#),
+        &format!(
+            r#"{{"aspk":{},"keyring":{KEYRING_JSON}}}"#,
+            signing_key_json()
+        ),
     );
     pin(
         &AccountKeys {
-            aspk: Fixed([4; 32]),
+            aspk: signing_key(),
             keyring: keyring(),
             rotations: vec![statement()],
         },
         &format!(
-            r#"{{"aspk":"{DSK}","keyring":{KEYRING_JSON},"rotations":[{}]}}"#,
+            r#"{{"aspk":{},"keyring":{KEYRING_JSON},"rotations":[{}]}}"#,
+            signing_key_json(),
             statement_json()
         ),
     );
     pin(
         &CreateKeys {
-            aspk: Fixed([4; 32]),
+            aspk: signing_key(),
             keyring: keyring(),
             device: register(),
         },
         &format!(
-            r#"{{"aspk":"{DSK}","keyring":{KEYRING_JSON},"device":{}}}"#,
+            r#"{{"aspk":{},"keyring":{KEYRING_JSON},"device":{}}}"#,
+            signing_key_json(),
             register_json()
         ),
     );
     pin(&statement(), &statement_json());
+    pin(&sealed_key(), &sealed_key_json());
     pin(
         &RotateKeys {
             statement: statement(),
@@ -308,18 +395,15 @@ fn keys() {
             certificates: vec![certificate()],
             sealed: vec![SealedKeyFor {
                 device_id: id(3),
-                key: SealedAccountKey {
-                    epoch: 2,
-                    enc: bytes("wrapped"),
-                    ciphertext: bytes("body"),
-                },
+                key: sealed_key(),
             }],
             devices_version: 7,
         },
         &format!(
-            r#"{{"statement":{},"keyring":{KEYRING_JSON},"certificates":[{}],"sealed":[{{"device_id":"{OTHER}","key":{{"epoch":2,"enc":"d3JhcHBlZA","ciphertext":"Ym9keQ"}}}}],"devices_version":7}}"#,
+            r#"{{"statement":{},"keyring":{KEYRING_JSON},"certificates":[{}],"sealed":[{{"device_id":"{OTHER}","key":{}}}],"devices_version":7}}"#,
             statement_json(),
-            certificate_json()
+            certificate_json(),
+            sealed_key_json()
         ),
     );
 }
@@ -507,19 +591,26 @@ fn pairings() {
         &StartPairing {
             pairing_id: id(3),
             msg_a: bytes("body"),
+            xwing: Fixed([11; 1216]),
             platform: Platform::Windows,
             chord_version: "1.0.0".into(),
         },
         &format!(
-            r#"{{"pairing_id":"{OTHER}","msg_a":"Ym9keQ","platform":"windows","chord_version":"1.0.0"}}"#
+            r#"{{"pairing_id":"{OTHER}","msg_a":"Ym9keQ","xwing":"{}","platform":"windows","chord_version":"1.0.0"}}"#,
+            pairing_key()
         ),
     );
     pin(
         &AnswerPairing {
             msg_b: bytes("body"),
-            sealed: bytes("wrapped"),
+            enc: Fixed([9; 1120]),
+            sealed: Fixed([12; 56]),
         },
-        r#"{"msg_b":"Ym9keQ","sealed":"d3JhcHBlZA"}"#,
+        &format!(
+            r#"{{"msg_b":"Ym9keQ","enc":"{}","sealed":"{}"}}"#,
+            enc(),
+            pairing_seal()
+        ),
     );
     pin(
         &FinishPairing {
@@ -535,14 +626,17 @@ fn pairings() {
         platform: Platform::Macos,
         chord_version: "1.0.0".into(),
         msg_a: bytes("body"),
+        xwing: Fixed([11; 1216]),
         created: 1_764_316_800,
         expires: 1_764_317_400,
         approver_device_id: None,
         msg_b: None,
+        enc: None,
         sealed: None,
     };
     let pending_json = format!(
-        r#"{{"id":"{OTHER}","state":"pending","joiner_device_id":"{DEVICE}","platform":"macos","chord_version":"1.0.0","msg_a":"Ym9keQ","created":1764316800,"expires":1764317400}}"#
+        r#"{{"id":"{OTHER}","state":"pending","joiner_device_id":"{DEVICE}","platform":"macos","chord_version":"1.0.0","msg_a":"Ym9keQ","xwing":"{}","created":1764316800,"expires":1764317400}}"#,
+        pairing_key()
     );
     pin(&pending, &pending_json);
     pin(
@@ -550,11 +644,15 @@ fn pairings() {
             state: PairingState::Answered,
             approver_device_id: Some(id(1)),
             msg_b: Some(bytes("body")),
-            sealed: Some(bytes("wrapped")),
+            enc: Some(Fixed([9; 1120])),
+            sealed: Some(Fixed([12; 56])),
             ..pending.clone()
         },
         &format!(
-            r#"{{"id":"{OTHER}","state":"answered","joiner_device_id":"{DEVICE}","platform":"macos","chord_version":"1.0.0","msg_a":"Ym9keQ","created":1764316800,"expires":1764317400,"approver_device_id":"{ACCOUNT}","msg_b":"Ym9keQ","sealed":"d3JhcHBlZA"}}"#
+            r#"{{"id":"{OTHER}","state":"answered","joiner_device_id":"{DEVICE}","platform":"macos","chord_version":"1.0.0","msg_a":"Ym9keQ","xwing":"{}","created":1764316800,"expires":1764317400,"approver_device_id":"{ACCOUNT}","msg_b":"Ym9keQ","enc":"{}","sealed":"{}"}}"#,
+            pairing_key(),
+            enc(),
+            pairing_seal()
         ),
     );
     pin(
@@ -729,26 +827,183 @@ fn transcripts_and_assets() {
 fn signing_bytes_follow_the_design() {
     let mut expected = Vec::new();
     expected.extend_from_slice(&15u32.to_be_bytes());
-    expected.extend_from_slice(b"chord device v1");
+    expected.extend_from_slice(b"chord device v2");
     expected.extend_from_slice(&16u32.to_be_bytes());
     expected.extend_from_slice(&[1; 16]);
     expected.extend_from_slice(&16u32.to_be_bytes());
     expected.extend_from_slice(&[2; 16]);
     expected.extend_from_slice(&[4; 32]);
-    expected.extend_from_slice(&[5; 32]);
+    expected.extend_from_slice(&[7; 1952]);
+    expected.extend_from_slice(&[5; 1216]);
     expected.extend_from_slice(&1_764_316_800u64.to_be_bytes());
+    assert_eq!(expected.len(), 3267);
     assert_eq!(certificate().signing_bytes(), expected);
 
     let mut expected = Vec::new();
     expected.extend_from_slice(&15u32.to_be_bytes());
-    expected.extend_from_slice(b"chord rotate v1");
+    expected.extend_from_slice(b"chord rotate v2");
     expected.extend_from_slice(&16u32.to_be_bytes());
     expected.extend_from_slice(&[1; 16]);
     expected.extend_from_slice(&1u32.to_be_bytes());
     expected.extend_from_slice(&2u32.to_be_bytes());
     expected.extend_from_slice(&[4; 32]);
+    expected.extend_from_slice(&[7; 1952]);
     expected.extend_from_slice(&1_764_316_800u64.to_be_bytes());
+    assert_eq!(expected.len(), 2039);
     assert_eq!(statement().signing_bytes(), expected);
+}
+
+#[test]
+fn key_and_signature_lengths_are_the_published_ones() {
+    use std::mem::size_of;
+    // FIPS 204, ML-DSA-65.
+    assert_eq!(size_of::<MlDsa65PublicKey>(), 1952);
+    assert_eq!(size_of::<MlDsa65Signature>(), 3309);
+    // draft-connolly-cfrg-xwing-kem: ML-KEM-768 (FIPS 203) then X25519.
+    assert_eq!(size_of::<ExchangeKey>(), 1184 + 32);
+    assert_eq!(size_of::<Encapsulated>(), 1088 + 32);
+    // RFC 8032, Ed25519.
+    assert_eq!(size_of::<SigningPublicKey>(), 32 + 1952);
+    assert_eq!(size_of::<HybridSignature>(), 64 + 3309);
+}
+
+#[test]
+fn a_key_or_signature_is_read_whole_or_not_at_all() {
+    let fails = |json: String, what: &str| {
+        assert!(
+            serde_json::from_str::<DeviceCertificate>(&json).is_err(),
+            "{what}"
+        );
+    };
+    let good = certificate_json();
+    assert!(serde_json::from_str::<DeviceCertificate>(&good).is_ok());
+
+    let v1 = format!(
+        r#"{{"account_id":"{ACCOUNT}","device_id":"{DEVICE}","dsk":"{ED_KEY}","dxk":"{ED_KEY}","created":1764316800,"signature":"{ED_SIG}"}}"#
+    );
+    fails(v1, "a v1 certificate");
+    let ed25519_only = format!(r#"{{"ed25519":"{ED_SIG}"}}"#);
+    fails(
+        good.replace(&signature_json(), &ed25519_only),
+        "a signature with the Ed25519 half alone",
+    );
+    let ml_dsa_only = format!(r#"{{"ml_dsa_65":"{}"}}"#, ml_dsa_sig());
+    fails(
+        good.replace(&signature_json(), &ml_dsa_only),
+        "a signature with the ML-DSA-65 half alone",
+    );
+    let ed25519_key_only = format!(r#"{{"ed25519":"{ED_KEY}"}}"#);
+    fails(
+        good.replace(&signing_key_json(), &ed25519_key_only),
+        "a device signing key with the Ed25519 half alone",
+    );
+    // Dropping the last four characters takes three bytes off.
+    let short_sig = ml_dsa_sig();
+    fails(
+        good.replace(&short_sig, &short_sig[..short_sig.len() - 4]),
+        "an ML-DSA-65 signature too short",
+    );
+    let short_key = ml_dsa_key();
+    fails(
+        good.replace(&short_key, &short_key[..short_key.len() - 4]),
+        "an ML-DSA-65 key too short",
+    );
+    fails(good.replace(&dxk(), ED_KEY), "an X25519 exchange key");
+
+    let one_short = format!(
+        r#"{{"epoch":2,"enc":"{}","ciphertext":"{SEALED_KEY}"}}"#,
+        run("CQkJ", 373, "")
+    );
+    assert!(
+        serde_json::from_str::<SealedAccountKey>(&one_short).is_err(),
+        "a sealed key with enc one byte short"
+    );
+    assert!(
+        serde_json::from_str::<StartPairing>(&format!(
+            r#"{{"pairing_id":"{OTHER}","msg_a":"Ym9keQ","platform":"windows","chord_version":"1.0.0"}}"#
+        ))
+        .is_err(),
+        "a pairing started without an X-Wing key"
+    );
+    assert!(
+        serde_json::from_str::<AnswerPairing>(&format!(
+            r#"{{"msg_b":"Ym9keQ","sealed":"{}"}}"#,
+            pairing_seal()
+        ))
+        .is_err(),
+        "a pairing answered without an encapsulation"
+    );
+
+    fails(
+        good.replace(ED_SIG, &ED_SIG[..ED_SIG.len() - 4]),
+        "an Ed25519 signature too short",
+    );
+    fails(
+        good.replace(ED_KEY, &ED_KEY[..ED_KEY.len() - 4]),
+        "an Ed25519 key too short",
+    );
+    let ml_dsa_key_only = format!(r#"{{"ml_dsa_65":"{}"}}"#, ml_dsa_key());
+    fails(
+        good.replace(&signing_key_json(), &ml_dsa_key_only),
+        "a device signing key with the ML-DSA-65 half alone",
+    );
+}
+
+/// Asserts that `json` does not read as a `T`.
+fn refused<T: DeserializeOwned + Debug>(json: &str, what: &str) {
+    assert!(serde_json::from_str::<T>(json).is_err(), "{what}");
+}
+
+#[test]
+fn ciphertexts_and_pairing_keys_are_read_whole_or_not_at_all() {
+    let short_enc = run("CQkJ", 373, "");
+    for (ciphertext, what) in [
+        (run("CgoK", 10, "Cg"), "31 bytes"),
+        (run("CgoK", 11, ""), "33 bytes"),
+    ] {
+        refused::<SealedAccountKey>(
+            &format!(
+                r#"{{"epoch":2,"enc":"{}","ciphertext":"{ciphertext}"}}"#,
+                enc()
+            ),
+            &format!("a sealed key with a ciphertext of {what}"),
+        );
+    }
+    refused::<AnswerPairing>(
+        &format!(
+            r#"{{"msg_b":"Ym9keQ","enc":"{short_enc}","sealed":"{}"}}"#,
+            pairing_seal()
+        ),
+        "a pairing answered with enc one byte short",
+    );
+    refused::<AnswerPairing>(
+        &format!(
+            r#"{{"msg_b":"Ym9keQ","enc":"{}","sealed":"{}"}}"#,
+            enc(),
+            run("DAwM", 18, "DA")
+        ),
+        "a pairing answered with a seal one byte short",
+    );
+    refused::<StartPairing>(
+        &format!(
+            r#"{{"pairing_id":"{OTHER}","msg_a":"Ym9keQ","xwing":"{}","platform":"windows","chord_version":"1.0.0"}}"#,
+            run("CwsL", 405, "")
+        ),
+        "a pairing started with an X-Wing key one byte short",
+    );
+    let pairing = |xwing: &str, enc: &str| {
+        format!(
+            r#"{{"id":"{OTHER}","state":"answered","joiner_device_id":"{DEVICE}","platform":"macos","chord_version":"1.0.0","msg_a":"Ym9keQ"{xwing},"created":1764316800,"expires":1764317400,"msg_b":"Ym9keQ","enc":"{enc}","sealed":"{}"}}"#,
+            pairing_seal()
+        )
+    };
+    let xwing = format!(r#","xwing":"{}""#, pairing_key());
+    assert!(serde_json::from_str::<Pairing>(&pairing(&xwing, &enc())).is_ok());
+    refused::<Pairing>(&pairing("", &enc()), "a pairing without an X-Wing key");
+    refused::<Pairing>(
+        &pairing(&xwing, &short_enc),
+        "a pairing with enc one byte short",
+    );
 }
 
 #[test]

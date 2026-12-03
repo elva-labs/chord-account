@@ -10,9 +10,10 @@ use aws_sdk_dynamodb::types::{AttributeValue, KeysAndAttributes};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chord_account_wire::{
-    AccountSettings, Asset, Bytes, Device, DeviceCertificate, Fixed, HistoryEntry, HistoryReason,
-    Id, Key, Keyring, OlderKey, Pairing, PairingState, Platform, Record, RegisterDevice,
-    RotationStatement, SealedAccountKey, Segment, Transcript,
+    AccountSettings, Asset, Bytes, Device, DeviceCertificate, Encapsulated, ExchangeKey, Fixed,
+    HistoryEntry, HistoryReason, HybridSignature, Id, Keyring, OlderKey, Pairing, PairingState,
+    Platform, Record, RegisterDevice, RotationStatement, SealedAccountKey, Segment,
+    SigningPublicKey, Transcript,
 };
 
 use crate::App;
@@ -119,6 +120,28 @@ pub fn b(value: impl Into<Vec<u8>>) -> AttributeValue {
     AttributeValue::B(Blob::new(value))
 }
 
+/// The two attributes a hybrid key or signature is stored as: the Ed25519
+/// half under `name` and the ML-DSA-65 half under `name` with `_ml_dsa`
+/// after it.
+fn hybrid_attrs(name: &str, ed25519: &[u8], ml_dsa_65: &[u8]) -> [(String, AttributeValue); 2] {
+    [
+        (name.to_owned(), b(ed25519.to_vec())),
+        (format!("{name}_ml_dsa"), b(ml_dsa_65.to_vec())),
+    ]
+}
+
+pub fn signing_key_attrs(name: &str, key: &SigningPublicKey) -> [(String, AttributeValue); 2] {
+    hybrid_attrs(name, key.ed25519.as_bytes(), key.ml_dsa_65.as_bytes())
+}
+
+pub fn signature_attrs(name: &str, signature: &HybridSignature) -> [(String, AttributeValue); 2] {
+    hybrid_attrs(
+        name,
+        signature.ed25519.as_bytes(),
+        signature.ml_dsa_65.as_bytes(),
+    )
+}
+
 fn malformed(name: &str) -> ApiError {
     ApiError::internal(format!("an item's {name} is missing or malformed"))
 }
@@ -172,6 +195,32 @@ pub trait Attrs {
     fn fixed<const N: usize>(&self, name: &str) -> Result<Fixed<N>> {
         let bytes: [u8; N] = self.bytes(name)?.try_into().map_err(|_| malformed(name))?;
         Ok(Fixed::from(bytes))
+    }
+
+    fn opt_fixed<const N: usize>(&self, name: &str) -> Result<Option<Fixed<N>>> {
+        self.opt_bytes(name)?
+            .map(|bytes| {
+                let bytes: [u8; N] = bytes.try_into().map_err(|_| malformed(name))?;
+                Ok(Fixed::from(bytes))
+            })
+            .transpose()
+    }
+
+    /// A hybrid signing key, its Ed25519 half under `name` and its ML-DSA-65
+    /// half under `name` with `_ml_dsa` after it.
+    fn signing_key(&self, name: &str) -> Result<SigningPublicKey> {
+        Ok(SigningPublicKey {
+            ed25519: self.fixed(name)?,
+            ml_dsa_65: self.fixed(&format!("{name}_ml_dsa"))?,
+        })
+    }
+
+    /// A hybrid signature, stored as [`Attrs::signing_key`] stores a key.
+    fn signature(&self, name: &str) -> Result<HybridSignature> {
+        Ok(HybridSignature {
+            ed25519: self.fixed(name)?,
+            ml_dsa_65: self.fixed(&format!("{name}_ml_dsa"))?,
+        })
     }
 
     fn id(&self, name: &str) -> Result<Id> {
@@ -371,10 +420,10 @@ pub fn settings_attr(settings: &AccountSettings) -> AttributeValue {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredDevice {
     pub id: Id,
-    pub dsk: Key,
-    pub dxk: Key,
+    pub dsk: SigningPublicKey,
+    pub dxk: ExchangeKey,
     pub created: u64,
-    pub signature: chord_account_wire::Signature,
+    pub signature: HybridSignature,
     pub platform: Platform,
     pub chord_version: String,
     pub label: Bytes,
@@ -388,10 +437,10 @@ impl StoredDevice {
         let certificate = &registration.certificate;
         Self {
             id: certificate.device_id,
-            dsk: certificate.dsk,
+            dsk: certificate.dsk.clone(),
             dxk: certificate.dxk,
             created: certificate.created,
-            signature: certificate.signature,
+            signature: certificate.signature.clone(),
             platform: registration.platform,
             chord_version: registration.chord_version.clone(),
             label: registration.label.clone(),
@@ -406,18 +455,18 @@ impl StoredDevice {
             None => None,
             Some(map) => Some(SealedAccountKey {
                 epoch: map.small("epoch")?,
-                enc: Bytes(map.bytes("enc")?),
-                ciphertext: Bytes(map.bytes("key")?),
+                enc: map.fixed("enc")?,
+                ciphertext: map.fixed("key")?,
             }),
         };
         Ok(Self {
             id: sk_rest(item, "DEVICE#")?
                 .parse()
                 .map_err(|_| malformed("sk"))?,
-            dsk: item.fixed("dsk")?,
+            dsk: item.signing_key("dsk")?,
             dxk: item.fixed("dxk")?,
             created: item.num("created")?,
-            signature: item.fixed("signature")?,
+            signature: item.signature("signature")?,
             platform: platform_from(item.str("platform")?),
             chord_version: item.str("chord_version")?.to_owned(),
             label: Bytes(item.opt_bytes("label")?.unwrap_or_default()),
@@ -429,10 +478,10 @@ impl StoredDevice {
 
     pub fn to_item(&self, account: &Id) -> Item {
         let mut item = key(pk(account), device_sk(&self.id));
-        item.insert("dsk".into(), b(self.dsk.as_bytes().to_vec()));
+        item.extend(signing_key_attrs("dsk", &self.dsk));
         item.insert("dxk".into(), b(self.dxk.as_bytes().to_vec()));
         item.insert("created".into(), n(self.created));
-        item.insert("signature".into(), b(self.signature.as_bytes().to_vec()));
+        item.extend(signature_attrs("signature", &self.signature));
         item.insert("platform".into(), s(platform_name(self.platform)));
         item.insert("chord_version".into(), s(&self.chord_version));
         item.insert("label".into(), b(self.label.0.clone()));
@@ -448,10 +497,10 @@ impl StoredDevice {
         DeviceCertificate {
             account_id: account,
             device_id: self.id,
-            dsk: self.dsk,
+            dsk: self.dsk.clone(),
             dxk: self.dxk,
             created: self.created,
-            signature: self.signature,
+            signature: self.signature.clone(),
         }
     }
 
@@ -472,8 +521,8 @@ impl StoredDevice {
 pub fn sealed_attr(sealed: &SealedAccountKey) -> AttributeValue {
     AttributeValue::M(HashMap::from([
         ("epoch".to_owned(), n(sealed.epoch)),
-        ("enc".to_owned(), b(sealed.enc.0.clone())),
-        ("key".to_owned(), b(sealed.ciphertext.0.clone())),
+        ("enc".to_owned(), b(sealed.enc.as_bytes().to_vec())),
+        ("key".to_owned(), b(sealed.ciphertext.as_bytes().to_vec())),
     ]))
 }
 
@@ -488,7 +537,7 @@ pub fn revoked_item(account: &Id, device: &Id, now: u64) -> Item {
 /// account's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredKeys {
-    pub aspk: Key,
+    pub aspk: SigningPublicKey,
     pub keyring: Keyring,
 }
 
@@ -505,7 +554,7 @@ impl StoredKeys {
             });
         }
         Ok(Self {
-            aspk: item.fixed("aspk")?,
+            aspk: item.signing_key("aspk")?,
             keyring: Keyring {
                 latest: item.small("epoch")?,
                 wrapped: Bytes(item.bytes("wrapped")?),
@@ -516,7 +565,7 @@ impl StoredKeys {
 
     pub fn to_item(&self, account: &Id) -> Item {
         let mut item = key(pk(account), KEYS);
-        item.insert("aspk".into(), b(self.aspk.as_bytes().to_vec()));
+        item.extend(signing_key_attrs("aspk", &self.aspk));
         item.insert("epoch".into(), n(self.keyring.latest));
         item.insert("wrapped".into(), b(self.keyring.wrapped.0.clone()));
         item.insert(
@@ -546,12 +595,9 @@ pub fn rotation_item(account: &Id, statement: &RotationStatement) -> Item {
     let mut item = key(pk(account), rotation_sk(statement.to_epoch));
     item.insert("from_epoch".into(), n(statement.from_epoch));
     item.insert("to_epoch".into(), n(statement.to_epoch));
-    item.insert("aspk".into(), b(statement.aspk.as_bytes().to_vec()));
+    item.extend(signing_key_attrs("aspk", &statement.aspk));
     item.insert("created".into(), n(statement.created));
-    item.insert(
-        "signature".into(),
-        b(statement.signature.as_bytes().to_vec()),
-    );
+    item.extend(signature_attrs("signature", &statement.signature));
     item
 }
 
@@ -560,9 +606,9 @@ pub fn rotation_from_item(account: Id, item: &Item) -> Result<RotationStatement>
         account_id: account,
         from_epoch: item.small("from_epoch")?,
         to_epoch: item.small("to_epoch")?,
-        aspk: item.fixed("aspk")?,
+        aspk: item.signing_key("aspk")?,
         created: item.num("created")?,
-        signature: item.fixed("signature")?,
+        signature: item.signature("signature")?,
     })
 }
 
@@ -701,8 +747,12 @@ pub struct StoredPairing {
     pub platform: Platform,
     pub chord_version: String,
     pub msg_a: Bytes,
+    /// The joiner's ephemeral X-Wing public key.
+    pub xwing: ExchangeKey,
     pub msg_b: Option<Bytes>,
-    pub sealed: Option<Bytes>,
+    /// The approver's encapsulation to `xwing`.
+    pub enc: Option<Encapsulated>,
+    pub sealed: Option<Fixed<56>>,
     pub approver: Option<Id>,
     /// The stored state, never `expired`, which is read from the time.
     pub state: PairingState,
@@ -733,6 +783,20 @@ impl StoredPairing {
             "expired" => PairingState::Expired,
             _ => PairingState::Unknown,
         };
+        let msg_b = item.opt_bytes("msg_b")?.map(Bytes);
+        let enc = item.opt_fixed("enc")?;
+        let sealed = item.opt_fixed("sealed")?;
+        let approver = item.opt_id("approver")?;
+        // A pairing past its answer holds the whole answer, so a joiner is
+        // never shown part of one.
+        let answered = matches!(
+            state,
+            PairingState::Answered | PairingState::Joined | PairingState::Mismatch
+        );
+        if answered && (msg_b.is_none() || enc.is_none() || sealed.is_none() || approver.is_none())
+        {
+            return Err(malformed("an answered pairing's answer"));
+        }
         Ok(Self {
             id: sk_rest(item, "PAIRING#")?
                 .parse()
@@ -741,9 +805,11 @@ impl StoredPairing {
             platform: platform_from(item.str("platform")?),
             chord_version: item.str("chord_version")?.to_owned(),
             msg_a: Bytes(item.bytes("msg_a")?),
-            msg_b: item.opt_bytes("msg_b")?.map(Bytes),
-            sealed: item.opt_bytes("sealed")?.map(Bytes),
-            approver: item.opt_id("approver")?,
+            xwing: item.fixed("xwing")?,
+            msg_b,
+            enc,
+            sealed,
+            approver,
             state,
             created: item.num("created")?,
             ttl: item.num("ttl")?,
@@ -756,11 +822,15 @@ impl StoredPairing {
         item.insert("platform".into(), s(platform_name(self.platform)));
         item.insert("chord_version".into(), s(&self.chord_version));
         item.insert("msg_a".into(), b(self.msg_a.0.clone()));
+        item.insert("xwing".into(), b(self.xwing.as_bytes().to_vec()));
         if let Some(msg_b) = &self.msg_b {
             item.insert("msg_b".into(), b(msg_b.0.clone()));
         }
+        if let Some(enc) = &self.enc {
+            item.insert("enc".into(), b(enc.as_bytes().to_vec()));
+        }
         if let Some(sealed) = &self.sealed {
-            item.insert("sealed".into(), b(sealed.0.clone()));
+            item.insert("sealed".into(), b(sealed.as_bytes().to_vec()));
         }
         if let Some(approver) = &self.approver {
             item.insert("approver".into(), s(approver.to_string()));
@@ -787,7 +857,7 @@ impl StoredPairing {
     }
 
     /// The pairing as `viewer` sees it: only the device that started it sees
-    /// the answer.
+    /// the answer, which is `msg_b`, `enc` and `sealed`.
     pub fn to_wire(&self, now: u64, viewer: &Id) -> Pairing {
         let joiner = *viewer == self.joiner;
         Pairing {
@@ -797,11 +867,13 @@ impl StoredPairing {
             platform: self.platform,
             chord_version: self.chord_version.clone(),
             msg_a: self.msg_a.clone(),
+            xwing: self.xwing,
             created: self.created,
             expires: self.expires(),
             approver_device_id: self.approver,
             msg_b: self.msg_b.clone().filter(|_| joiner),
-            sealed: self.sealed.clone().filter(|_| joiner),
+            enc: self.enc.filter(|_| joiner),
+            sealed: self.sealed.filter(|_| joiner),
         }
     }
 }
@@ -1355,6 +1427,25 @@ pub async fn load_devices(app: &App, account: &Id) -> Result<Vec<StoredDevice>> 
     .collect()
 }
 
+/// The ids of the account's registered devices, read from the items' keys
+/// alone.
+pub async fn load_device_ids(app: &App, account: &Id) -> Result<Vec<Id>> {
+    query_all(
+        app,
+        &pk(account),
+        &Range::Prefix("DEVICE#".to_owned()),
+        true,
+    )
+    .await?
+    .iter()
+    .map(|item| {
+        sk_rest(item, "DEVICE#")?
+            .parse()
+            .map_err(|_| malformed("sk"))
+    })
+    .collect()
+}
+
 /// A page's cursor: the sort key it ends at, opaque to Chord.
 pub fn encode_cursor(text: &str) -> String {
     URL_SAFE_NO_PAD.encode(text)
@@ -1435,10 +1526,16 @@ mod tests {
     fn a_device_reads_back() {
         let device = StoredDevice {
             id: Id::from([2; 16]),
-            dsk: Key::from([3; 32]),
-            dxk: Key::from([4; 32]),
+            dsk: SigningPublicKey {
+                ed25519: Fixed::from([3; 32]),
+                ml_dsa_65: Fixed::from([13; 1952]),
+            },
+            dxk: Fixed::from([4; 1216]),
             created: 10,
-            signature: Fixed::from([6; 64]),
+            signature: HybridSignature {
+                ed25519: Fixed::from([6; 64]),
+                ml_dsa_65: Fixed::from([16; 3309]),
+            },
             platform: Platform::Linux,
             chord_version: "1.0.0".into(),
             label: Bytes(vec![9]),
@@ -1446,19 +1543,24 @@ mod tests {
             last_seen: 12,
             sealed: Some(SealedAccountKey {
                 epoch: 2,
-                enc: Bytes(vec![7; 32]),
-                ciphertext: Bytes(vec![8; 48]),
+                enc: Fixed::from([7; 1120]),
+                ciphertext: Fixed::from([8; 32]),
             }),
         };
         let item = device.to_item(&Id::from([1; 16]));
         assert_eq!(item.str("platform").unwrap(), "linux");
+        assert_eq!(item.bytes("dsk_ml_dsa").unwrap(), vec![13; 1952]);
+        assert_eq!(item.bytes("signature_ml_dsa").unwrap(), vec![16; 3309]);
         assert_eq!(StoredDevice::from_item(&item).unwrap(), device);
     }
 
     #[test]
     fn keys_read_back() {
         let keys = StoredKeys {
-            aspk: Key::from([1; 32]),
+            aspk: SigningPublicKey {
+                ed25519: Fixed::from([1; 32]),
+                ml_dsa_65: Fixed::from([11; 1952]),
+            },
             keyring: Keyring {
                 latest: 3,
                 wrapped: Bytes(vec![1]),
@@ -1483,8 +1585,10 @@ mod tests {
             platform: Platform::Macos,
             chord_version: "1.0.0".into(),
             msg_a: Bytes(vec![1]),
+            xwing: Fixed::from([5; 1216]),
             msg_b: Some(Bytes(vec![2])),
-            sealed: Some(Bytes(vec![3])),
+            enc: Some(Fixed::from([6; 1120])),
+            sealed: Some(Fixed::from([3; 56])),
             approver: Some(Id::from([4; 16])),
             state: PairingState::Answered,
             created: 1000,
@@ -1497,9 +1601,49 @@ mod tests {
         assert_eq!(pairing.state_at(1599), PairingState::Answered);
         assert_eq!(pairing.state_at(1600), PairingState::Expired);
         let seen = pairing.to_wire(1100, &Id::from([4; 16]));
-        assert_eq!((seen.msg_b, seen.sealed), (None, None));
+        assert_eq!(seen.xwing, Fixed::from([5; 1216]));
+        assert_eq!((seen.msg_b, seen.enc, seen.sealed), (None, None, None));
         let seen = pairing.to_wire(1100, &joiner);
-        assert_eq!(seen.sealed, Some(Bytes(vec![3])));
+        assert_eq!(seen.msg_b, Some(Bytes(vec![2])));
+        assert_eq!(seen.enc, Some(Fixed::from([6; 1120])));
+        assert_eq!(seen.sealed, Some(Fixed::from([3; 56])));
+    }
+
+    #[test]
+    fn an_answered_pairing_without_its_whole_answer_does_not_read() {
+        let pairing = StoredPairing {
+            id: Id::from([2; 16]),
+            joiner: Id::from([3; 16]),
+            platform: Platform::Macos,
+            chord_version: "1.0.0".into(),
+            msg_a: Bytes(vec![1]),
+            xwing: Fixed::from([5; 1216]),
+            msg_b: Some(Bytes(vec![2])),
+            enc: Some(Fixed::from([6; 1120])),
+            sealed: Some(Fixed::from([3; 56])),
+            approver: Some(Id::from([4; 16])),
+            state: PairingState::Answered,
+            created: 1000,
+            ttl: 1000 + 600 + DAY,
+        };
+        let item = pairing.to_item(&Id::from([1; 16]));
+        for state in ["answered", "joined", "mismatch"] {
+            for missing in ["msg_b", "enc", "sealed", "approver"] {
+                let mut item = item.clone();
+                item.insert("state".into(), s(state));
+                item.remove(missing);
+                assert!(
+                    StoredPairing::from_item(&item).is_err(),
+                    "{state} without {missing}"
+                );
+            }
+        }
+        let mut pending = item.clone();
+        pending.insert("state".into(), s("pending"));
+        for missing in ["msg_b", "enc", "sealed", "approver"] {
+            pending.remove(missing);
+        }
+        assert!(StoredPairing::from_item(&pending).is_ok());
     }
 
     #[test]

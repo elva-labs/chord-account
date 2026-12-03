@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::signing::Signed;
-use crate::{Bytes, DeviceCertificate, Id, Key, RegisterDevice, Signature};
+use crate::{
+    Bytes, DeviceCertificate, Encapsulated, Fixed, HybridSignature, Id, RegisterDevice,
+    SigningPublicKey,
+};
 
 /// The epoch keys, each wrapped. Only a holder of the account key opens it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,7 +30,7 @@ pub struct OlderKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountKeys {
     /// The account signing public key.
-    pub aspk: Key,
+    pub aspk: SigningPublicKey,
     pub keyring: Keyring,
     /// The statements for every epoch above the one asked after, in order,
     /// each signed by the key the one before it brought. Empty before the
@@ -39,7 +42,7 @@ pub struct AccountKeys {
 /// `PUT /v1/account/keys`, made by the first machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateKeys {
-    pub aspk: Key,
+    pub aspk: SigningPublicKey,
     pub keyring: Keyring,
     pub device: RegisterDevice,
 }
@@ -51,21 +54,22 @@ pub struct RotationStatement {
     pub from_epoch: u32,
     pub to_epoch: u32,
     /// The new account signing public key.
-    pub aspk: Key,
+    pub aspk: SigningPublicKey,
     pub created: u64,
-    /// By the old account signing key, over [`RotationStatement::signing_bytes`].
-    pub signature: Signature,
+    /// By both halves of the old account signing key, over
+    /// [`RotationStatement::signing_bytes`].
+    pub signature: HybridSignature,
 }
 
 impl RotationStatement {
     /// The bytes the signature is over.
     pub fn signing_bytes(&self) -> Vec<u8> {
         Signed::default()
-            .lp(b"chord rotate v1")
+            .lp(b"chord rotate v2")
             .lp(self.account_id.as_bytes())
             .u32(self.from_epoch)
             .u32(self.to_epoch)
-            .raw(self.aspk.as_bytes())
+            .signing_key(&self.aspk)
             .u64(self.created)
             .finish()
     }
@@ -101,7 +105,8 @@ pub struct SealedKeyFor {
 pub struct SealedAccountKey {
     /// The epoch the key belongs to.
     pub epoch: u32,
-    /// The HPKE encapsulated key.
-    pub enc: Bytes,
-    pub ciphertext: Bytes,
+    /// The HPKE encapsulated key, an X-Wing ciphertext.
+    pub enc: Encapsulated,
+    /// The 16-byte account key and the 16-byte tag.
+    pub ciphertext: Fixed<32>,
 }

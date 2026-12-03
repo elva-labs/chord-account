@@ -5,12 +5,14 @@ use std::collections::HashSet;
 
 use chord_account_wire::{
     AccountKeys, CreateKeys, DeviceCertificate, ErrorCode, Id, RegisterDevice, RotateKeys,
+    SigningPublicKey,
 };
 
-use super::{Context, LABEL_BYTES, SEALED_BYTES, VERSION_BYTES, check_size};
+use super::{Context, LABEL_BYTES, VERSION_BYTES, check_size};
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
+use crate::rate;
 use crate::signing;
 use crate::store::{self, Attrs, Expr, Range, StoredDevice, StoredKeys};
 
@@ -59,7 +61,7 @@ pub async fn create(ctx: &Context<'_>) -> Result<Response> {
     }
     let account = ctx.account();
     let keys = StoredKeys {
-        aspk: request.aspk,
+        aspk: request.aspk.clone(),
         keyring: request.keyring.clone(),
     };
     let device = StoredDevice::register(&request.device, ctx.now());
@@ -105,7 +107,7 @@ pub async fn create(ctx: &Context<'_>) -> Result<Response> {
 pub fn check_registration(
     ctx: &Context<'_>,
     registration: &RegisterDevice,
-    aspk: &chord_account_wire::Key,
+    aspk: &SigningPublicKey,
 ) -> Result<()> {
     let certificate = &registration.certificate;
     if certificate.account_id != ctx.account() || certificate.device_id != ctx.caller.device_id() {
@@ -126,15 +128,23 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
     let account = ctx.account();
     let caller = ctx.caller.device_id();
     let statement = &request.statement;
-    for sealed in &request.sealed {
-        check_size("A sealed key", sealed.key.enc.0.len(), SEALED_BYTES)?;
-        check_size("A sealed key", sealed.key.ciphertext.0.len(), SEALED_BYTES)?;
-    }
+    rate::count(
+        ctx.app,
+        &account,
+        rate::ROTATIONS,
+        ctx.app.config.limits.rotations_per_hour,
+    )
+    .await?;
     feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
         let keys = store::load_keys(ctx.app, &account)
             .await?
             .ok_or_else(no_keys)?;
         if request.devices_version != meta.devices_version || statement.from_epoch != keys.epoch() {
+            return Err(devices_changed());
+        }
+        // Each certificate names a device on the account, so more of them
+        // than it has devices are refused before any is verified.
+        if request.certificates.len() > meta.devices as usize {
             return Err(devices_changed());
         }
         check_rotation(&account, &keys, &request)?;
@@ -157,7 +167,7 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
 
         let mut write = Write::new(());
         let new_keys = StoredKeys {
-            aspk: statement.aspk,
+            aspk: statement.aspk.clone(),
             keyring: request.keyring.clone(),
         };
         let pk = store::pk(&account);
@@ -221,12 +231,14 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
                 .ok_or_else(|| ApiError::internal("a kept device has no certificate"))?;
             let mut expr = Expr::default();
             let created = expr.name("created");
-            let signature = expr.name("signature");
             let sealed_name = expr.name("sealed");
             let created_value = expr.value(store::n(certificate.created));
-            let signature_value = expr.value(store::b(certificate.signature.as_bytes().to_vec()));
-            let mut expression =
-                format!("SET {created} = {created_value}, {signature} = {signature_value}");
+            let mut expression = format!("SET {created} = {created_value}");
+            for (name, value) in store::signature_attrs("signature", &certificate.signature) {
+                let name = expr.name(&name);
+                let value = expr.value(value);
+                expression.push_str(&format!(", {name} = {value}"));
+            }
             match &sealed {
                 Some(sealed) => {
                     let value = expr.value(store::sealed_attr(sealed));
@@ -256,7 +268,7 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
     })
     .await?;
     Response::ok(&AccountKeys {
-        aspk: statement.aspk,
+        aspk: statement.aspk.clone(),
         keyring: request.keyring.clone(),
         rotations: vec![statement.clone()],
     })
@@ -282,9 +294,10 @@ fn check_rotation(account: &Id, keys: &StoredKeys, request: &RotateKeys) -> Resu
             "The statement is not signed by the account's current key.",
         ));
     }
+    let new_key = signing::Verifier::new(&statement.aspk);
     for certificate in &request.certificates {
         if certificate.account_id != *account
-            || !signing::certificate_verifies(certificate, &statement.aspk)
+            || !new_key.verifies(&certificate.signing_bytes(), &certificate.signature)
         {
             return Err(ApiError::bad_request(
                 "A certificate is not signed by the new key.",

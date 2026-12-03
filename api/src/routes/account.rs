@@ -73,28 +73,28 @@ pub async fn sign_out_everywhere(ctx: &Context<'_>) -> Result<Response> {
 async fn remove_devices(ctx: &Context<'_>, spare: Option<Id>) -> Result<(Write<()>, Vec<Id>)> {
     let account = ctx.account();
     let now = ctx.now();
-    let devices = store::load_devices(ctx.app, &account).await?;
+    let devices = store::load_device_ids(ctx.app, &account).await?;
     let mut write = Write::new(());
     for device in &devices {
         write.items.push(feed::delete_existing(
             ctx.app,
-            store::key(store::pk(&account), store::device_sk(&device.id)),
+            store::key(store::pk(&account), store::device_sk(device)),
         )?);
-        if spare != Some(device.id) {
+        if spare != Some(*device) {
             write.items.push(feed::put(
                 ctx.app,
-                store::revoked_item(&account, &device.id, now),
+                store::revoked_item(&account, device, now),
             )?);
         }
         write.changes.push(FeedChange::Device {
-            id: device.id,
+            id: *device,
             removed: true,
         });
     }
     write.meta = MetaUpdate::default()
         .add("devices", -(devices.len() as i64))
         .add("devices_version", 1);
-    Ok((write, devices.iter().map(|device| device.id).collect()))
+    Ok((write, devices))
 }
 
 /// Empties the account in one write: the devices and the keys go, the

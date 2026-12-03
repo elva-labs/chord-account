@@ -1,30 +1,31 @@
 use serde::{Deserialize, Serialize};
 
 use crate::signing::Signed;
-use crate::{Bytes, Id, Key, Signature};
+use crate::{Bytes, ExchangeKey, HybridSignature, Id, SigningPublicKey};
 
 /// A device's keys, signed by the account signing key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCertificate {
     pub account_id: Id,
     pub device_id: Id,
-    /// The device signing key, Ed25519.
-    pub dsk: Key,
-    /// The device exchange key, X25519.
-    pub dxk: Key,
+    /// The device signing key.
+    pub dsk: SigningPublicKey,
+    /// The device exchange key.
+    pub dxk: ExchangeKey,
     pub created: u64,
-    /// By the account signing key, over [`DeviceCertificate::signing_bytes`].
-    pub signature: Signature,
+    /// By both halves of the account signing key, over
+    /// [`DeviceCertificate::signing_bytes`].
+    pub signature: HybridSignature,
 }
 
 impl DeviceCertificate {
     /// The bytes the signature is over.
     pub fn signing_bytes(&self) -> Vec<u8> {
         Signed::default()
-            .lp(b"chord device v1")
+            .lp(b"chord device v2")
             .lp(self.account_id.as_bytes())
             .lp(self.device_id.as_bytes())
-            .raw(self.dsk.as_bytes())
+            .signing_key(&self.dsk)
             .raw(self.dxk.as_bytes())
             .u64(self.created)
             .finish()

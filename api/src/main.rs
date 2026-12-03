@@ -2,8 +2,28 @@ use chord_account_api::{App, Clock, Config, Storage, handle};
 use lambda_runtime::{Error, LambdaEvent, service_fn};
 use serde_json::Value;
 
-#[tokio::main]
-async fn main() -> Result<(), Error> {
+/// The stack of every thread the runtime starts, the one that serves
+/// requests included. The API's tests run in CI with the same stack, so a
+/// request that needs more fails there first.
+const THREAD_STACK: usize = 2 * 1024 * 1024;
+
+fn main() -> Result<(), Error> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(THREAD_STACK)
+        .build()?;
+    // Requests are served on the thread that blocks on `serve` or, when the
+    // runtime runs handlers concurrently, on the runtime's threads, so both
+    // have the stack above.
+    std::thread::Builder::new()
+        .name("serve".into())
+        .stack_size(THREAD_STACK)
+        .spawn(move || runtime.block_on(serve()))?
+        .join()
+        .map_err(|_| Error::from("the serving thread panicked"))?
+}
+
+async fn serve() -> Result<(), Error> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .without_time()

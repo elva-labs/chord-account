@@ -17,6 +17,7 @@ pub struct AccountLimits {
     pub writes_per_hour: u64,
     pub segments_per_hour: u64,
     pub pairings_per_hour: u64,
+    pub rotations_per_hour: u64,
     pub resets_per_hour: u64,
     /// Account deletions an hour, counted per GitHub user.
     pub deletions_per_hour: u64,
@@ -37,6 +38,7 @@ impl Default for AccountLimits {
             writes_per_hour: 1_200,
             segments_per_hour: 240,
             pairings_per_hour: 5,
+            rotations_per_hour: 5,
             resets_per_hour: 2,
             deletions_per_hour: 2,
         }
@@ -131,6 +133,10 @@ impl Config {
             writes_per_hour: number("CHORD_LIMIT_WRITES_PER_HOUR", defaults.writes_per_hour)?,
             segments_per_hour: number("CHORD_LIMIT_SEGMENTS_PER_HOUR", defaults.segments_per_hour)?,
             pairings_per_hour: number("CHORD_LIMIT_PAIRINGS_PER_HOUR", defaults.pairings_per_hour)?,
+            rotations_per_hour: number(
+                "CHORD_LIMIT_ROTATIONS_PER_HOUR",
+                defaults.rotations_per_hour,
+            )?,
             resets_per_hour: number("CHORD_LIMIT_RESETS_PER_HOUR", defaults.resets_per_hour)?,
             deletions_per_hour: number(
                 "CHORD_LIMIT_DELETIONS_PER_HOUR",
@@ -198,6 +204,7 @@ mod tests {
             ("CHORD_LIMIT_RECORDS", "7"),
             ("CHORD_LIMIT_DEVICES", "3"),
             ("CHORD_LIMIT_PAIRINGS_PER_HOUR", "2"),
+            ("CHORD_LIMIT_ROTATIONS_PER_HOUR", "4"),
             ("CHORD_LIMIT_RESETS_PER_HOUR", "9"),
             ("CHORD_LIMIT_DELETIONS_PER_HOUR", "3"),
             ("CHORD_MIN_VERSION", "1.4.0"),
@@ -206,6 +213,7 @@ mod tests {
         assert_eq!(config.limits.records, 7);
         assert_eq!(config.limits.devices, 3);
         assert_eq!(config.limits.pairings_per_hour, 2);
+        assert_eq!(config.limits.rotations_per_hour, 4);
         assert_eq!(config.limits.resets_per_hour, 9);
         assert_eq!(config.limits.deletions_per_hour, 3);
         assert_eq!(config.min_version, "1.4.0");

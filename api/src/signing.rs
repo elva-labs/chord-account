@@ -1,84 +1,74 @@
 //! The signatures the API checks: a device certificate against the ASPK, and
-//! a rotation statement against the ASPK it replaces. Each is Ed25519,
-//! verified strictly.
+//! a rotation statement against the ASPK it replaces. Each carries an Ed25519
+//! and an ML-DSA-65 signature over the same bytes, and verifies only when
+//! both do.
 
-use chord_account_wire::{DeviceCertificate, Key, RotationStatement, Signature};
-use ed25519_dalek::VerifyingKey;
+use chord_account_wire::{DeviceCertificate, HybridSignature, RotationStatement, SigningPublicKey};
+use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65};
 
-fn verifies(key: &Key, message: &[u8], signature: &Signature) -> bool {
-    let Ok(key) = VerifyingKey::from_bytes(key.as_bytes()) else {
-        return false;
-    };
-    let signature = ed25519_dalek::Signature::from_bytes(signature.as_bytes());
-    key.verify_strict(message, &signature).is_ok()
+/// Whether both halves of `signature` verify `message` under the matching
+/// halves of `key`: Ed25519 strictly, and ML-DSA-65 with the empty context.
+/// The wire types fix every length, so a key or signature that parsed has
+/// its exact length.
+pub fn verifies(key: &SigningPublicKey, message: &[u8], signature: &HybridSignature) -> bool {
+    Verifier::new(key).verifies(message, signature)
+}
+
+/// A hybrid public key decoded once, for checking several signatures.
+pub struct Verifier {
+    ed25519: Option<ed25519_dalek::VerifyingKey>,
+    ml_dsa: Option<ml_dsa::VerifyingKey<MlDsa65>>,
+}
+
+impl Verifier {
+    /// The key decoded. A half that does not decode verifies nothing.
+    pub fn new(key: &SigningPublicKey) -> Self {
+        Self {
+            ed25519: ed25519_dalek::VerifyingKey::from_bytes(key.ed25519.as_bytes()).ok(),
+            ml_dsa: EncodedVerifyingKey::<MlDsa65>::try_from(&key.ml_dsa_65.as_bytes()[..])
+                .ok()
+                .map(|key| ml_dsa::VerifyingKey::<MlDsa65>::decode(&key)),
+        }
+    }
+
+    /// Whether both halves of `signature` verify `message`.
+    pub fn verifies(&self, message: &[u8], signature: &HybridSignature) -> bool {
+        self.ed25519_verifies(message, signature) && self.ml_dsa_verifies(message, signature)
+    }
+
+    fn ed25519_verifies(&self, message: &[u8], signature: &HybridSignature) -> bool {
+        let Some(key) = &self.ed25519 else {
+            return false;
+        };
+        let signature = ed25519_dalek::Signature::from_bytes(signature.ed25519.as_bytes());
+        key.verify_strict(message, &signature).is_ok()
+    }
+
+    fn ml_dsa_verifies(&self, message: &[u8], signature: &HybridSignature) -> bool {
+        let Some(key) = &self.ml_dsa else {
+            return false;
+        };
+        let Ok(signature) =
+            EncodedSignature::<MlDsa65>::try_from(&signature.ml_dsa_65.as_bytes()[..])
+        else {
+            return false;
+        };
+        // A signature whose hint or response is malformed does not decode.
+        let Some(signature) = ml_dsa::Signature::<MlDsa65>::decode(&signature) else {
+            return false;
+        };
+        key.verify_with_context(message, b"", &signature)
+    }
 }
 
 /// Whether the certificate is signed by the account key whose public half is
 /// `aspk`.
-pub fn certificate_verifies(certificate: &DeviceCertificate, aspk: &Key) -> bool {
+pub fn certificate_verifies(certificate: &DeviceCertificate, aspk: &SigningPublicKey) -> bool {
     verifies(aspk, &certificate.signing_bytes(), &certificate.signature)
 }
 
 /// Whether the statement is signed by the account key whose public half is
 /// `aspk`, the one it replaces.
-pub fn statement_verifies(statement: &RotationStatement, aspk: &Key) -> bool {
+pub fn statement_verifies(statement: &RotationStatement, aspk: &SigningPublicKey) -> bool {
     verifies(aspk, &statement.signing_bytes(), &statement.signature)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chord_account_wire::Id;
-    use ed25519_dalek::{Signer, SigningKey};
-
-    fn certificate(signer: &SigningKey) -> DeviceCertificate {
-        let mut certificate = DeviceCertificate {
-            account_id: Id::from([1; 16]),
-            device_id: Id::from([2; 16]),
-            dsk: Key::from([3; 32]),
-            dxk: Key::from([4; 32]),
-            created: 1_700_000_000,
-            signature: Signature::from([0; 64]),
-        };
-        let signature = signer.sign(&certificate.signing_bytes());
-        certificate.signature = Signature::from(signature.to_bytes());
-        certificate
-    }
-
-    #[test]
-    fn a_certificate_verifies_against_its_signer_only() {
-        let signer = SigningKey::from_bytes(&[7; 32]);
-        let other = SigningKey::from_bytes(&[8; 32]);
-        let aspk = Key::from(signer.verifying_key().to_bytes());
-        let certificate = certificate(&signer);
-        assert!(certificate_verifies(&certificate, &aspk));
-        assert!(!certificate_verifies(
-            &certificate,
-            &Key::from(other.verifying_key().to_bytes())
-        ));
-        let mut changed = certificate.clone();
-        changed.created += 1;
-        assert!(!certificate_verifies(&changed, &aspk));
-        assert!(!certificate_verifies(&certificate, &Key::from([0; 32])));
-    }
-
-    #[test]
-    fn a_statement_verifies_against_the_old_key() {
-        let old = SigningKey::from_bytes(&[9; 32]);
-        let new = SigningKey::from_bytes(&[10; 32]);
-        let mut statement = RotationStatement {
-            account_id: Id::from([1; 16]),
-            from_epoch: 1,
-            to_epoch: 2,
-            aspk: Key::from(new.verifying_key().to_bytes()),
-            created: 1_700_000_000,
-            signature: Signature::from([0; 64]),
-        };
-        statement.signature = Signature::from(old.sign(&statement.signing_bytes()).to_bytes());
-        assert!(statement_verifies(
-            &statement,
-            &Key::from(old.verifying_key().to_bytes())
-        ));
-        assert!(!statement_verifies(&statement, &statement.aspk));
-    }
 }
