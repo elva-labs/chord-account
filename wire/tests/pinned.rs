@@ -933,6 +933,77 @@ fn a_key_or_signature_is_read_whole_or_not_at_all() {
         .is_err(),
         "a pairing answered without an encapsulation"
     );
+
+    fails(
+        good.replace(ED_SIG, &ED_SIG[..ED_SIG.len() - 4]),
+        "an Ed25519 signature too short",
+    );
+    fails(
+        good.replace(ED_KEY, &ED_KEY[..ED_KEY.len() - 4]),
+        "an Ed25519 key too short",
+    );
+    let ml_dsa_key_only = format!(r#"{{"ml_dsa_65":"{}"}}"#, ml_dsa_key());
+    fails(
+        good.replace(&signing_key_json(), &ml_dsa_key_only),
+        "a device signing key with the ML-DSA-65 half alone",
+    );
+}
+
+/// Asserts that `json` does not read as a `T`.
+fn refused<T: DeserializeOwned + Debug>(json: &str, what: &str) {
+    assert!(serde_json::from_str::<T>(json).is_err(), "{what}");
+}
+
+#[test]
+fn ciphertexts_and_pairing_keys_are_read_whole_or_not_at_all() {
+    let short_enc = run("CQkJ", 373, "");
+    for (ciphertext, what) in [
+        (run("CgoK", 10, "Cg"), "31 bytes"),
+        (run("CgoK", 11, ""), "33 bytes"),
+    ] {
+        refused::<SealedAccountKey>(
+            &format!(
+                r#"{{"epoch":2,"enc":"{}","ciphertext":"{ciphertext}"}}"#,
+                enc()
+            ),
+            &format!("a sealed key with a ciphertext of {what}"),
+        );
+    }
+    refused::<AnswerPairing>(
+        &format!(
+            r#"{{"msg_b":"Ym9keQ","enc":"{short_enc}","sealed":"{}"}}"#,
+            pairing_seal()
+        ),
+        "a pairing answered with enc one byte short",
+    );
+    refused::<AnswerPairing>(
+        &format!(
+            r#"{{"msg_b":"Ym9keQ","enc":"{}","sealed":"{}"}}"#,
+            enc(),
+            run("DAwM", 18, "DA")
+        ),
+        "a pairing answered with a seal one byte short",
+    );
+    refused::<StartPairing>(
+        &format!(
+            r#"{{"pairing_id":"{OTHER}","msg_a":"Ym9keQ","xwing":"{}","platform":"windows","chord_version":"1.0.0"}}"#,
+            run("CwsL", 405, "")
+        ),
+        "a pairing started with an X-Wing key one byte short",
+    );
+    let pairing = |xwing: &str, enc: &str| {
+        format!(
+            r#"{{"id":"{OTHER}","state":"answered","joiner_device_id":"{DEVICE}","platform":"macos","chord_version":"1.0.0","msg_a":"Ym9keQ"{xwing},"created":1764316800,"expires":1764317400,"msg_b":"Ym9keQ","enc":"{enc}","sealed":"{}"}}"#,
+            pairing_seal()
+        )
+    };
+    let xwing = format!(r#","xwing":"{}""#, pairing_key());
+    assert!(serde_json::from_str::<Pairing>(&pairing(&xwing, &enc())).is_ok());
+    refused::<Pairing>(&pairing("", &enc()), "a pairing without an X-Wing key");
+    refused::<Pairing>(
+        &pairing(&xwing, &short_enc),
+        "a pairing with enc one byte short",
+    );
 }
 
 #[test]
