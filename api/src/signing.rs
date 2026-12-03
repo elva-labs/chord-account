@@ -11,30 +11,54 @@ use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65};
 /// The wire types fix every length, so a key or signature that parsed has
 /// its exact length.
 pub fn verifies(key: &SigningPublicKey, message: &[u8], signature: &HybridSignature) -> bool {
-    ed25519_verifies(key, message, signature) && ml_dsa_verifies(key, message, signature)
+    Verifier::new(key).verifies(message, signature)
 }
 
-fn ed25519_verifies(key: &SigningPublicKey, message: &[u8], signature: &HybridSignature) -> bool {
-    let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(key.ed25519.as_bytes()) else {
-        return false;
-    };
-    let signature = ed25519_dalek::Signature::from_bytes(signature.ed25519.as_bytes());
-    key.verify_strict(message, &signature).is_ok()
+/// A hybrid public key decoded once, for checking several signatures.
+pub struct Verifier {
+    ed25519: Option<ed25519_dalek::VerifyingKey>,
+    ml_dsa: Option<ml_dsa::VerifyingKey<MlDsa65>>,
 }
 
-fn ml_dsa_verifies(key: &SigningPublicKey, message: &[u8], signature: &HybridSignature) -> bool {
-    let Ok(key) = EncodedVerifyingKey::<MlDsa65>::try_from(&key.ml_dsa_65.as_bytes()[..]) else {
-        return false;
-    };
-    let Ok(signature) = EncodedSignature::<MlDsa65>::try_from(&signature.ml_dsa_65.as_bytes()[..])
-    else {
-        return false;
-    };
-    // A signature whose hint or response is malformed does not decode.
-    let Some(signature) = ml_dsa::Signature::<MlDsa65>::decode(&signature) else {
-        return false;
-    };
-    ml_dsa::VerifyingKey::<MlDsa65>::decode(&key).verify_with_context(message, b"", &signature)
+impl Verifier {
+    /// The key decoded. A half that does not decode verifies nothing.
+    pub fn new(key: &SigningPublicKey) -> Self {
+        Self {
+            ed25519: ed25519_dalek::VerifyingKey::from_bytes(key.ed25519.as_bytes()).ok(),
+            ml_dsa: EncodedVerifyingKey::<MlDsa65>::try_from(&key.ml_dsa_65.as_bytes()[..])
+                .ok()
+                .map(|key| ml_dsa::VerifyingKey::<MlDsa65>::decode(&key)),
+        }
+    }
+
+    /// Whether both halves of `signature` verify `message`.
+    pub fn verifies(&self, message: &[u8], signature: &HybridSignature) -> bool {
+        self.ed25519_verifies(message, signature) && self.ml_dsa_verifies(message, signature)
+    }
+
+    fn ed25519_verifies(&self, message: &[u8], signature: &HybridSignature) -> bool {
+        let Some(key) = &self.ed25519 else {
+            return false;
+        };
+        let signature = ed25519_dalek::Signature::from_bytes(signature.ed25519.as_bytes());
+        key.verify_strict(message, &signature).is_ok()
+    }
+
+    fn ml_dsa_verifies(&self, message: &[u8], signature: &HybridSignature) -> bool {
+        let Some(key) = &self.ml_dsa else {
+            return false;
+        };
+        let Ok(signature) =
+            EncodedSignature::<MlDsa65>::try_from(&signature.ml_dsa_65.as_bytes()[..])
+        else {
+            return false;
+        };
+        // A signature whose hint or response is malformed does not decode.
+        let Some(signature) = ml_dsa::Signature::<MlDsa65>::decode(&signature) else {
+            return false;
+        };
+        key.verify_with_context(message, b"", &signature)
+    }
 }
 
 /// Whether the certificate is signed by the account key whose public half is

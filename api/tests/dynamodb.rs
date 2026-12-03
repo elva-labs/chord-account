@@ -730,6 +730,17 @@ async fn a_rotation_with_a_stale_devices_version() {
     let read: DeviceList = account.get(a, "/v1/devices").await.ok(200);
     assert_eq!(read.devices.len(), 3);
 
+    // More certificates than the account has devices are refused.
+    let mut too_many = rotation(read.version);
+    too_many.certificates.extend([
+        account.certificate(&new_aspk, c),
+        account.certificate(&new_aspk, device(4)),
+    ]);
+    account
+        .send(a, "POST", "/v1/account/keys/rotate", too_many)
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+
     // A key sealed to the device left out, or two to one device, is refused.
     let mut left_out = rotation(read.version);
     left_out.sealed[0].device_id = c;

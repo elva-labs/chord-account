@@ -134,6 +134,11 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
         if request.devices_version != meta.devices_version || statement.from_epoch != keys.epoch() {
             return Err(devices_changed());
         }
+        // Each certificate names a device on the account, so more of them
+        // than it has devices are refused before any is verified.
+        if request.certificates.len() > meta.devices as usize {
+            return Err(devices_changed());
+        }
         check_rotation(&account, &keys, &request)?;
         let devices = store::load_devices(ctx.app, &account).await?;
         if !devices.iter().any(|device| device.id == caller) {
@@ -281,9 +286,10 @@ fn check_rotation(account: &Id, keys: &StoredKeys, request: &RotateKeys) -> Resu
             "The statement is not signed by the account's current key.",
         ));
     }
+    let new_key = signing::Verifier::new(&statement.aspk);
     for certificate in &request.certificates {
         if certificate.account_id != *account
-            || !signing::certificate_verifies(certificate, &statement.aspk)
+            || !new_key.verifies(&certificate.signing_bytes(), &certificate.signature)
         {
             return Err(ApiError::bad_request(
                 "A certificate is not signed by the new key.",
