@@ -36,6 +36,11 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # Optimized and with the stack the Lambda function gives its threads, which the workspace's 8 MiB for tests would hide.
+      - name: API's DynamoDB tests with the function's stack
+        env:
+          RUST_MIN_STACK: "2097152"
+        run: cargo test -p chord-account-api --release --locked --test dynamodb
 
   dotnet:
     name: .NET

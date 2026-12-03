@@ -1,5 +1,8 @@
-# Test threads get 8 MiB of stack. The API's tests drive whole requests on
-# the test thread, and an unoptimized build of the AWS SDK and of `ml-dsa`
-# needs more than the default 2 MiB; an optimized build needs under 1 MiB.
+# For the API's integration tests, which drive whole requests on the test
+# thread: an unoptimized build of the AWS SDK and of `ml-dsa` needs more than
+# the default 2 MiB of stack there. This applies to every cargo command in
+# the workspace, and a RUST_MIN_STACK already set in the environment wins.
+# CI also runs the API's DynamoDB tests optimized with 2 MiB, the stack the
+# Lambda function gives its threads.
 [env]
 RUST_MIN_STACK = "8388608"
