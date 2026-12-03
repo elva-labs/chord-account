@@ -1,0 +1,5 @@
+# Test threads get 8 MiB of stack. The API's tests drive whole requests on
+# the test thread, and an unoptimized build of the AWS SDK and of `ml-dsa`
+# needs more than the default 2 MiB; an optimized build needs under 1 MiB.
+[env]
+RUST_MIN_STACK = "8388608"
