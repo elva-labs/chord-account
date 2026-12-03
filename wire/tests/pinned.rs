@@ -1,5 +1,7 @@
 //! The serialized form of every type, pinned. A test here changes only in a
-//! way the version before can still read.
+//! way the version before can still read. The forms of 0.2.0, pinned before
+//! the account's 1.0 launch, are the one exception, which `docs/design.md`
+//! records under "Older and newer Chord".
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;

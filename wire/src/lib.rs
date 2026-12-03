@@ -5,6 +5,11 @@
 //! Every field added to a type is optional or has a default, and unknown
 //! fields are ignored, so an older Chord and a newer API still talk. Enums
 //! read a value they do not know as their `Unknown` variant.
+//!
+//! Version 0.2.0 is the one exception, made before the account's 1.0 launch
+//! while it had no users: it changed pinned forms and added required fields
+//! under `/v1`, and an older Chord is refused by the API's minimum Chord
+//! version. From the launch on, the rule above holds without exception.
 
 mod account;
 mod bytes;
