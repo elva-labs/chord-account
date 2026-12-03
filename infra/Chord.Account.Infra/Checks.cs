@@ -11,7 +11,7 @@ internal static partial class Checks
 {
     private static readonly string[] IssuerGrants = Grants(
         ("logs:CreateLogStream logs:PutLogEvents", "IssuerLogs"),
-        ("dynamodb:GetItem dynamodb:PutItem dynamodb:UpdateItem", "StorageAccountTable"),
+        ("dynamodb:GetItem dynamodb:PutItem dynamodb:UpdateItem", "StorageAccountTableV2"),
         ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:DeleteItem dynamodb:GetItem dynamodb:PutItem "
             + "dynamodb:Query dynamodb:UpdateItem", "StorageOpenIddictTable"),
         ("dynamodb:Query", "StorageOpenIddictTable/index/ApplicationId-index"),
@@ -25,19 +25,19 @@ internal static partial class Checks
     private static readonly string[] ApiGrants = Grants(
         ("logs:CreateLogStream logs:PutLogEvents", "ApiLogs"),
         ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:ConditionCheckItem dynamodb:DeleteItem "
-            + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTable"),
-        ("dynamodb:Query", "StorageAccountTable/index/sweep"),
-        ("s3:GetObject s3:PutObject", "StorageBucket/a/*"),
-        ("s3:GetObject s3:PutObject", "StorageBucket/t/*"));
+            + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTableV2"),
+        ("dynamodb:Query", "StorageAccountTableV2/index/sweep"),
+        ("s3:GetObject s3:PutObject", "StorageBucketV2/a/*"),
+        ("s3:GetObject s3:PutObject", "StorageBucketV2/t/*"));
 
     private static readonly string[] SweeperGrants = Grants(
         ("logs:CreateLogStream logs:PutLogEvents", "SweeperLogs"),
         ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:ConditionCheckItem dynamodb:DeleteItem "
-            + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTable"),
-        ("dynamodb:Query", "StorageAccountTable/index/sweep"),
-        ("s3:DeleteObject", "StorageBucket/a/*"),
-        ("s3:DeleteObject", "StorageBucket/t/*"),
-        ("s3:ListBucket", "StorageBucket"));
+            + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTableV2"),
+        ("dynamodb:Query", "StorageAccountTableV2/index/sweep"),
+        ("s3:DeleteObject", "StorageBucketV2/a/*"),
+        ("s3:DeleteObject", "StorageBucketV2/t/*"),
+        ("s3:ListBucket", "StorageBucketV2"));
 
     public static void Run(CloudAssembly assembly, Settings settings)
     {
@@ -101,7 +101,7 @@ internal static partial class Checks
         var recovered = tables.Where(table =>
             table.Resource["Properties"]!["PointInTimeRecoverySpecification"]?["PointInTimeRecoveryEnabled"]
                 ?.GetValue<bool>() == true);
-        Require(recovered.Select(table => Short(table.Id)).SequenceEqual(new[] { "StorageAccountTable" }),
+        Require(recovered.Select(table => Short(table.Id)).SequenceEqual(new[] { "StorageAccountTableV2" }),
             "the account table, and it alone, can be restored to a point in time");
 
         void Table(string name, string keys, string timeToLive, params string[] indexes)
@@ -117,7 +117,7 @@ internal static partial class Checks
             Require(found.Order().SequenceEqual(indexes.Order()), $"{name} has its indexes");
         }
 
-        Table("StorageAccountTable", "pk:S sk:S", "ttl", "sweep sweep_pk:S sweep_due:N KEYS_ONLY");
+        Table("StorageAccountTableV2", "pk:S sk:S", "ttl", "sweep sweep_pk:S sweep_due:N KEYS_ONLY");
         Table(
             "StorageOpenIddictTable", "PartitionKey:S SortKey:S", "ttl",
             "ApplicationId-index ApplicationId:S SortKey:S ALL", "Subject-index Subject:S SearchKey:S ALL");
@@ -149,7 +149,7 @@ internal static partial class Checks
                     .Contains("WebPagesAutoDeleteObjectsCustomResource"),
             "the pages bucket is filled only once the resource that empties it exists");
 
-        var rule = main.Named("StorageBucket")["Properties"]!["LifecycleConfiguration"]!["Rules"]!.AsArray().Single()!;
+        var rule = main.Named("StorageBucketV2")["Properties"]!["LifecycleConfiguration"]!["Rules"]!.AsArray().Single()!;
         var transition = rule["Transitions"]!.AsArray().Single()!;
         Require(
             Text(rule["Status"]) == "Enabled"
@@ -240,14 +240,14 @@ internal static partial class Checks
                 Require(Condition("kms:Sign", "StorageSigningKey").Contains("RSASSA_PKCS1_V1_5_SHA_256"),
                     "signing is RS256 only");
                 Require(
-                    Condition("dynamodb:UpdateItem", "StorageAccountTable")
+                    Condition("dynamodb:UpdateItem", "StorageAccountTableV2")
                         == """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*","GITHUB#*"]}"""
                         + ""","Null":{"dynamodb:LeadingKeys":"false"}}""",
                     "the issuer reaches every item in the account and link partitions, whatever the sort key");
             }
             else if (name == "Sweeper")
             {
-                Require(Condition("s3:ListBucket", "StorageBucket") == """{"StringLike":{"s3:prefix":["a/*","t/*"]}}""",
+                Require(Condition("s3:ListBucket", "StorageBucketV2") == """{"StringLike":{"s3:prefix":["a/*","t/*"]}}""",
                     "listing is held to the account prefixes");
             }
         }
