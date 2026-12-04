@@ -86,7 +86,7 @@ internal static class IssuerServices
             .RequireProofKeyForCodeExchange()
             .SetAccessTokenLifetime(TimeSpan.FromMinutes(15))
             .SetRefreshTokenLifetime(TimeSpan.FromDays(30))
-            .SetRefreshTokenReuseLeeway(null)
+            .SetRefreshTokenReuseLeeway(TimeSpan.FromSeconds(60))
             .RegisterScopes(Scopes.OpenId, Scopes.OfflineAccess, Scopes.Profile, Design.SyncScope)
             .RegisterClaims(Claims.Subject, Claims.AuthenticationTime, Claims.PreferredUsername, Claims.Picture)
             .DisableAccessTokenEncryption();

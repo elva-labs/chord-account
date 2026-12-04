@@ -51,6 +51,9 @@ public sealed class IssuerFactory : WebApplicationFactory<Program>, IAsyncLifeti
     /// <summary>A KMS that holds the signing key, or null to sign with a key in memory.</summary>
     public IAmazonKeyManagementService? Kms { get; init; }
 
+    /// <summary>The clock the issuer reads, or null for the system clock.</summary>
+    public TimeProvider? Time { get; init; }
+
     public IAmazonDynamoDB DynamoDb { get; } = new AmazonDynamoDBClient();
 
     public async ValueTask InitializeAsync()
@@ -138,6 +141,11 @@ public sealed class IssuerFactory : WebApplicationFactory<Program>, IAsyncLifeti
             else
             {
                 _ = services.AddSingleton(new Lazy<IAmazonKeyManagementService>(Kms));
+            }
+
+            if (Time is not null)
+            {
+                _ = services.AddSingleton(Time);
             }
 
             _ = services.AddSingleton<IKeyRingWrapper, LocalKeyRingWrapper>();

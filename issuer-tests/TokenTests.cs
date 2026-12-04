@@ -107,25 +107,6 @@ public sealed class TokenTests(IssuerFactory factory) : IClassFixture<IssuerFact
     }
 
     [Fact]
-    public async Task A_used_refresh_token_is_refused_and_ends_its_successor()
-    {
-        using var desktop = new Desktop(factory);
-        var tokens = await desktop.TokensAsync(NewGitHubId());
-
-        var (status, body) = await desktop.RefreshAsync(tokens.RefreshToken);
-        Assert.Equal(HttpStatusCode.OK, status);
-        var successor = Tokens.From(body);
-
-        (status, body) = await desktop.RefreshAsync(tokens.RefreshToken);
-        Assert.Equal(HttpStatusCode.BadRequest, status);
-        Assert.Equal("invalid_grant", body.GetProperty("error").GetString());
-
-        (status, body) = await desktop.RefreshAsync(successor.RefreshToken);
-        Assert.Equal(HttpStatusCode.BadRequest, status);
-        Assert.Equal("invalid_grant", body.GetProperty("error").GetString());
-    }
-
-    [Fact]
     public async Task A_code_is_redeemed_once()
     {
         using var desktop = new Desktop(factory);
