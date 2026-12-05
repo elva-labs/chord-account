@@ -196,13 +196,15 @@ async fn delete_with(
     if_version: u64,
     sealed: Option<PutRecord>,
 ) -> Result<Response> {
-    if sealed
-        .as_ref()
-        .is_some_and(|sealed| sealed.body.0.len() > TOMBSTONE_BYTES)
-    {
-        return Err(ApiError::too_large(format!(
-            "A tombstone is at most {TOMBSTONE_BYTES} bytes."
-        )));
+    if let Some(sealed) = &sealed {
+        if sealed.body.0.is_empty() {
+            return Err(ApiError::bad_request("A deletion needs its tombstone."));
+        }
+        if sealed.body.0.len() > TOMBSTONE_BYTES {
+            return Err(ApiError::too_large(format!(
+                "A tombstone is at most {TOMBSTONE_BYTES} bytes."
+            )));
+        }
     }
     let account = ctx.account();
     let limits = &ctx.app.config.limits;

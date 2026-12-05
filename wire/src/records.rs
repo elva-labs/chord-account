@@ -53,7 +53,8 @@ pub struct PutRecord {
     /// The record's body, or its sealed tombstone when `deleted`.
     pub body: Bytes,
     /// Whether this write deletes the record. A deletion replaces a record
-    /// that is not deleted, and its body is at most [`TOMBSTONE_BYTES`].
+    /// that is not deleted, its body is not empty and at most
+    /// [`TOMBSTONE_BYTES`], and its schema is 1.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deleted: bool,
 }
