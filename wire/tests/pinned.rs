@@ -461,13 +461,35 @@ fn records() {
         ),
     );
     pin(
+        &Record {
+            size: 0,
+            deleted: true,
+            body: Some(bytes("tomb")),
+            ..record()
+        },
+        &format!(
+            r#"{{"kind":"theme","id":"{OTHER}","version":3,"schema":1,"updated":1764316800,"updated_by":"{DEVICE}","chord_version":"1.0.0","size":0,"deleted":true,"body":"dG9tYg"}}"#
+        ),
+    );
+    pin(
         &PutRecord {
             if_version: 0,
             schema: 1,
             body: bytes("body"),
+            deleted: false,
         },
         r#"{"if_version":0,"schema":1,"body":"Ym9keQ"}"#,
     );
+    pin(
+        &PutRecord {
+            if_version: 3,
+            schema: 1,
+            body: bytes("tomb"),
+            deleted: true,
+        },
+        r#"{"if_version":3,"schema":1,"body":"dG9tYg","deleted":true}"#,
+    );
+    assert_eq!(TOMBSTONE_BYTES, 1024);
     pin(
         &WriteResult {
             version: 4,

@@ -109,7 +109,7 @@ Content keys are derived from the epoch key with HKDF-SHA256, salt the account i
 
 | Content | Info |
 |---|---|
-| a record of kind `k` | `chord record v1 ` followed by `k` |
+| a record of kind `k`, or its tombstone | `chord record v1 ` followed by `k` |
 | a device label | `chord device label v1` |
 | a transcript segment | `chord transcript v1` |
 | an asset | `chord asset v1` |
@@ -119,13 +119,14 @@ The associated data binds the envelope to where it is stored, so the server cann
 | Content | Associated data |
 |---|---|
 | record | `lp("chord record v1") || lp(account id) || lp(kind) || lp(id) || version (u64) || epoch (u32) || schema (u32)` |
+| tombstone | `lp("chord tombstone v1") || lp(account id) || lp(kind) || lp(id) || version (u64) || epoch (u32) || schema (u32)` |
 | device label | `lp("chord device label v1") || lp(account id) || lp(device id) || epoch (u32)` |
 | transcript segment | `lp("chord transcript v1") || lp(account id) || lp(session id) || seq (u32) || epoch (u32) || base (u8, 1 or 0)` |
 | asset | `lp("chord asset v1") || lp(account id) || lp(asset id) || epoch (u32)` |
 
 A record's version is the one the server will give it. The server sets a written record's version to the version it replaces plus one, and the writer names the version it replaces, so the writer knows the new version before it encrypts.
 
-Record plaintexts are UTF-8 JSON padded before encryption, so that sizes say less: a byte `0x80` is appended and then zero bytes up to the Padmé length of the result (Nikitin et al., 2019). Write `bits(n)` for the number of binary digits of a whole number `n`, with `bits(0)` being 0. For a length `L` of 2 or more, with `E = bits(L) - 1` and `S = bits(E)`, the Padmé length is `L` rounded up to a multiple of 2 to the power of `E - S`. A length below 2 is its own Padmé length, as is every length up to 8; 9 becomes 10 and 1,000 becomes 1,024. Reading strips trailing zeros and the `0x80`. Records are not compressed.
+Record and tombstone plaintexts are UTF-8 JSON padded before encryption, so that sizes say less: a byte `0x80` is appended and then zero bytes up to the Padmé length of the result (Nikitin et al., 2019). Write `bits(n)` for the number of binary digits of a whole number `n`, with `bits(0)` being 0. For a length `L` of 2 or more, with `E = bits(L) - 1` and `S = bits(E)`, the Padmé length is `L` rounded up to a multiple of 2 to the power of `E - S`. A length below 2 is its own Padmé length, as is every length up to 8; 9 becomes 10 and 1,000 becomes 1,024. Reading strips trailing zeros and the `0x80`. Records are not compressed.
 
 A device label is padded to a fixed size instead: the name in UTF-8, cut at a character boundary to at most 63 bytes, a byte `0x80`, and zero bytes up to 64. Transcript segments are compressed with zstd at level 3 before encryption and are not padded. Assets are not padded.
 
@@ -425,7 +426,7 @@ Turning a switch off leaves what the account already holds where it is, and the 
 
 ### Records on the server
 
-A record is stored with, in clear: its kind, id, version, schema number, when it was last written, by which device and by which Chord version, whether it is deleted, and its size. The device and the Chord version are what the API saw on the request, the token's `did` and the `Chord-Version` header; a writer does not state them. Its body is an envelope. A body is at most 256 KiB.
+A record is stored with, in clear: its kind, id, version, schema number, when it was last written, by which device and by which Chord version, whether it is deleted, and its size. The device and the Chord version are what the API saw on the request, the token's `did` and the `Chord-Version` header; a writer does not state them. Its body is an envelope: the record's content, or once it is deleted its tombstone, which a deletion without one leaves absent. A body is at most 256 KiB, and a tombstone at most 1 KiB.
 
 The version starts at 1 and the server adds one on every write. A write names the version it replaces, or 0 to create, and fails with `409 version_conflict`, carrying the current record, when that is not the current version.
 
@@ -455,7 +456,7 @@ The same rule serves singletons and named things. Two machines that change diffe
 
 ### Approval
 
-When a record of a kind that waits for approval arrives from another machine, Chord shows what changed and applies it only once the user approves it on this machine. There is no "approve all". Chord keeps the SHA-256 of what was approved, locally, so a record already approved is not asked about again. A plugin turned on elsewhere waits for approval like these kinds; one turned off elsewhere is turned off here without asking. A plugin turned on elsewhere that is missing here is offered for install and never installed silently. A deletion of a record of a kind that waits for approval waits for approval too.
+When a record of a kind that waits for approval arrives from another machine, Chord shows what changed and applies it only once the user approves it on this machine. There is no "approve all". Chord keeps the SHA-256 of what was approved, locally, so a record already approved is not asked about again. A plugin turned on elsewhere waits for approval like these kinds; one turned off elsewhere is turned off here without asking. A plugin turned on elsewhere that is missing here is offered for install and never installed silently. A deletion of a record of such a kind waits for approval too. A machine acts on a deletion only when its tombstone opens; see [Deleting](#deleting).
 
 ### Projects and sessions
 
@@ -497,7 +498,21 @@ A history entry carries the kind, id, version and schema of what it holds, the d
 
 ### Deleting
 
-A deleted record keeps its key and version, loses its body, and is removed after 90 days. A machine whose feed position is older than that lists every record again; a record it had from the server that is missing from the listing was deleted elsewhere, and a record it never sent is sent.
+A machine deletes a record by writing its tombstone: a `PutRecord` with `deleted` set, naming the version it replaces, whose body is the tombstone as an envelope. The tombstone is sealed with the record's content key and bound to its place as a record is, under its own label, so it opens only as the tombstone of that kind, id and version, and a record's content never opens as a tombstone or the other way round. A tombstone is always sealed and sent with schema 1, whatever the record's schema: the label versions its plaintext, so a later form gets a new label, and a machine decides a deleted record's tombstone before it looks at the schema, never skipping one as newer. Its plaintext is UTF-8 JSON, padded as a record's is, holding the hybrid logical clock time of the deletion:
+
+```json
+{"t": "0001764316800000-0003"}
+```
+
+The deleting machine gives `t` a time later than every entry of the copy it deletes. When an entry's time is outside its margin, it takes that time with the counter one higher, as when it changes such a field. Fields a machine does not know are ignored. A deletion replaces a record that is not deleted, and its tombstone is never empty. Deleting a deleted record at its version changes nothing, and a record that was never written cannot be deleted.
+
+The deleted record keeps its key and version, holds the tombstone as its body with a size of 0, and is removed after 90 days. A write naming its version makes it live again.
+
+A machine acts on a deletion only when its tombstone opens and its `t` is later than every time the machine holds for that record, in the copy it last read and in changes it has not yet written. The kind, id and version a tombstone is bound to do not name one deletion over time: a named thing's id comes from its name, so a thing made again reuses it, and the version is the server's to say. A tombstone of an earlier deletion, served again at whatever version, is therefore older than the times of anything written since, and the machine treats it as one that does not open. A machine that writes a record back, or makes again a thing that was deleted, gives every field a new time later than the tombstone's `t`, taking `t` with the counter one higher when it is outside its margin. Once the rule holds, the machine removes its copy of the named thing, after approval for a kind that waits for it, unless it has changed the thing and not yet written the change, in which case it writes the record again. Anything else says only that the record is gone from the account: a deleted record with no tombstone, a tombstone that does not open or is not later than every time the machine holds, and a record the machine had from the server that a whole listing of its kind leaves out. The machine then marks the record as gone and keeps its copy. It tells the user, who can remove the copy here as well or write it back to the account, and a change made to the copy here writes it back. A deleted record this machine never held changes nothing, and neither does a deleted single record.
+
+A machine whose feed position is older than 90 days lists every record again. A record it had from the server that the listing leaves out is gone from the account, as above, and a record it never sent is sent.
+
+`DELETE /v1/records/<kind>/<id>?if_version=<n>` deletes a record without a tombstone, for a Chord built with wire 0.2.0, until the minimum Chord version is raised past it; see [Older and newer Chord](#older-and-newer-chord) and open question 19.
 
 ### Schemas
 
@@ -656,7 +671,7 @@ The body of each request and response is a type in the wire crate, named after t
 |---|---|---|
 | `GET /v1/records?kind=&after=` | | `RecordPage`: records, the next page's cursor, the feed position when the listing began |
 | `GET /v1/records/<kind>/<id>` | | `Record` |
-| `PUT /v1/records/<kind>/<id>` | `PutRecord`: the version replaced, schema, body | `WriteResult`: version, feed position |
+| `PUT /v1/records/<kind>/<id>` | `PutRecord`: the version replaced, schema, body, whether it deletes | `WriteResult`: version, feed position |
 | `DELETE /v1/records/<kind>/<id>?if_version=<n>` | | `WriteResult` |
 | `GET /v1/history?kind=&id=&limit=&cursor=` | | `HistoryList`: entries, the next page's cursor |
 | `GET /v1/history/<kind>/<id>/<version>` | | `Record` |
@@ -710,6 +725,7 @@ Chord reads the feed at launch, when its window gains focus (at most every five 
 - The wire crate is versioned by git tag, `wire-v<version>`, and Chord depends on a tag. Its serialized forms are pinned by tests and change only in ways the version before can read.
 - Wire 0.2.0 is the one exception to both rules, made before the 1.0 launch while the account had no users. It changed pinned forms under `/v1` and added required fields: the hybrid signing keys and signatures, the X-Wing exchange key and sealed key, and the pairing's X-Wing key and encapsulation. A Chord built with an older wire crate is refused with `426 upgrade_required` through the minimum Chord version, and the accounts made before it are not read, since they are kept in an account table and a bucket that the deployment no longer uses. No account was made before it, so a Chord that still holds a record from before reads it as signed out and nothing more. From the 1.0 launch on, the rules hold without exception.
 - `Chord-Version` lets the API refuse a Chord too old to be safe with `426 upgrade_required`. The minimum is configuration, not code. Versions are ordered as Semantic Versioning orders precedence, so a pre-release such as `1.0.0-beta.15` is below `1.0.0-beta.16`, and both are below `1.0.0`.
+- Wire 0.2.1 adds the sealed tombstone of [Deleting](#deleting): `deleted` on `PutRecord`, and a body on a deleted `Record`. A Chord built with 0.2.0 reads a deleted record with a tombstone as one without, and removes its copy for any deletion. It deletes without a tombstone, so a Chord built with 0.2.1 keeps its copy of what such a deletion removes. An API that does not know `deleted` would store the tombstone as the record's content, which no machine opens, so the API that takes tombstones is deployed before any Chord sends one. Once the first Chord release built with 0.2.1 ships, the minimum Chord version is raised to it and `DELETE /v1/records` is then dropped.
 - A Chord ignores kinds it does not know and never deletes them. A feed change of a type it does not know is skipped.
 - Schemas are described in [Schemas](#schemas).
 
@@ -721,7 +737,8 @@ Per account:
 |---|---|
 | records | 1,000,000 |
 | a record's body | 256 KiB |
-| all record bodies | 4 GiB |
+| a record's tombstone | 1 KiB |
+| all record bodies, tombstones not counted | 4 GiB |
 | transcripts | 1 GB |
 | a segment | 16 MiB |
 | assets | 32, 8 MiB each, 256 MiB together |
@@ -756,7 +773,7 @@ The API and the issuer share one DynamoDB table with a string partition key `pk`
 | `ACCOUNT#<id>` | `ROTATION#<to epoch>` | a rotation statement: the epochs, created, the new ASPK as `aspk` and `aspk_ml_dsa`, and the signature's Ed25519 half as `signature` and its ML-DSA-65 half as `signature_ml_dsa` | |
 | `ACCOUNT#<id>` | `DEVICE#<device>` | a registered device; see below | |
 | `ACCOUNT#<id>` | `REVOKED#<device>` | removed at | after 31 days |
-| `ACCOUNT#<id>` | `REC#<kind>#<record>` | the record, with its size and the Chord version that wrote it | |
+| `ACCOUNT#<id>` | `REC#<kind>#<record>` | the record, with its size and the Chord version that wrote it; once deleted, its tombstone as its body | |
 | `ACCOUNT#<id>` | `HIST#<kind>#<record>#<version>` | a replaced version with its schema and writer, why, when | after 30 days |
 | `ACCOUNT#<id>` | `FEED#<n>` | the change | after 90 days |
 | `ACCOUNT#<id>` | `PAIRING#<pairing>` | the joiner's device id, platform, Chord version, SPAKE2 messages, the joiner's X-Wing public key as `xwing`, once answered the encapsulation `enc` and the sealed key `sealed`, the answering device, state, created. Its id can start a pairing again once this item's time has passed | a day after it closes |
@@ -899,7 +916,7 @@ They cannot read any record, label, transcript or asset, cannot derive the accou
 
 The issuer's role can read and write every item in an account's partition, where what is synced is held only as ciphertext, beside public keys, counters and the metadata above. A flaw in the issuer can therefore destroy or withhold what is synced, but cannot read it.
 
-They can delete or withhold anything. They can serve an older version of a record; a machine that has seen a newer one ignores it, and a new machine cannot tell. They cannot add a device of their own, because a certificate needs the ASK and every machine verifies a certificate itself before it seals a key to it or trusts a key from it. They can go on listing a device the user removed, whose certificate still verifies. A new account key is kept from such a device when the rotating machine made the removal itself, or when the user takes it out of the list shown before the key is sent; see [A new account key](#a-new-account-key).
+They can delete or withhold anything. They cannot make a machine remove its copy of a synced thing: a machine removes one only for a tombstone a device sealed, bound to the record's kind, id and version, and later than every time the machine holds for that record, and a deletion the server makes itself, or a record it leaves out of a listing, leaves every copy where it is; see [Deleting](#deleting). A Chord built with wire 0.2.0 does not check tombstones and removes its copy for any deletion, until the minimum Chord version is raised past it; see open question 19. They can serve an older version of a record; a machine that has seen a newer one ignores it, and a new machine cannot tell. A tombstone is such a version: served to a machine that has seen nothing written after it, such as one that was offline from before the deletion until after the thing was made again, it removes that machine's copy. A machine that holds anything written after the tombstone does not act on it. They cannot add a device of their own, because a certificate needs the ASK and every machine verifies a certificate itself before it seals a key to it or trusts a key from it. They can go on listing a device the user removed, whose certificate still verifies. A new account key is kept from such a device when the rotating machine made the removal itself, or when the user takes it out of the list shown before the key is sent; see [A new account key](#a-new-account-key).
 
 They can lie about the account's keys, and what that gets them depends on what the machine holds. A machine that has the account key keeps it, with the ASPK it trusted, through anything the server says: told that it was removed, that the account has no keys, or that the keys are different, it stops syncing and deletes nothing, and at the next sign-in it finds an ASPK that no chain of rotation statements connects to its own. It then says the account was reset on another machine and asks before it goes on. A server that swaps an account's keys therefore gets no key and nothing it can read. The most it gets, when a person on a machine that still holds the real key agrees to go on after a reset they did not make, is that machine in a forked account, apart from the user's other machines.
 
@@ -951,3 +968,4 @@ Each has the recommendation this design follows.
 16. **What a machine keeps of a deleted account.** After the account is deleted elsewhere, a machine still holds that account's key and local copies. Recommendation: keep them until the user signs the machine out, as for any removed machine, since the local data is theirs and the key opens nothing on the server any more.
 17. **What the export leaves out.** The GitHub hash, the rate counters and the marks of removed devices are returned by no endpoint. Recommendation: leave the counters and marks out, as they expire within a month and say nothing the device list and the account do not, and decide with whoever answers for data protection whether the hash has to be given on request.
 18. **Listings without pages.** Resolved: `GET /v1/transcripts` is paged with a cursor like `GET /v1/history`, as `TranscriptPage`.
+19. **Deletions without a tombstone.** Resolved: the API takes them from a Chord built with wire 0.2.0 until the first Chord release built with wire 0.2.1 ships. The minimum Chord version is then raised to that release, so every machine that connects seals its tombstones and checks them, and `DELETE /v1/records/<kind>/<id>` is dropped after that, since nothing allowed to connect uses it.

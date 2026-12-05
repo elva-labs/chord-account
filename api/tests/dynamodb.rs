@@ -21,10 +21,10 @@ use chord_account_api::{App, Budget, Clock, Config, Storage, handle, signing, sw
 use chord_account_wire::{
     AccountKeys, AccountSettings, AnswerPairing, Asset, AssetList, BeginAsset, BeginSegment, Bytes,
     Change, Changes, CommitResult, CreateKeys, DeviceCertificate, DeviceList, Download, ErrorBody,
-    ErrorCode, EvictResult, EvictTranscripts, FinishPairing, Fixed, HistoryList, Id, Keyring,
-    Pairing, PairingList, PairingOutcome, PairingState, Platform, PutRecord, RecordPage,
-    RegisterDevice, RotateKeys, SealedAccountKey, SealedKeyFor, StartPairing, Transcript,
-    TranscriptPage, UpdateDevice, Upload, Usage, WriteResult,
+    ErrorCode, EvictResult, EvictTranscripts, FinishPairing, Fixed, HistoryList, HistoryReason, Id,
+    Keyring, Pairing, PairingList, PairingOutcome, PairingState, Platform, PutRecord, Record,
+    RecordPage, RegisterDevice, RotateKeys, SealedAccountKey, SealedKeyFor, StartPairing,
+    Transcript, TranscriptPage, UpdateDevice, Upload, Usage, WriteResult,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -314,6 +314,7 @@ impl Account {
             if_version,
             schema: 1,
             body: Bytes::from(body),
+            deleted: false,
         };
         self.send(device, "PUT", &format!("/v1/records/note/{id}"), record)
             .await
@@ -407,6 +408,7 @@ async fn conflicts() {
         if_version: 0,
         schema: 2,
         body: Bytes::from(b"v2".to_vec()),
+        deleted: false,
     };
     account
         .send(a, "PUT", "/v1/records/note/y", newer)
@@ -416,6 +418,7 @@ async fn conflicts() {
         if_version: 1,
         schema: 1,
         body: Bytes::from(b"v1".to_vec()),
+        deleted: false,
     };
     account
         .send(a, "PUT", "/v1/records/note/y", older)
@@ -441,6 +444,167 @@ async fn conflicts() {
         .start_pairing(device(9), pairing)
         .await
         .error(409, ErrorCode::PairingClosed);
+}
+
+#[tokio::test]
+async fn sealed_tombstones() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let sealed = |if_version: u64, schema: u32, body: Vec<u8>| PutRecord {
+        if_version,
+        schema,
+        body: Bytes::from(body),
+        deleted: true,
+    };
+    let tombstone = |if_version: u64, body: Vec<u8>| sealed(if_version, 1, body);
+
+    // There is nothing to delete before the record is written.
+    account
+        .send(
+            a,
+            "PUT",
+            "/v1/records/note/x",
+            tombstone(0, b"tomb".to_vec()),
+        )
+        .await
+        .error(404, ErrorCode::NotFound);
+
+    account
+        .put_record(a, "x", 0, b"one".to_vec())
+        .await
+        .ok::<WriteResult>(200);
+    account
+        .send(
+            a,
+            "PUT",
+            "/v1/records/note/x",
+            tombstone(0, b"tomb".to_vec()),
+        )
+        .await
+        .error(409, ErrorCode::VersionConflict);
+    account
+        .send(a, "PUT", "/v1/records/note/x", tombstone(1, vec![1; 1025]))
+        .await
+        .error(413, ErrorCode::TooLarge);
+    account
+        .send(a, "PUT", "/v1/records/note/x", tombstone(1, Vec::new()))
+        .await
+        .error(400, ErrorCode::BadRequest);
+
+    // A tombstone of exactly the largest size is taken.
+    let deleted: WriteResult = account
+        .send(a, "PUT", "/v1/records/note/x", tombstone(1, vec![7; 1024]))
+        .await
+        .ok(200);
+    assert_eq!(deleted.version, 2);
+
+    // The record keeps the tombstone as its body, and its size is 0.
+    let record: Record = account
+        .call(a, "GET", "/v1/records/note/x", None)
+        .await
+        .ok(200);
+    assert!(record.deleted);
+    assert_eq!(record.version, 2);
+    assert_eq!(record.size, 0);
+    assert_eq!(record.body, Some(Bytes::from(vec![7; 1024])));
+
+    // History keeps the replaced live version, with its body.
+    let history: HistoryList = account.get(a, "/v1/history?kind=note&id=x").await.ok(200);
+    assert_eq!(history.entries.len(), 1);
+    assert_eq!(history.entries[0].version, 1);
+    assert_eq!(history.entries[0].reason, HistoryReason::Deleted);
+    let kept: Record = account.get(a, "/v1/history/note/x/1").await.ok(200);
+    assert_eq!(kept.body, Some(Bytes::from(b"one".to_vec())));
+    let page: RecordPage = account
+        .call(a, "GET", "/v1/records?kind=note", None)
+        .await
+        .ok(200);
+    assert_eq!(page.records, vec![record.clone()]);
+    let changes: Changes = account
+        .call(a, "GET", "/v1/changes?since=0", None)
+        .await
+        .ok(200);
+    assert!(changes.changes.iter().any(
+        |change| matches!(change, Change::Record { record: listed, .. } if *listed == record)
+    ));
+    let usage: chord_account_wire::Account =
+        account.call(a, "GET", "/v1/account", None).await.ok(200);
+    assert_eq!(usage.usage.record_bytes, 0);
+    assert_eq!(usage.usage.records, 1);
+
+    // Deleting it again at its version changes nothing.
+    let again: WriteResult = account
+        .send(
+            a,
+            "PUT",
+            "/v1/records/note/x",
+            tombstone(2, b"more".to_vec()),
+        )
+        .await
+        .ok(200);
+    assert_eq!(again.version, 2);
+
+    // A write over the tombstone makes the record live again.
+    let live: WriteResult = account.put_record(a, "x", 2, b"two".to_vec()).await.ok(200);
+    assert_eq!(live.version, 3);
+
+    // A deletion without a tombstone still works, and leaves no body.
+    account
+        .call(a, "DELETE", "/v1/records/note/x?if_version=3", None)
+        .await
+        .ok::<WriteResult>(200);
+    let record: Record = account
+        .call(a, "GET", "/v1/records/note/x", None)
+        .await
+        .ok(200);
+    assert!(record.deleted);
+    assert_eq!(record.body, None);
+
+    // A sealed deletion over a deletion without a tombstone, at its version,
+    // answers that version and leaves it without a body.
+    let again: WriteResult = account
+        .send(
+            a,
+            "PUT",
+            "/v1/records/note/x",
+            tombstone(4, b"late".to_vec()),
+        )
+        .await
+        .ok(200);
+    assert_eq!(again.version, 4);
+    let record: Record = account
+        .call(a, "GET", "/v1/records/note/x", None)
+        .await
+        .ok(200);
+    assert_eq!(record.version, 4);
+    assert_eq!(record.body, None);
+
+    // The tombstone keeps the schema it was sent with, not the record's.
+    let newer = PutRecord {
+        if_version: 0,
+        schema: 2,
+        body: Bytes::from(b"newer".to_vec()),
+        deleted: false,
+    };
+    account
+        .send(a, "PUT", "/v1/records/theme/y", newer)
+        .await
+        .ok::<WriteResult>(200);
+    account
+        .send(
+            a,
+            "PUT",
+            "/v1/records/theme/y",
+            sealed(1, 1, b"tomb".to_vec()),
+        )
+        .await
+        .ok::<WriteResult>(200);
+    let record: Record = account.get(a, "/v1/records/theme/y").await.ok(200);
+    assert!(record.deleted);
+    assert_eq!(record.schema, 1);
 }
 
 #[tokio::test]

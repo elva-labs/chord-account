@@ -612,8 +612,9 @@ pub fn rotation_from_item(account: Id, item: &Item) -> Result<RotationStatement>
     })
 }
 
-/// A `REC` item. A deleted record keeps its item, without a body, until the
-/// sweep removes it.
+/// A `REC` item. A deleted record keeps its item until the sweep removes it,
+/// with its tombstone as its body, or without a body when it was deleted
+/// without one.
 pub fn record_item(account: &Id, record: &Record) -> Item {
     let mut item = key(pk(account), record_sk(&record.kind, &record.id));
     item.insert("version".into(), n(record.version));

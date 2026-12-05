@@ -41,8 +41,8 @@ pub use pairings::{
     AnswerPairing, FinishPairing, Pairing, PairingList, PairingOutcome, PairingState, StartPairing,
 };
 pub use records::{
-    HistoryEntry, HistoryList, HistoryReason, PutRecord, Record, RecordPage, WriteResult,
-    is_valid_kind, is_valid_record_id,
+    HistoryEntry, HistoryList, HistoryReason, PutRecord, Record, RecordPage, TOMBSTONE_BYTES,
+    WriteResult, is_valid_kind, is_valid_record_id,
 };
 pub use sessions::SessionGit;
 pub use transcripts::{
