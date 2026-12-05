@@ -22,7 +22,7 @@ use chord_account_wire::{
     AccountKeys, AccountSettings, AnswerPairing, Asset, AssetList, BeginAsset, BeginSegment, Bytes,
     Change, Changes, CommitResult, CreateKeys, DeviceCertificate, DeviceList, Download, ErrorBody,
     ErrorCode, EvictResult, EvictTranscripts, FinishPairing, Fixed, HistoryList, Id, Keyring,
-    Pairing, PairingList, PairingOutcome, PairingState, Platform, PutRecord, RecordPage,
+    Pairing, PairingList, PairingOutcome, PairingState, Platform, PutRecord, Record, RecordPage,
     RegisterDevice, RotateKeys, SealedAccountKey, SealedKeyFor, StartPairing, Transcript,
     TranscriptPage, UpdateDevice, Upload, Usage, WriteResult,
 };
@@ -444,6 +444,113 @@ async fn conflicts() {
         .start_pairing(device(9), pairing)
         .await
         .error(409, ErrorCode::PairingClosed);
+}
+
+#[tokio::test]
+async fn sealed_tombstones() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let tombstone = |if_version: u64, body: Vec<u8>| PutRecord {
+        if_version,
+        schema: 1,
+        body: Bytes::from(body),
+        deleted: true,
+    };
+
+    // There is nothing to delete before the record is written.
+    account
+        .send(
+            a,
+            "PUT",
+            "/v1/records/note/x",
+            tombstone(0, b"tomb".to_vec()),
+        )
+        .await
+        .error(404, ErrorCode::NotFound);
+
+    account
+        .put_record(a, "x", 0, b"one".to_vec())
+        .await
+        .ok::<WriteResult>(200);
+    account
+        .send(
+            a,
+            "PUT",
+            "/v1/records/note/x",
+            tombstone(0, b"tomb".to_vec()),
+        )
+        .await
+        .error(409, ErrorCode::VersionConflict);
+    account
+        .send(a, "PUT", "/v1/records/note/x", tombstone(1, vec![1; 1025]))
+        .await
+        .error(413, ErrorCode::TooLarge);
+    let deleted: WriteResult = account
+        .send(
+            a,
+            "PUT",
+            "/v1/records/note/x",
+            tombstone(1, b"tomb".to_vec()),
+        )
+        .await
+        .ok(200);
+    assert_eq!(deleted.version, 2);
+
+    // The record keeps the tombstone as its body, and its size is 0.
+    let record: Record = account
+        .call(a, "GET", "/v1/records/note/x", None)
+        .await
+        .ok(200);
+    assert!(record.deleted);
+    assert_eq!(record.version, 2);
+    assert_eq!(record.size, 0);
+    assert_eq!(record.body, Some(Bytes::from(b"tomb".to_vec())));
+    let page: RecordPage = account
+        .call(a, "GET", "/v1/records?kind=note", None)
+        .await
+        .ok(200);
+    assert_eq!(page.records, vec![record.clone()]);
+    let changes: Changes = account
+        .call(a, "GET", "/v1/changes?since=0", None)
+        .await
+        .ok(200);
+    assert!(changes.changes.iter().any(
+        |change| matches!(change, Change::Record { record: listed, .. } if *listed == record)
+    ));
+    let usage: chord_account_wire::Account =
+        account.call(a, "GET", "/v1/account", None).await.ok(200);
+    assert_eq!(usage.usage.record_bytes, 0);
+
+    // Deleting it again at its version changes nothing.
+    let again: WriteResult = account
+        .send(
+            a,
+            "PUT",
+            "/v1/records/note/x",
+            tombstone(2, b"more".to_vec()),
+        )
+        .await
+        .ok(200);
+    assert_eq!(again.version, 2);
+
+    // A write over the tombstone makes the record live again.
+    let live: WriteResult = account.put_record(a, "x", 2, b"two".to_vec()).await.ok(200);
+    assert_eq!(live.version, 3);
+
+    // A deletion without a tombstone still works, and leaves no body.
+    account
+        .call(a, "DELETE", "/v1/records/note/x?if_version=3", None)
+        .await
+        .ok::<WriteResult>(200);
+    let record: Record = account
+        .call(a, "GET", "/v1/records/note/x", None)
+        .await
+        .ok(200);
+    assert!(record.deleted);
+    assert_eq!(record.body, None);
 }
 
 #[tokio::test]

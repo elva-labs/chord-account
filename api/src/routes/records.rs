@@ -1,7 +1,8 @@
 //! Records: the listing, a record, a write and a delete.
 
 use chord_account_wire::{
-    HistoryReason, PutRecord, Record, RecordPage, WriteResult, is_valid_kind, is_valid_record_id,
+    HistoryReason, Id, PutRecord, Record, RecordPage, TOMBSTONE_BYTES, WriteResult, is_valid_kind,
+    is_valid_record_id,
 };
 
 use super::Context;
@@ -9,7 +10,7 @@ use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
 use crate::rate;
-use crate::store::{self, Attrs, Range};
+use crate::store::{self, Attrs, Meta, Range};
 
 /// A page holds at most this many records.
 pub const PAGE_ITEMS: usize = 500;
@@ -79,9 +80,14 @@ pub async fn get(ctx: &Context<'_>, kind: &str, id: &str) -> Result<Response> {
     Response::ok(&record)
 }
 
+/// Writes a record, or deletes it with a sealed tombstone when the request
+/// says it deletes.
 pub async fn put(ctx: &Context<'_>, kind: &str, id: &str) -> Result<Response> {
     check_names(kind, id)?;
     let request: PutRecord = ctx.request.json()?;
+    if request.deleted {
+        return delete_with(ctx, kind, id, request.if_version, Some(request)).await;
+    }
     let limits = &ctx.app.config.limits;
     let size = request.body.0.len() as u64;
     if size > limits.record_bytes {
@@ -168,15 +174,36 @@ pub async fn put(ctx: &Context<'_>, kind: &str, id: &str) -> Result<Response> {
     })
 }
 
-/// Deletes a record: it keeps its key and a new version, without a body,
-/// until the sweep removes it. Deleting a deleted record at its version
-/// changes nothing.
+/// Deletes a record without a tombstone: it keeps its key and a new
+/// version, without a body, until the sweep removes it.
 pub async fn delete(ctx: &Context<'_>, kind: &str, id: &str) -> Result<Response> {
     check_names(kind, id)?;
     let if_version = ctx
         .request
         .query_number("if_version")?
         .ok_or_else(|| ApiError::bad_request("if_version is required."))?;
+    delete_with(ctx, kind, id, if_version, None).await
+}
+
+/// Deletes the record at `if_version`, keeping `sealed`'s body as its
+/// tombstone when there is one. The deleted record keeps its key until the
+/// sweep removes it. Deleting a deleted record at its version changes
+/// nothing.
+async fn delete_with(
+    ctx: &Context<'_>,
+    kind: &str,
+    id: &str,
+    if_version: u64,
+    sealed: Option<PutRecord>,
+) -> Result<Response> {
+    if sealed
+        .as_ref()
+        .is_some_and(|sealed| sealed.body.0.len() > TOMBSTONE_BYTES)
+    {
+        return Err(ApiError::too_large(format!(
+            "A tombstone is at most {TOMBSTONE_BYTES} bytes."
+        )));
+    }
     let account = ctx.account();
     let limits = &ctx.app.config.limits;
     rate::count(ctx.app, &account, rate::WRITES, limits.writes_per_hour).await?;
@@ -192,40 +219,55 @@ pub async fn delete(ctx: &Context<'_>, kind: &str, id: &str) -> Result<Response>
         if current.deleted {
             return Ok(Write::new(current.version));
         }
-        let tombstone = Record {
-            version: current.version + 1,
-            updated: now,
-            updated_by: caller,
-            chord_version: ctx.chord_version.clone(),
-            size: 0,
-            deleted: true,
-            body: None,
-            ..current.clone()
-        };
-        let mut write = Write::new(tombstone.version);
-        write.needs_device(ctx.app, &account, &caller)?;
-        write.items.push(feed::put_at_version(
-            ctx.app,
-            store::record_item(&account, &tombstone),
-            current.version,
-            meta.generation,
-        )?);
-        write.items.push(feed::put(
-            ctx.app,
-            store::history_item(&account, &current, HistoryReason::Deleted, now),
-        )?);
-        write.meta = MetaUpdate::default().add("record_bytes", -(current.size as i64));
-        write.changes.push(FeedChange::Record {
-            kind: kind.to_owned(),
-            id: id.to_owned(),
-        });
-        Ok(write)
+        deletion(ctx, &account, meta, current, sealed.as_ref(), caller, now)
     })
     .await?;
     Response::ok(&WriteResult {
         version: committed.value,
         feed: committed.feed,
     })
+}
+
+/// The write that replaces `current` with its tombstone: `sealed`'s body
+/// and schema, or no body and `current`'s schema.
+fn deletion(
+    ctx: &Context<'_>,
+    account: &Id,
+    meta: &Meta,
+    current: Record,
+    sealed: Option<&PutRecord>,
+    caller: Id,
+    now: u64,
+) -> Result<Write<u64>> {
+    let tombstone = Record {
+        version: current.version + 1,
+        schema: sealed.map_or(current.schema, |sealed| sealed.schema),
+        updated: now,
+        updated_by: caller,
+        chord_version: ctx.chord_version.clone(),
+        size: 0,
+        deleted: true,
+        body: sealed.map(|sealed| sealed.body.clone()),
+        ..current.clone()
+    };
+    let mut write = Write::new(tombstone.version);
+    write.needs_device(ctx.app, account, &caller)?;
+    write.items.push(feed::put_at_version(
+        ctx.app,
+        store::record_item(account, &tombstone),
+        current.version,
+        meta.generation,
+    )?);
+    write.items.push(feed::put(
+        ctx.app,
+        store::history_item(account, &current, HistoryReason::Deleted, now),
+    )?);
+    write.meta = MetaUpdate::default().add("record_bytes", -(current.size as i64));
+    write.changes.push(FeedChange::Record {
+        kind: current.kind.clone(),
+        id: current.id.clone(),
+    });
+    Ok(write)
 }
 
 /// A kind or id that does not match its pattern names no record.
