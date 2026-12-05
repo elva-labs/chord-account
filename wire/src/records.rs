@@ -38,7 +38,8 @@ pub struct Record {
     pub size: u64,
     #[serde(default)]
     pub deleted: bool,
-    /// The body as an envelope, absent once deleted.
+    /// The body as an envelope. On a deleted record it is the sealed
+    /// tombstone, and absent when the deletion was not sealed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Bytes>,
 }
@@ -49,7 +50,19 @@ pub struct PutRecord {
     /// The version this write replaces, 0 to create.
     pub if_version: u64,
     pub schema: u32,
+    /// The record's body, or its sealed tombstone when `deleted`.
     pub body: Bytes,
+    /// Whether this write deletes the record. A deletion replaces a record
+    /// that is not deleted, and its body is at most [`TOMBSTONE_BYTES`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deleted: bool,
+}
+
+/// The most bytes a sealed tombstone's envelope may hold.
+pub const TOMBSTONE_BYTES: usize = 1024;
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// The answer to a record written or deleted.

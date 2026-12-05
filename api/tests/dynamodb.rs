@@ -314,6 +314,7 @@ impl Account {
             if_version,
             schema: 1,
             body: Bytes::from(body),
+            deleted: false,
         };
         self.send(device, "PUT", &format!("/v1/records/note/{id}"), record)
             .await
@@ -407,6 +408,7 @@ async fn conflicts() {
         if_version: 0,
         schema: 2,
         body: Bytes::from(b"v2".to_vec()),
+        deleted: false,
     };
     account
         .send(a, "PUT", "/v1/records/note/y", newer)
@@ -416,6 +418,7 @@ async fn conflicts() {
         if_version: 1,
         schema: 1,
         body: Bytes::from(b"v1".to_vec()),
+        deleted: false,
     };
     account
         .send(a, "PUT", "/v1/records/note/y", older)
