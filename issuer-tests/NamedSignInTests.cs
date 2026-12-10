@@ -25,6 +25,24 @@ public sealed class NamedSignInTests(IssuerFactory factory) : IClassFixture<Issu
     }
 
     [Fact]
+    public async Task A_named_sign_in_declined_at_GitHub_answers_access_denied_and_changes_nothing()
+    {
+        using var desktop = new Desktop(factory);
+        var owner = await desktop.TokensAsync(TokenTests.NewGitHubId());
+        var itemsBefore = await CountItemsAsync();
+
+        var requestUri = await desktop.RequestUriAsync(("only_account", owner.Subject), ("max_age", "0"), ("device_token", owner.AccessToken));
+        using var authorize = await desktop.GetAsync(Desktop.AuthorizePath(requestUri));
+        using var atGitHub = await desktop.ContinueAsync();
+        var state = Desktop.Query(Desktop.Absolute(atGitHub))["state"];
+        using var callback = await desktop.GetAsync("/auth/github/callback?error=access_denied&state=" + Uri.EscapeDataString(state));
+        using var answer = await desktop.GetAsync(callback.Headers.Location!.OriginalString);
+
+        desktop.AssertLoopbackError(Desktop.Absolute(answer), "access_denied");
+        Assert.Equal(itemsBefore, await CountItemsAsync());
+    }
+
+    [Fact]
     public async Task A_named_sign_in_by_the_account_s_own_GitHub_user_signs_in_as_before()
     {
         using var desktop = new Desktop(factory);
