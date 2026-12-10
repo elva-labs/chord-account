@@ -57,7 +57,7 @@ public sealed class BrowserTests(IssuerFactory factory) : IClassFixture<IssuerFa
         var protector = factory.Services.GetRequiredService<IDataProtectionProvider>()
             .CreateProtector("chord-issuer", "__Host-chord-return")
             .ToTimeLimitedDataProtector();
-        var cookie = "__Host-chord-return=" + protector.Protect("https://elsewhere.example/connect/authorize", DateTimeOffset.UtcNow.AddMinutes(5));
+        var cookie = "__Host-chord-return=" + protector.Protect("""{"r":"https://elsewhere.example/connect/authorize"}""", DateTimeOffset.UtcNow.AddMinutes(5));
 
         using var browser = factory.Browser(handleCookies: false);
         foreach (var path in new[] { "/auth/github", "/auth/cancel" })

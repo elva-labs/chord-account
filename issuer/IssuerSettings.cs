@@ -67,6 +67,12 @@ internal static class Design
     public const string DeviceClaim = "did";
     public const string DeviceTokenParameter = "device_token";
 
+    /// <summary>The pushed request parameter that names the account a sign-in is for. Such a sign-in creates no account.</summary>
+    public const string OnlyAccountParameter = "only_account";
+
+    /// <summary>The error a sign-in that names its account is answered with when the GitHub user has no account.</summary>
+    public const string NoAccountError = "no_account";
+
     /// <summary>The terms the sign-in page shows. It changes together with the page.</summary>
     public const string TermsVersion = "2026-11-29";
 

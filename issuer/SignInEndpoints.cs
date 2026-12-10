@@ -33,8 +33,8 @@ internal static class SignInEndpoints
             return Results.StatusCode(StatusCodes.Status403Forbidden);
         }
 
-        var returnPath = cookies.ReadReturn(context);
-        if (returnPath is null)
+        var returned = cookies.ReadReturn(context);
+        if (returned is null)
         {
             return Results.Redirect(Design.ExpiredPage);
         }
@@ -51,7 +51,7 @@ internal static class SignInEndpoints
         }
 
         Cookies.Clear(context, Cookies.Return);
-        if (!IsAuthorizePath(returnPath))
+        if (!IsAuthorizePath(returned.ReturnPath))
         {
             return Results.Redirect(Design.ExpiredPage);
         }
@@ -59,7 +59,7 @@ internal static class SignInEndpoints
         var nonce = Ids.New();
         var verifier = System.Buffers.Text.Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
         cookies.SetGitHub(context, new GitHubPayload(nonce, verifier));
-        var state = cookies.ProtectState(new GitHubState(returnPath, nonce));
+        var state = cookies.ProtectState(new GitHubState(returned.ReturnPath, nonce, returned.NamesAccount));
         return Results.Redirect(github.AuthorizationUrl(state, verifier));
     }
 
@@ -71,7 +71,7 @@ internal static class SignInEndpoints
             return Results.StatusCode(StatusCodes.Status403Forbidden);
         }
 
-        var returnPath = cookies.ReadReturn(context);
+        var returnPath = cookies.ReadReturn(context)?.ReturnPath;
         if (returnPath is null)
         {
             return Results.Redirect(Design.ExpiredPage);
@@ -121,7 +121,13 @@ internal static class SignInEndpoints
         }
 
         var hash = await github.HashAsync(user.Id, context.RequestAborted);
-        var accountId = await accounts.SignInAsync(hash, Design.TermsVersion, context.RequestAborted);
+        var accountId = await accounts.SignInAsync(hash, Design.TermsVersion, create: !state.NamesAccount, context.RequestAborted);
+        if (accountId is null)
+        {
+            cookies.SetSignIn(context, new SignInPayload(state.ReturnPath, Denied: false, NoAccount: true));
+            return Results.Redirect(state.ReturnPath);
+        }
+
         cookies.SetSignIn(context, new SignInPayload(state.ReturnPath, Denied: false, accountId, Ids.Seconds(time.GetUtcNow()), user.Login, user.AvatarUrl));
         return Results.Redirect(state.ReturnPath);
     }
