@@ -11,6 +11,8 @@
     <PackageVersion Include="AWSSDK.KeyManagementService" Version="4.1.1.1" />
     <PackageVersion Include="AWSSDK.SecretsManager" Version="4.1.1.2" />
     <PackageVersion Include="Community.OpenIddict.AmazonDynamoDB" Version="4.0.0" />
+    <!-- Raises the version that OpenIddict brings in through Microsoft.IdentityModel.Tokens past GHSA-jhxf-6qff-p2jg. -->
+    <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
     <PackageVersion Include="OpenIddict.Core" Version="7.9.0" />
     <PackageVersion Include="OpenIddict.Server.AspNetCore" Version="7.9.0" />
     <PackageVersion Include="OpenIddict.Server.DataProtection" Version="7.9.0" />
