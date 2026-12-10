@@ -325,12 +325,7 @@ public sealed class BrowserTests(IssuerFactory factory) : IClassFixture<IssuerFa
     private static void AssertLoopbackError(Desktop desktop, HttpResponseMessage response, string error)
     {
         Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
-        var location = Desktop.Absolute(response);
-        Assert.StartsWith(desktop.RedirectUri + "?", location.AbsoluteUri, StringComparison.Ordinal);
-        var query = Desktop.Query(location);
-        Assert.Equal(error, query["error"]);
-        Assert.Equal(desktop.State, query["state"]);
-        Assert.False(query.ContainsKey("code"));
+        desktop.AssertLoopbackError(Desktop.Absolute(response), error);
     }
 
     private static async Task<string?> ErrorAsync(HttpResponseMessage response)

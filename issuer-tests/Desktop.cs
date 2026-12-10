@@ -125,6 +125,17 @@ internal sealed class Desktop(IssuerFactory factory, int port = 49152) : IDispos
         return query["code"];
     }
 
+    /// <summary>Asserts that Chord's loopback receives the error, with this request's state and the issuer, and no code.</summary>
+    public void AssertLoopbackError(Uri loopback, string error)
+    {
+        Assert.StartsWith(RedirectUri + "?", loopback.AbsoluteUri, StringComparison.Ordinal);
+        var query = Query(loopback);
+        Assert.Equal(error, query["error"]);
+        Assert.Equal(State, query["state"]);
+        Assert.Equal(IssuerFactory.Issuer, query["iss"]);
+        Assert.False(query.ContainsKey("code"));
+    }
+
     public async Task<(HttpStatusCode Status, JsonElement Body)> RedeemAsync(string code) =>
         await TokenAsync(("grant_type", "authorization_code"), ("client_id", "chord-desktop"), ("code", code), ("redirect_uri", RedirectUri), ("code_verifier", Verifier));
 

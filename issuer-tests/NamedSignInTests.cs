@@ -19,11 +19,7 @@ public sealed class NamedSignInTests(IssuerFactory factory) : IClassFixture<Issu
         var requestUri = await desktop.RequestUriAsync(("only_account", owner.Subject), ("max_age", "0"), ("device_token", owner.AccessToken));
         var loopback = await desktop.SignInAsync(requestUri, stranger);
 
-        Assert.StartsWith(desktop.RedirectUri + "?", loopback.AbsoluteUri, StringComparison.Ordinal);
-        var query = Desktop.Query(loopback);
-        Assert.Equal("no_account", query["error"]);
-        Assert.Equal(desktop.State, query["state"]);
-        Assert.False(query.ContainsKey("code"));
+        desktop.AssertLoopbackError(loopback, "no_account");
         Assert.Null(await LinkedAccountAsync(stranger));
         Assert.Equal(itemsBefore, await CountItemsAsync());
     }
