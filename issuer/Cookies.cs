@@ -8,7 +8,7 @@ namespace Chord.Account.Issuer;
 
 /// <summary>
 /// The sign-in as GitHub answered it, for the authorization request at <see cref="ReturnPath"/> only. A denied
-/// sign-in carries no account.
+/// sign-in carries no account, and neither does one that names its account when the GitHub user has none.
 /// </summary>
 internal sealed record SignInPayload(
     [property: JsonPropertyName("r")] string ReturnPath,
@@ -16,19 +16,30 @@ internal sealed record SignInPayload(
     [property: JsonPropertyName("s")] string? Subject = null,
     [property: JsonPropertyName("t")] long AuthTime = 0,
     [property: JsonPropertyName("l")] string? Login = null,
-    [property: JsonPropertyName("p")] string? Picture = null);
+    [property: JsonPropertyName("p")] string? Picture = null,
+    [property: JsonPropertyName("x")] bool NoAccount = false);
+
+/// <summary>The authorization request to return to, and whether it names the account it is for.</summary>
+internal sealed record ReturnPayload(
+    [property: JsonPropertyName("r")] string ReturnPath,
+    [property: JsonPropertyName("o")] bool NamesAccount = false);
 
 /// <summary>What the browser holds while it is at GitHub: the nonce the state carries and the PKCE verifier.</summary>
 internal sealed record GitHubPayload(
     [property: JsonPropertyName("n")] string Nonce,
     [property: JsonPropertyName("v")] string Verifier);
 
-/// <summary>The state of a GitHub authorization request: where to return, and the nonce of the browser that asked.</summary>
+/// <summary>
+/// The state of a GitHub authorization request: where to return, the nonce of the browser that asked, and whether
+/// the request names the account it is for.
+/// </summary>
 internal sealed record GitHubState(
     [property: JsonPropertyName("r")] string ReturnPath,
-    [property: JsonPropertyName("n")] string Nonce);
+    [property: JsonPropertyName("n")] string Nonce,
+    [property: JsonPropertyName("o")] bool NamesAccount = false);
 
 [JsonSerializable(typeof(SignInPayload))]
+[JsonSerializable(typeof(ReturnPayload))]
 [JsonSerializable(typeof(GitHubPayload))]
 [JsonSerializable(typeof(GitHubState))]
 internal sealed partial class CookieJsonContext : JsonSerializerContext;
@@ -48,9 +59,10 @@ internal sealed class Cookies(IDataProtectionProvider dataProtection, TimeProvid
     private readonly ITimeLimitedDataProtector _gitHub = Protector(dataProtection, GitHub);
     private readonly ITimeLimitedDataProtector _state = Protector(dataProtection, "chord-github-state");
 
-    public void SetReturn(HttpContext context, string returnPath) => Set(context, Return, _return.Protect(returnPath, Expiry()));
+    public void SetReturn(HttpContext context, ReturnPayload payload) =>
+        Set(context, Return, _return.Protect(JsonSerializer.Serialize(payload, CookieJsonContext.Default.ReturnPayload), Expiry()));
 
-    public string? ReadReturn(HttpContext context) => Unprotect(_return, context.Request.Cookies[Return]);
+    public ReturnPayload? ReadReturn(HttpContext context) => Read(_return, context.Request.Cookies[Return], CookieJsonContext.Default.ReturnPayload);
 
     public void SetSignIn(HttpContext context, SignInPayload payload) =>
         Set(context, SignIn, _signIn.Protect(JsonSerializer.Serialize(payload, CookieJsonContext.Default.SignInPayload), Expiry()));

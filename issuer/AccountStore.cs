@@ -10,14 +10,20 @@ internal sealed class AccountStore(IssuerSettings settings, IAmazonDynamoDB clie
     private const int Attempts = 3;
 
     /// <summary>
-    /// Finds the account linked to the GitHub hash, creating it when there is none, and records the terms on it.
-    /// Returns the account id.
+    /// Finds the account linked to the GitHub hash, creating it when there is none and <paramref name="create"/> is
+    /// set, and records the terms on it. Returns the account id, or null when there is none and none is created.
     /// </summary>
-    public async Task<string> SignInAsync(string githubHash, string termsVersion, CancellationToken cancellationToken)
+    public async Task<string?> SignInAsync(string githubHash, string termsVersion, bool create, CancellationToken cancellationToken)
     {
         for (var attempt = 0; attempt < Attempts; attempt++)
         {
-            var accountId = await FindAsync(githubHash, cancellationToken) ?? await CreateAsync(githubHash, cancellationToken);
+            var accountId = await FindAsync(githubHash, cancellationToken);
+            if (accountId is null && !create)
+            {
+                return null;
+            }
+
+            accountId ??= await CreateAsync(githubHash, cancellationToken);
             if (accountId is not null && await AcceptTermsAsync(accountId, termsVersion, cancellationToken))
             {
                 return accountId;

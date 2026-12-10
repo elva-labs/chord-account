@@ -48,8 +48,13 @@ internal static class Authorization
                 return Forbid(Errors.LoginRequired, "The user is not signed in.");
             }
 
-            cookies.SetReturn(context, returnPath);
+            cookies.SetReturn(context, new ReturnPayload(returnPath, request.GetParameter(Design.OnlyAccountParameter) is not null));
             return Results.Redirect(Design.SignInPage);
+        }
+
+        if (signIn.NoAccount)
+        {
+            return Forbid(Design.NoAccountError, "The GitHub user has no Chord account.");
         }
 
         if (signIn.Denied || signIn.Subject is null)
