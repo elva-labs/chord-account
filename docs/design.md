@@ -518,8 +518,6 @@ A machine acts on a deletion only when its tombstone opens and its `t` is later 
 
 A machine whose feed position is older than 90 days lists every record again. A record it had from the server that the listing leaves out is gone from the account, as above, and a record it never sent is sent.
 
-`DELETE /v1/records/<kind>/<id>?if_version=<n>` deletes a record without a tombstone, for a Chord built with wire 0.2.0, until the minimum Chord version is raised past it; see [Older and newer Chord](#older-and-newer-chord) and open question 19.
-
 ### Schemas
 
 Each record carries a schema number for its kind. The number goes up only when a kind changes in a way an older Chord cannot merge; adding a field does not change it. The API remembers the highest schema written for each kind on the account and refuses a write with a lower one with `409 schema_newer`, so an older Chord cannot overwrite a newer form. An older Chord that reads a schema it does not know leaves the record alone and asks the user to update.
@@ -678,7 +676,6 @@ The body of each request and response is a type in the wire crate, named after t
 | `GET /v1/records?kind=&after=` | | `RecordPage`: records, the next page's cursor, the feed position when the listing began |
 | `GET /v1/records/<kind>/<id>` | | `Record` |
 | `PUT /v1/records/<kind>/<id>` | `PutRecord`: the version replaced, schema, body, whether it deletes | `WriteResult`: version, feed position |
-| `DELETE /v1/records/<kind>/<id>?if_version=<n>` | | `WriteResult` |
 | `GET /v1/history?kind=&id=&limit=&cursor=` | | `HistoryList`: entries, the next page's cursor |
 | `GET /v1/history/<kind>/<id>/<version>` | | `Record` |
 | `GET /v1/changes?since=<n>&limit=` | | `Changes` |
@@ -731,7 +728,7 @@ Chord reads the feed at launch, when its window gains focus (at most every five 
 - The wire crate is versioned by git tag, `wire-v<version>`, and Chord depends on a tag. Its serialized forms are pinned by tests and change only in ways the version before can read.
 - Wire 0.2.0 is the one exception to both rules, made before the 1.0 launch while the account had no users. It changed pinned forms under `/v1` and added required fields: the hybrid signing keys and signatures, the X-Wing exchange key and sealed key, and the pairing's X-Wing key and encapsulation. A Chord built with an older wire crate is refused with `426 upgrade_required` through the minimum Chord version, and the accounts made before it are not read, since they are kept in an account table and a bucket that the deployment no longer uses. No account was made before it, so a Chord that still holds a record from before reads it as signed out and nothing more. From the 1.0 launch on, the rules hold without exception.
 - `Chord-Version` lets the API refuse a Chord too old to be safe with `426 upgrade_required`. The minimum is configuration, not code. Versions are ordered as Semantic Versioning orders precedence, so a pre-release such as `1.0.0-beta.15` is below `1.0.0-beta.16`, and both are below `1.0.0`.
-- Wire 0.2.1 adds the sealed tombstone of [Deleting](#deleting): `deleted` on `PutRecord`, and a body on a deleted `Record`. A Chord built with 0.2.0 reads a deleted record with a tombstone as one without, and removes its copy for any deletion. It deletes without a tombstone, so a Chord built with 0.2.1 keeps its copy of what such a deletion removes. An API that does not know `deleted` would store the tombstone as the record's content, which no machine opens, so the API that takes tombstones is deployed before any Chord sends one. The minimum Chord version is `1.0.0-beta.20`, the first Chord release built with 0.2.1, so a Chord built with 0.2.0 is refused with `426 upgrade_required`.
+- Wire 0.2.1 adds the sealed tombstone of [Deleting](#deleting): `deleted` on `PutRecord`, and a body on a deleted `Record`. A Chord built with 0.2.0 reads a deleted record with a tombstone as one without, and removes its copy for any deletion. It deletes without a tombstone, so a Chord built with 0.2.1 keeps its copy of what such a deletion removes. An API that does not know `deleted` would store the tombstone as the record's content, which no machine opens, so the API that takes tombstones is deployed before any Chord sends one. The minimum Chord version is `1.0.0-beta.20`, the first Chord release built with 0.2.1, so a Chord built with 0.2.0 is refused with `426 upgrade_required`, and there is no deletion without a tombstone.
 - A Chord ignores kinds it does not know and never deletes them. A feed change of a type it does not know is skipped.
 - Schemas are described in [Schemas](#schemas).
 
@@ -974,4 +971,4 @@ Each has the recommendation this design follows.
 16. **What a machine keeps of a deleted account.** After the account is deleted elsewhere, a machine still holds that account's key and local copies. Recommendation: keep them until the user signs the machine out, as for any removed machine, since the local data is theirs and the key opens nothing on the server any more.
 17. **What the export leaves out.** The GitHub hash, the rate counters and the marks of removed devices are returned by no endpoint. Recommendation: leave the counters and marks out, as they expire within a month and say nothing the device list and the account do not, and decide with whoever answers for data protection whether the hash has to be given on request.
 18. **Listings without pages.** Resolved: `GET /v1/transcripts` is paged with a cursor like `GET /v1/history`, as `TranscriptPage`.
-19. **Deletions without a tombstone.** Resolved: the API takes them from a Chord built with wire 0.2.0 until the first Chord release built with wire 0.2.1 ships. The minimum Chord version is then raised to that release, so every machine that connects seals its tombstones and checks them, and `DELETE /v1/records/<kind>/<id>` is dropped after that, since nothing allowed to connect uses it.
+19. **Deletions without a tombstone.** Resolved: the API takes none. The minimum Chord version is the first release built with wire 0.2.1, so every machine that connects seals its tombstones and checks them. A deleted record without a tombstone is one the server made itself, or one a Chord built with wire 0.2.0 deleted before it was refused, and a machine treats it as gone from the account; see [Deleting](#deleting).

@@ -81,7 +81,6 @@ enum Endpoint {
     ListRecords,
     GetRecord,
     PutRecord,
-    DeleteRecord,
     ListHistory,
     GetHistory,
     Changes,
@@ -142,7 +141,6 @@ fn route(method: &str, segments: &[&str]) -> Option<Endpoint> {
         ("GET", ["records"]) => ListRecords,
         ("GET", ["records", _, _]) => GetRecord,
         ("PUT", ["records", _, _]) => PutRecord,
-        ("DELETE", ["records", _, _]) => DeleteRecord,
         ("GET", ["history"]) => ListHistory,
         ("GET", ["history", _, _, _]) => GetHistory,
         ("GET", ["changes"]) => Changes,
@@ -233,7 +231,6 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         ListRecords => records::list(&context).await,
         GetRecord => records::get(&context, path[1], path[2]).await,
         PutRecord => records::put(&context, path[1], path[2]).await,
-        DeleteRecord => records::delete(&context, path[1], path[2]).await,
         ListHistory => history::list(&context).await,
         GetHistory => history::get(&context, path[1], path[2], path[3]).await,
         Changes => changes::get(&context).await,
@@ -314,6 +311,7 @@ mod tests {
         assert_eq!(route("PUT", &["assets", "a"]), None);
         assert_eq!(route("PATCH", &["account"]), None);
         assert_eq!(route("GET", &["records", "note"]), None);
+        assert_eq!(route("DELETE", &["records", "note", "x"]), None);
     }
 
     #[test]

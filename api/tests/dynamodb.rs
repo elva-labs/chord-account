@@ -320,6 +320,18 @@ impl Account {
             .await
     }
 
+    /// Deletes the note `id` at `if_version` with a tombstone.
+    async fn delete_record(&self, device: Id, id: &str, if_version: u64) -> Answer {
+        let tombstone = PutRecord {
+            if_version,
+            schema: 1,
+            body: Bytes::from(b"tomb".to_vec()),
+            deleted: true,
+        };
+        self.send(device, "PUT", &format!("/v1/records/note/{id}"), tombstone)
+            .await
+    }
+
     async fn start_pairing(&self, joiner: Id, pairing: Id) -> Answer {
         let start = StartPairing {
             pairing_id: pairing,
@@ -395,13 +407,10 @@ async fn conflicts() {
     assert_eq!(current.body, Some(Bytes::from(b"one".to_vec())));
 
     account
-        .call(a, "DELETE", "/v1/records/note/x?if_version=5", None)
+        .delete_record(a, "x", 5)
         .await
         .error(409, ErrorCode::VersionConflict);
-    let deleted: WriteResult = account
-        .call(a, "DELETE", "/v1/records/note/x?if_version=1", None)
-        .await
-        .ok(200);
+    let deleted: WriteResult = account.delete_record(a, "x", 1).await.ok(200);
     assert_eq!(deleted.version, 2);
 
     let newer = PutRecord {
@@ -551,36 +560,17 @@ async fn sealed_tombstones() {
     let live: WriteResult = account.put_record(a, "x", 2, b"two".to_vec()).await.ok(200);
     assert_eq!(live.version, 3);
 
-    // A deletion without a tombstone still works, and leaves no body.
+    // There is no deletion without a tombstone, and the record stays live.
     account
         .call(a, "DELETE", "/v1/records/note/x?if_version=3", None)
         .await
-        .ok::<WriteResult>(200);
+        .error(404, ErrorCode::NotFound);
     let record: Record = account
         .call(a, "GET", "/v1/records/note/x", None)
         .await
         .ok(200);
-    assert!(record.deleted);
-    assert_eq!(record.body, None);
-
-    // A sealed deletion over a deletion without a tombstone, at its version,
-    // answers that version and leaves it without a body.
-    let again: WriteResult = account
-        .send(
-            a,
-            "PUT",
-            "/v1/records/note/x",
-            tombstone(4, b"late".to_vec()),
-        )
-        .await
-        .ok(200);
-    assert_eq!(again.version, 4);
-    let record: Record = account
-        .call(a, "GET", "/v1/records/note/x", None)
-        .await
-        .ok(200);
-    assert_eq!(record.version, 4);
-    assert_eq!(record.body, None);
+    assert_eq!(record.version, 3);
+    assert!(!record.deleted);
 
     // The tombstone keeps the schema it was sent with, not the record's.
     let newer = PutRecord {
@@ -652,7 +642,7 @@ async fn the_quota_at_its_edge() {
         .await
         .ok::<WriteResult>(200);
     account
-        .call(a, "DELETE", "/v1/records/note/b?if_version=1", None)
+        .delete_record(a, "b", 1)
         .await
         .ok::<WriteResult>(200);
     // A deleted record counts until the sweep removes it.
@@ -1591,7 +1581,7 @@ async fn the_feed_and_the_hour() {
         .error(429, ErrorCode::RateLimited);
     assert!(limited.retry_after.is_some_and(|seconds| seconds <= 3600));
     account
-        .call(a, "DELETE", "/v1/records/note/y?if_version=1", None)
+        .delete_record(a, "y", 1)
         .await
         .error(429, ErrorCode::RateLimited);
     // The next hour counts from nothing.
@@ -2645,7 +2635,7 @@ async fn the_daily_visit() {
         .await
         .ok::<WriteResult>(200);
     account
-        .call(a, "DELETE", "/v1/records/note/x?if_version=1", None)
+        .delete_record(a, "x", 1)
         .await
         .ok::<WriteResult>(200);
 
@@ -2803,7 +2793,7 @@ async fn a_reset_swept() {
         .await
         .ok::<WriteResult>(200);
     account
-        .call(a, "DELETE", "/v1/records/note/y?if_version=1", None)
+        .delete_record(a, "y", 1)
         .await
         .ok::<WriteResult>(200);
     // An object no item names, as a put after its item went leaves.
