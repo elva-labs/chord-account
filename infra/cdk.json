@@ -2,7 +2,7 @@
   "app": "dotnet run --project Chord.Account.Infra/Chord.Account.Infra.csproj",
   "output": "cdk.out",
   "context": {
-    "minChordVersion": "1.0.0-beta.16",
+    "minChordVersion": "1.0.0-beta.20",
     "@aws-cdk/core:newStyleStackSynthesis": true,
     "@aws-cdk/aws-signer:signingProfileNamePassedToCfn": true,
     "@aws-cdk/core:stackRelativeExports": true,
