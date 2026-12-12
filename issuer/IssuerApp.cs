@@ -32,5 +32,6 @@ public static class IssuerApp
         _ = app.MapGet(HealthPath, () => TypedResults.Json(new HealthResponse("ok"), IssuerJsonContext.Default.HealthResponse));
         SignInEndpoints.Map(app);
         Authorization.Map(app);
+        MachineSignIn.Map(app);
     }
 }

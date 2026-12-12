@@ -40,6 +40,7 @@ internal static class IssuerServices
         _ = services.AddSingleton<GitHub>();
         _ = services.AddSingleton<Cookies>();
         _ = services.AddSingleton<DeviceHints>();
+        _ = services.AddScoped<DeviceCodes>();
 
         _ = services.AddHttpClient(GitHub.HttpClientName, client =>
         {
@@ -80,13 +81,21 @@ internal static class IssuerServices
             .SetAuthorizationEndpointUris(Design.AuthorizePath)
             .SetTokenEndpointUris(TokenPath)
             .SetRevocationEndpointUris("/connect/revoke")
+            .SetDeviceAuthorizationEndpointUris(Design.DevicePath)
+            .SetEndUserVerificationEndpointUris(Design.VerifyPath)
             .AllowAuthorizationCodeFlow()
+            .AllowDeviceAuthorizationFlow()
             .AllowRefreshTokenFlow()
             .RequirePushedAuthorizationRequests()
             .RequireProofKeyForCodeExchange()
             .SetAccessTokenLifetime(TimeSpan.FromMinutes(15))
             .SetRefreshTokenLifetime(TimeSpan.FromDays(30))
             .SetRefreshTokenReuseLeeway(TimeSpan.FromSeconds(60))
+            .SetDeviceCodeLifetime(Design.DeviceCodeLifetime)
+            .SetUserCodeLifetime(Design.DeviceCodeLifetime)
+            .SetUserCodeCharset([.. Design.UserCodeCharset.Select(character => character.ToString())])
+            .SetUserCodeLength(Design.UserCodeLength)
+            .SetUserCodeDisplayFormat("{0}{1}{2}{3}-{4}{5}{6}{7}")
             .RegisterScopes(Scopes.OpenId, Scopes.OfflineAccess, Scopes.Profile, Design.SyncScope)
             .RegisterClaims(Claims.Subject, Claims.AuthenticationTime, Claims.PreferredUsername, Claims.Picture)
             .DisableAccessTokenEncryption();
@@ -103,6 +112,7 @@ internal static class IssuerServices
 
         _ = options.UseAspNetCore()
             .EnableAuthorizationEndpointPassthrough()
+            .EnableEndUserVerificationEndpointPassthrough()
             .EnableTokenEndpointPassthrough();
 
         _ = options.UseDataProtection().PreferDefaultAccessTokenFormat();
@@ -143,11 +153,12 @@ internal static class IssuerServices
             .SetType(OpenIddictServerHandlerType.Custom));
 
         // The store marks the tokens of an authorization it revokes as inactive, which OpenIddict answers with
-        // authorization_pending. The issuer has no device flow, so the token endpoint answers invalid_grant instead.
+        // authorization_pending. For a refresh token the token endpoint answers invalid_grant instead; for a device
+        // code, authorization_pending is the answer the machine waits on.
         _ = options.AddEventHandler<ApplyTokenResponseContext>(handler => handler
             .UseInlineHandler(context =>
             {
-                if (context.Error == Errors.AuthorizationPending)
+                if (context.Error == Errors.AuthorizationPending && context.Request?.IsRefreshTokenGrantType() == true)
                 {
                     context.Response.Error = Errors.InvalidGrant;
                     context.Response.ErrorDescription = "The token is no longer valid.";
@@ -175,6 +186,8 @@ internal static class IssuerServices
             })
             .SetOrder(OpenIddictServerAspNetCoreHandlers.ProcessLocalErrorResponse<ApplyAuthorizationResponseContext>.Descriptor.Order - 1)
             .SetType(OpenIddictServerHandlerType.Custom));
+
+        MachineSignIn.Configure(options);
     }
 
     private static IServiceProvider Services(OpenIddictServerTransaction transaction) =>
@@ -182,10 +195,39 @@ internal static class IssuerServices
         ?? throw new InvalidOperationException("The request is not an ASP.NET Core request.");
 }
 
-/// <summary>Registers Chord, the one client, as the design describes it, and corrects it when it differs.</summary>
+/// <summary>Registers Chord's two clients as the design describes them, and corrects each when it differs.</summary>
 internal sealed class ClientRegistration(IServiceScopeFactory scopes) : IHostedService
 {
-    public static OpenIddictApplicationDescriptor Descriptor()
+    public static OpenIddictApplicationDescriptor[] Descriptors() => [Desktop(), Remote()];
+
+    /// <summary>
+    /// <c>chord-remote</c>: the device code grant and the refresh token grant that goes on from it, with no
+    /// redirect, so no authorization code flow.
+    /// </summary>
+    public static OpenIddictApplicationDescriptor Remote()
+    {
+        var descriptor = new OpenIddictApplicationDescriptor
+        {
+            ClientId = Design.RemoteClientId,
+            ClientType = ClientTypes.Public,
+            ApplicationType = ApplicationTypes.Native,
+            ConsentType = ConsentTypes.Implicit,
+            DisplayName = "Chord remote",
+        };
+        descriptor.Permissions.UnionWith(
+        [
+            Permissions.Endpoints.DeviceAuthorization,
+            Permissions.Endpoints.Token,
+            Permissions.Endpoints.Revocation,
+            Permissions.GrantTypes.DeviceCode,
+            Permissions.GrantTypes.RefreshToken,
+            Permissions.Prefixes.Scope + Scopes.Profile,
+            Permissions.Prefixes.Scope + Design.SyncScope,
+        ]);
+        return descriptor;
+    }
+
+    public static OpenIddictApplicationDescriptor Desktop()
     {
         var descriptor = new OpenIddictApplicationDescriptor
         {
@@ -220,9 +262,15 @@ internal sealed class ClientRegistration(IServiceScopeFactory scopes) : IHostedS
     {
         await using var scope = scopes.CreateAsyncScope();
         var manager = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
-        var expected = Descriptor();
+        foreach (var expected in Descriptors())
+        {
+            await RegisterAsync(manager, expected, cancellationToken);
+        }
+    }
 
-        var application = await manager.FindByClientIdAsync(Design.ClientId, cancellationToken);
+    private static async Task RegisterAsync(IOpenIddictApplicationManager manager, OpenIddictApplicationDescriptor expected, CancellationToken cancellationToken)
+    {
+        var application = await manager.FindByClientIdAsync(expected.ClientId!, cancellationToken);
         if (application is null)
         {
             try

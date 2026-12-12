@@ -36,18 +36,26 @@ internal sealed class AccountStore(IssuerSettings settings, IAmazonDynamoDB clie
     /// <summary>
     /// Whether tokens issued at <paramref name="authTime"/> for the account and device may still be refreshed: the
     /// account exists, has not been signed out everywhere since, and the device carries no unexpired removal mark.
+    /// With <paramref name="needsDevice"/>, the device must also have registered.
     /// </summary>
-    public async Task<bool> MayRefreshAsync(string accountId, string deviceId, long authTime, CancellationToken cancellationToken)
+    public async Task<bool> MayRefreshAsync(string accountId, string deviceId, long authTime, bool needsDevice, CancellationToken cancellationToken)
     {
         var pk = AccountKey(accountId);
-        var response = await client.TransactGetItemsAsync(new TransactGetItemsRequest
+        List<TransactGetItem> items =
+        [
+            new TransactGetItem { Get = new Get { TableName = settings.AccountTable, Key = Key(pk, "META"), ProjectionExpression = "pk, signed_out_at" } },
+            new TransactGetItem { Get = new Get { TableName = settings.AccountTable, Key = Key(pk, "REVOKED#" + deviceId), ProjectionExpression = "pk, #ttl", ExpressionAttributeNames = new() { ["#ttl"] = "ttl" } } },
+        ];
+        if (needsDevice)
         {
-            TransactItems =
-            [
-                new TransactGetItem { Get = new Get { TableName = settings.AccountTable, Key = Key(pk, "META"), ProjectionExpression = "pk, signed_out_at" } },
-                new TransactGetItem { Get = new Get { TableName = settings.AccountTable, Key = Key(pk, "REVOKED#" + deviceId), ProjectionExpression = "pk, #ttl", ExpressionAttributeNames = new() { ["#ttl"] = "ttl" } } },
-            ],
-        }, cancellationToken);
+            items.Add(new TransactGetItem { Get = new Get { TableName = settings.AccountTable, Key = Key(pk, "DEVICE#" + deviceId), ProjectionExpression = "pk" } });
+        }
+
+        var response = await client.TransactGetItemsAsync(new TransactGetItemsRequest { TransactItems = items }, cancellationToken);
+        if (needsDevice && response.Responses[2].Item is not { Count: > 0 })
+        {
+            return false;
+        }
 
         var meta = response.Responses[0].Item;
         if (meta is not { Count: > 0 })

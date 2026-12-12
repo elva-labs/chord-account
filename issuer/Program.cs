@@ -1,6 +1,12 @@
 using Amazon.Lambda.Serialization.SystemTextJson;
 using Chord.Account.Issuer;
 
+if (DeviceCodePrune.IsTask)
+{
+    await DeviceCodePrune.RunAsync();
+    return;
+}
+
 var builder = WebApplication.CreateSlimBuilder(args);
 
 // In Lambda, API Gateway HTTP API (payload 2.0) events replace Kestrel, read and written by the generated
