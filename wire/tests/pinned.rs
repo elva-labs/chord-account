@@ -281,6 +281,7 @@ fn error_codes_and_their_statuses() {
         (ErrorCode::DeviceRevoked, "device_revoked", 401),
         (ErrorCode::DeviceRequired, "device_required", 403),
         (ErrorCode::SignInRequired, "sign_in_required", 403),
+        (ErrorCode::ClientNotAllowed, "client_not_allowed", 403),
         (ErrorCode::NotFound, "not_found", 404),
         (ErrorCode::NoKeys, "no_keys", 404),
         (ErrorCode::VersionConflict, "version_conflict", 409),

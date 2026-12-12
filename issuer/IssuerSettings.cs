@@ -61,6 +61,9 @@ internal sealed class IssuerSettings
 internal static class Design
 {
     public const string ClientId = "chord-desktop";
+
+    /// <summary>The client of a machine without a browser, which signs in with the device authorization grant.</summary>
+    public const string RemoteClientId = "chord-remote";
     public const string RedirectUri = "http://127.0.0.1/callback";
     public const string Resource = "chord-account-api";
     public const string SyncScope = "chord.sync";
@@ -75,6 +78,35 @@ internal static class Design
 
     /// <summary>The terms the sign-in page shows. It changes together with the page.</summary>
     public const string TermsVersion = "2026-11-29";
+
+    /// <summary>The device authorization request's parameters, which a device registration carries too.</summary>
+    public const string PlatformParameter = "platform";
+    public const string ChordVersionParameter = "chord_version";
+    public const int ChordVersionBytes = 64;
+    public static readonly string[] Platforms = ["macos", "linux", "windows"];
+
+    /// <summary>The characters of a user code: twenty consonants, so that a code spells no word and holds no digit.</summary>
+    public const string UserCodeCharset = "BCDFGHJKLMNPQRSTVWXZ";
+    public const int UserCodeLength = 8;
+
+    /// <summary>How often a machine polls, and how soon after a poll the next is answered <c>slow_down</c>.</summary>
+    public const int PollInterval = 5;
+    public const int PollFloor = 4;
+
+    public static readonly TimeSpan DeviceCodeLifetime = TimeSpan.FromMinutes(10);
+
+    /// <summary>
+    /// How long after the sign-in a <c>chord-remote</c> refresh is refused while its device has not registered.
+    /// </summary>
+    public static readonly TimeSpan UnregisteredRemoteLifetime = TimeSpan.FromHours(1);
+
+    public const string DevicePath = "/connect/device";
+    public const string VerifyPath = "/connect/verify";
+    public const string MachinePage = "/machine";
+    public const string MachineUnknownPage = "/machine-unknown";
+    public const string MachineNoAccountPage = "/machine-no-account";
+    public const string MachineSignedInPage = "/machine-signed-in";
+    public const string MachineDeclinedPage = "/machine-declined";
 
     public const string AuthorizePath = "/connect/authorize";
     public const string SignInPage = "/sign-in";

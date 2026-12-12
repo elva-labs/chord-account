@@ -28,8 +28,10 @@ internal sealed class EdgeStack : Stack
             VisibilityConfig = Visibility(settings.Staged("chord-account")),
             Rules = new object[]
             {
-                RateLimit(settings, "sign-in", priority: 0, limit: 100, "/connect/", "/auth/"),
-                RateLimit(settings, "api", priority: 1, limit: 1500, "/v1/"),
+                // A machine's sign-in makes four of these: the code, the code typed, the return from GitHub, the answer.
+                RateLimit(settings, "machine", priority: 0, limit: 10, "/connect/device", "/connect/verify"),
+                RateLimit(settings, "sign-in", priority: 1, limit: 100, "/connect/", "/auth/"),
+                RateLimit(settings, "api", priority: 2, limit: 1500, "/v1/"),
             },
         });
         WebAclArn = acl.AttrArn;
@@ -94,6 +96,8 @@ internal sealed class EdgeStack : Stack
             {
                 new CfnWebACL.TextTransformationProperty { Priority = 0, Type = "URL_DECODE" },
                 new CfnWebACL.TextTransformationProperty { Priority = 1, Type = "NORMALIZE_PATH" },
+                // The issuer matches its paths in any case, so the limits do too.
+                new CfnWebACL.TextTransformationProperty { Priority = 2, Type = "LOWERCASE" },
             },
         },
     };

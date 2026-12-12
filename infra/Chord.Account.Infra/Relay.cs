@@ -153,22 +153,7 @@ internal sealed class Relay : Construct
             Ttl = Duration.Minutes(5),
         });
 
-        var alarms = Operators(this, "Alarms", settings, "Chord account: the relay's alarms");
-        // The topic's policy holds only what is written here, so CloudWatch is let publish for the stack's alarms.
-        alarms.AddToResourcePolicy(new PolicyStatement(new PolicyStatementProps
-        {
-            Principals = new IPrincipal[] { new ServicePrincipal("cloudwatch.amazonaws.com") },
-            Actions = new[] { "sns:Publish" },
-            Resources = new[] { alarms.TopicArn },
-            Conditions = new Dictionary<string, object>
-            {
-                ["StringEquals"] = new Dictionary<string, object> { ["aws:SourceAccount"] = Aws.ACCOUNT_ID },
-                ["ArnLike"] = new Dictionary<string, object>
-                {
-                    ["aws:SourceArn"] = $"arn:{Aws.PARTITION}:cloudwatch:{Aws.REGION}:{Aws.ACCOUNT_ID}:alarm:*",
-                },
-            },
-        }));
+        var alarms = AlarmTopic(this, "Alarms", settings, "Chord account: the relay's alarms");
 
         Metric Iot(string name, string protocol) => new(new MetricProps
         {
@@ -320,6 +305,28 @@ internal sealed class Relay : Construct
             Resources = resources,
             Conditions = conditions,
         }));
+
+    /// <summary>A topic that notifies the operators of the stack's alarms.</summary>
+    public static Topic AlarmTopic(Construct scope, string id, Settings settings, string name)
+    {
+        var topic = Operators(scope, id, settings, name);
+        // The topic's policy holds only what is written here, so CloudWatch is let publish for the stack's alarms.
+        topic.AddToResourcePolicy(new PolicyStatement(new PolicyStatementProps
+        {
+            Principals = new IPrincipal[] { new ServicePrincipal("cloudwatch.amazonaws.com") },
+            Actions = new[] { "sns:Publish" },
+            Resources = new[] { topic.TopicArn },
+            Conditions = new Dictionary<string, object>
+            {
+                ["StringEquals"] = new Dictionary<string, object> { ["aws:SourceAccount"] = Aws.ACCOUNT_ID },
+                ["ArnLike"] = new Dictionary<string, object>
+                {
+                    ["aws:SourceArn"] = $"arn:{Aws.PARTITION}:cloudwatch:{Aws.REGION}:{Aws.ACCOUNT_ID}:alarm:*",
+                },
+            },
+        }));
+        return topic;
+    }
 
     /// <summary>A topic that notifies the operators, at the address the deployment names when it names one.</summary>
     public static Topic Operators(Construct scope, string id, Settings settings, string name)

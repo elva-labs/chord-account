@@ -55,6 +55,9 @@ struct Jwt {
     claims: HashMap<String, Value>,
 }
 
+/// The client a machine without a browser signs in as.
+pub const REMOTE_CLIENT: &str = "chord-remote";
+
 /// The token's claims the API acts on, as the JWT authorizer passed them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Claims {
@@ -63,6 +66,8 @@ pub struct Claims {
     /// The device id.
     pub did: Id,
     pub auth_time: u64,
+    /// Whether the token was issued to `chord-remote`.
+    pub remote: bool,
 }
 
 #[derive(Debug)]
@@ -128,6 +133,7 @@ impl Request {
             sub: id("sub")?,
             did: id("did")?,
             auth_time,
+            remote: matches!(self.claims.get("client_id"), Some(Value::String(client)) if client == REMOTE_CLIENT),
         })
     }
 
