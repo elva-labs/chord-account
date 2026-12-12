@@ -908,7 +908,7 @@ The authorizer reserves a concurrency of 10 when the deployment reserves concurr
 - **Labels.** Every signed and sealed byte string begins with a versioned label, `chord relay open v1` and its kin, and a changed form gets a new label, as elsewhere in this design.
 - **Topics.** The topics are under `chord/v1/`. A change an older Chord cannot follow goes under `chord/v2/`, and the authorizer's policy grants both while both are in use, as the API keeps `/v1` beside a `/v2`.
 - **The relay's minimum Chord version** is configuration of its own, so the relay can refuse a Chord too old for it without refusing that Chord sync. `GET /v1/relay` returns it.
-- **The wire crate** holds `RelayConfig` and its state, the topics as functions, the frame header, the kinds, the record types, the reasons and the removal statement's form, pinned by tests like every other form in it. The sealing and the handshake are cryptography and are in Chord's core.
+- **The wire crate** holds `RelayConfig` and its state, the topics as functions, the frame header, the kinds, the `here` flags, the purposes, the compression byte, the record types and their framing, the reasons and the removal statement's form, pinned by tests like every other form in it. The sealing and the handshake are cryptography and are in Chord's core.
 
 ## The API
 
@@ -1002,6 +1002,8 @@ A removal statement in a request or an answer carries `seq`, `previous`, `remove
 | `max_bytes_per_second` | 409,600 |
 | `max_frame_bytes` | 122,880 |
 | `min_chord_version` | the relay's minimum Chord version |
+
+Every field is present in every state apart from `authorizer`.
 
 **Records**
 
