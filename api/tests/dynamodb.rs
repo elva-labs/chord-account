@@ -3897,7 +3897,7 @@ async fn two_removals_after_the_same_head() {
 
 #[tokio::test]
 async fn a_registration_a_declined_pairing_overtakes() {
-    let Some(account) = account(&[]).await else {
+    let Some(account) = account(&[("CHORD_LIMIT_PAIRINGS_PER_HOUR", "10")]).await else {
         return;
     };
     let a = device(1);
