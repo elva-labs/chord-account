@@ -217,7 +217,9 @@ impl Config {
 }
 
 /// The relay's settings. `CHORD_RELAY_ACCOUNTS` is `*` for every account,
-/// or account ids separated by commas; unset, it lists none.
+/// or account ids separated by commas; unset, it lists none. A value that
+/// does not read lists none, so a mistake in it turns the relay off rather
+/// than on, and leaves sync running.
 fn relay_settings(lookup: &impl Fn(&str) -> Option<String>) -> Result<RelaySettings, ConfigError> {
     let set = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
     let min_version = set("CHORD_RELAY_MIN_VERSION").unwrap_or_else(|| "0.0.0".to_owned());
@@ -229,26 +231,47 @@ fn relay_settings(lookup: &impl Fn(&str) -> Option<String>) -> Result<RelaySetti
     let accounts = match set("CHORD_RELAY_ACCOUNTS") {
         None => RelayAccounts::Listed(HashSet::new()),
         Some(value) if value.trim() == "*" => RelayAccounts::Every,
-        Some(value) => RelayAccounts::Listed(
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(|id| {
-                    id.parse().map_err(|_| {
-                        ConfigError(format!("CHORD_RELAY_ACCOUNTS holds a bad account id: {id}"))
-                    })
-                })
-                .collect::<Result<_, _>>()?,
-        ),
+        Some(value) => value
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map(RelayAccounts::Listed)
+            .unwrap_or_else(|_| {
+                tracing::error!(
+                    "CHORD_RELAY_ACCOUNTS is not `*` or account ids, so the relay is off for every account"
+                );
+                RelayAccounts::Listed(HashSet::new())
+            }),
     };
+    let data_endpoint = set("CHORD_RELAY_DATA_ENDPOINT").filter(|endpoint| {
+        let host = is_host(endpoint);
+        if !host {
+            tracing::error!(
+                "CHORD_RELAY_DATA_ENDPOINT is not a host name, so no relay connection is ended"
+            );
+        }
+        host
+    });
     Ok(RelaySettings {
         host: set("CHORD_RELAY_HOST").unwrap_or_default(),
         authorizer: set("CHORD_RELAY_AUTHORIZER"),
         min_version,
         accounts,
-        data_endpoint: set("CHORD_RELAY_DATA_ENDPOINT"),
+        data_endpoint,
     })
+}
+
+/// Whether `value` is a bare DNS host name, with no scheme, port or path.
+fn is_host(value: &str) -> bool {
+    value.len() <= 253
+        && value.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 #[cfg(test)]
@@ -365,14 +388,52 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_relay_value_is_an_error() {
-        assert!(
-            config(&[
+    fn a_relay_list_that_does_not_read_is_off() {
+        let account = Id::from([1; 16]);
+        for accounts in [
+            "not-an-id".to_owned(),
+            format!("{account},not-an-id"),
+            format!("*,{account}"),
+            "**".to_owned(),
+            " , ".to_owned(),
+            ",".to_owned(),
+        ] {
+            let relay = config(&[
                 ("CHORD_ACCOUNT_TABLE", "t"),
-                ("CHORD_RELAY_ACCOUNTS", "not-an-id")
+                ("CHORD_RELAY_HOST", "relay.example.com"),
+                ("CHORD_RELAY_ACCOUNTS", &accounts),
             ])
-            .is_err()
-        );
+            .unwrap()
+            .relay;
+            assert_eq!(
+                relay.accounts,
+                RelayAccounts::Listed(HashSet::new()),
+                "{accounts:?}"
+            );
+            assert!(!relay.on_for(&account), "{accounts:?}");
+        }
+    }
+
+    #[test]
+    fn the_data_endpoint_is_a_host_name() {
+        for endpoint in [
+            "https://a1-ats.iot.eu-north-1.amazonaws.com",
+            "a1-ats.iot.eu-north-1.amazonaws.com:443",
+            "a1-ats.iot.eu-north-1.amazonaws.com/",
+            "a1..amazonaws.com",
+        ] {
+            let relay = config(&[
+                ("CHORD_ACCOUNT_TABLE", "t"),
+                ("CHORD_RELAY_DATA_ENDPOINT", endpoint),
+            ])
+            .unwrap()
+            .relay;
+            assert_eq!(relay.data_endpoint, None, "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn a_bad_relay_version_is_an_error() {
         assert!(
             config(&[
                 ("CHORD_ACCOUNT_TABLE", "t"),
