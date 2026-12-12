@@ -355,6 +355,7 @@ async fn main() {
                 arg(&args, "--n", "200").parse().unwrap(),
                 arg(&args, "--rate", "10").parse().unwrap(),
                 arg(&args, "--qos", "1") == "1",
+                arg(&args, "--back-qos", &arg(&args, "--qos", "1")) == "1",
             )
             .await
         }
@@ -639,7 +640,7 @@ async fn isolation(label: &str) {
 
 /// A host and a client: the client sends a keystroke-sized frame, the host echoes it, and the client times the
 /// round trip.
-async fn echo(label: &str, n: usize, rate: f64, qos1: bool) {
+async fn echo(label: &str, n: usize, rate: f64, qos1: bool, back_qos1: bool) {
     let host = Who::new("A", 2);
     let client = Who::new("A", 3);
     let qos = if qos1 {
@@ -657,18 +658,25 @@ async fn echo(label: &str, n: usize, rate: f64, qos1: bool) {
     c.subscribe(&client.inbox()).await;
     let back = host.to(&client);
     let hc = h.client.clone();
+    let back_qos = if back_qos1 {
+        QoS::AtLeastOnce
+    } else {
+        QoS::AtMostOnce
+    };
     tokio::spawn(async move {
         while let Some((_, ev)) = h.rx.recv().await {
             if let Ev::Publish(_, payload) = ev {
-                let _ = hc.publish(back.clone(), qos, false, payload).await;
+                let _ = hc.publish(back.clone(), back_qos, false, payload).await;
             }
         }
     });
     let to_host = client.to(&host);
     let mut rtts = Vec::new();
+    let mut pubacks = Vec::new();
     let mut lost = 0;
     for i in 0..n {
         let sent = Instant::now();
+        let mut acked: Option<Instant> = None;
         // A pty_write of a keystroke is about 70 bytes of JSON, sealed with a 16-byte tag.
         let _ = c
             .client
@@ -676,19 +684,24 @@ async fn echo(label: &str, n: usize, rate: f64, qos1: bool) {
             .await;
         let want = i as u64 + 1;
         match c
-            .wait(
-                Duration::from_secs(3),
-                |ev| matches!(ev, Ev::Publish(_, p) if counter_of(p) == want),
-            )
+            .wait(Duration::from_secs(3), |ev| {
+                if matches!(ev, Ev::PubAck(_)) && acked.is_none() {
+                    acked = Some(Instant::now());
+                }
+                matches!(ev, Ev::Publish(_, p) if counter_of(p) == want)
+            })
             .await
         {
             Some((at, Ev::Publish(..))) => rtts.push(ms(at - sent)),
             _ => lost += 1,
         }
+        if let Some(acked) = acked {
+            pubacks.push(ms(acked - sent));
+        }
         tokio::time::sleep(Duration::from_secs_f64(1.0 / rate)).await;
     }
     emit(
-        json!({ "test": "echo", "label": label, "qos": if qos1 { 1 } else { 0 }, "rtt_ms": stats(rtts), "lost": lost, "frame_bytes": 26 + 86 }),
+        json!({ "test": "echo", "label": label, "qos": if qos1 { 1 } else { 0 }, "back_qos": if back_qos1 { 1 } else { 0 }, "rtt_ms": stats(rtts), "puback_ms": stats(pubacks), "lost": lost, "frame_bytes": 26 + 86 }),
     );
 }
 

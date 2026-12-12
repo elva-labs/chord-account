@@ -182,9 +182,11 @@ jobs:
             $b tls --label us --n 20
             $b echo --label us --n 200 --rate 10 --qos 1
             $b echo --label us --n 200 --rate 10 --qos 0
+            $b echo --label us --n 100 --rate 10 --qos 1 --back-qos 0
             $b order --label us --n 2400 --rate 80 --qos 1
             $b order --label us --n 2400 --rate 80 --qos 0
             $b throughput --label us --paced 400
+            $b throughput --label us --paced 0
             $b takeover --label us
             $b delete --label us
             $b transports --label us
