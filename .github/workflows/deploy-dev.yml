@@ -1,0 +1,119 @@
+name: Deploy dev
+
+# Deploys the branch it is started from to the dev stage, in production's AWS account under its own stack names, at
+# dev.<ACCOUNT_DOMAIN>. It is only ever started by hand. docs/deploy.md says what the stage shares with production.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
+env:
+  STAGE: dev
+
+jobs:
+  api:
+    name: Build the API
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+      - uses: Swatinem/rust-cache@v2
+      - run: build/build-api.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: api
+          path: out/api
+          if-no-files-found: error
+
+  issuer:
+    name: Build the issuer
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - run: build/publish-issuer.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: issuer
+          path: out/issuer
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy
+    needs: [api, issuer]
+    runs-on: ubuntu-26.04
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    # Production's account, role, hosted zone and GitHub App. The functions reserve no concurrency: production's
+    # reservations take its share out of the account's pool, so the dev stage's functions cannot use it.
+    env:
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      ACCOUNT_DOMAIN: dev.${{ vars.ACCOUNT_DOMAIN }}
+      ACCOUNT_HOSTED_ZONE: ${{ vars.ACCOUNT_HOSTED_ZONE || vars.ACCOUNT_DOMAIN }}
+      GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - name: Require production's variables
+        run: |
+          for name in AWS_ACCOUNT_ID ACCOUNT_HOSTED_ZONE GH_APP_CLIENT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::The repository variable $name is not set; the dev stage uses production's."
+              exit 1
+            fi
+          done
+        working-directory: .
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: api
+          path: out/api
+      - uses: actions/download-artifact@v8
+        with:
+          name: issuer
+          path: out/issuer
+      # Artifacts lose file modes, and Lambda runs bootstrap as an executable.
+      - run: chmod +x ../out/api/bootstrap ../out/issuer/bootstrap
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - run: npm ci
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+      # Naming the stacks keeps a deploy from reaching production's even if the stage were misread.
+      - name: Deploy both stacks
+        run: >-
+          npx cdk deploy "ChordAccountEdge-$STAGE" "ChordAccount-$STAGE" --ci --require-approval never
+          -c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "hostedZone=$ACCOUNT_HOSTED_ZONE"
+          -c "githubClientId=$GH_APP_CLIENT_ID"
+      - name: Store the GitHub App client secret
+        env:
+          CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+          SECRET_ID: chord-account/github-app-client-secret-${{ env.STAGE }}
+        run: |
+          if [ -z "$CLIENT_SECRET" ]; then
+            echo "GH_APP_CLIENT_SECRET is not set on the dev environment; sign-in with GitHub stays off."
+          elif ! aws secretsmanager describe-secret --secret-id "$SECRET_ID" >/dev/null 2>&1; then
+            echo "The main stack has no $SECRET_ID secret yet."
+          else
+            aws secretsmanager put-secret-value --secret-id "$SECRET_ID" --secret-string "$CLIENT_SECRET" >/dev/null
+          fi

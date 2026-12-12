@@ -907,7 +907,7 @@ A request reaches the issuer at its HTTP API's own host, because CloudFront send
 
 API Gateway reads the issuer's discovery document and key set at the domain when it creates or updates the JWT authorizer, and refuses the authorizer when they do not answer. A stack dependency orders creation but does not wait for a new distribution or new records to answer, so the main stack holds a custom resource that waits, after the distribution and the records, until the issuer answers at the domain: the discovery document names the issuer, its key set is under the issuer's URL, and the key set holds a key. It waits up to 12 minutes, and fails at once when the document names an address elsewhere. The authorizer depends on it.
 
-Nothing is deployed from a laptop. The Deploy workflow builds the API and the issuer and deploys both stacks from `main` once the repository's variables are set; the [deploy notes](deploy.md) list them and what the AWS account needs.
+Nothing is deployed from a laptop. The Deploy workflow builds the API and the issuer and deploys both stacks from `main` once the repository's variables are set; the [deploy notes](deploy.md) list them and what the AWS account needs. A dev stage, a second deployment under its own stack names in the same AWS account, is deployed from any branch by a workflow started by hand; the deploy notes say what it shares with production.
 
 ## Threats
 

@@ -9,5 +9,5 @@ Chord itself runs without an account, local only.
 ## Docs
 
 - [The design](docs/design.md): how the account works, what the server stores, and the API Chord speaks.
-- [Deploying](docs/deploy.md): what the AWS account and this repository need before the Deploy workflow runs.
+- [Deploying](docs/deploy.md): what the AWS account and this repository need before the Deploy workflow runs, and the dev stage beside production.
 - [Hosting costs](docs/costs.md): what the service costs in AWS per month, per user and with none.

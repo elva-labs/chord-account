@@ -39,7 +39,7 @@ internal sealed class MainStack : Stack
     public MainStack(Construct scope, string id, Settings settings, EdgeStack edge, IStackProps props)
         : base(scope, id, props)
     {
-        var storage = new Storage(this, "Storage");
+        var storage = new Storage(this, "Storage", settings);
         // The value of the `iss` claim, which the authorizer compares as it stands.
         var issuerUrl = $"https://{settings.Domain}/";
         // Resolved by CloudFormation, so the value is in no template.
