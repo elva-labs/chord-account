@@ -154,6 +154,21 @@ internal sealed class Relay : Construct
         });
 
         var alarms = Operators(this, "Alarms", settings, "Chord account: the relay's alarms");
+        // The topic's policy holds only what is written here, so CloudWatch is let publish for the stack's alarms.
+        alarms.AddToResourcePolicy(new PolicyStatement(new PolicyStatementProps
+        {
+            Principals = new IPrincipal[] { new ServicePrincipal("cloudwatch.amazonaws.com") },
+            Actions = new[] { "sns:Publish" },
+            Resources = new[] { alarms.TopicArn },
+            Conditions = new Dictionary<string, object>
+            {
+                ["StringEquals"] = new Dictionary<string, object> { ["aws:SourceAccount"] = Aws.ACCOUNT_ID },
+                ["ArnLike"] = new Dictionary<string, object>
+                {
+                    ["aws:SourceArn"] = $"arn:{Aws.PARTITION}:cloudwatch:{Aws.REGION}:{Aws.ACCOUNT_ID}:alarm:*",
+                },
+            },
+        }));
 
         Metric Iot(string name, string protocol) => new(new MetricProps
         {
