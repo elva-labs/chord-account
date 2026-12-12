@@ -1,9 +1,12 @@
 using Amazon.CDK;
 using Amazon.CDK.AWS.Apigatewayv2;
+using Amazon.CDK.AWS.CloudWatch;
+using Amazon.CDK.AWS.CloudWatch.Actions;
 using Amazon.CDK.AWS.Events;
 using Amazon.CDK.AWS.Events.Targets;
 using Amazon.CDK.AwsApigatewayv2Authorizers;
 using Amazon.CDK.AwsApigatewayv2Integrations;
+using Amazon.CDK.AWS.Logs;
 using Constructs;
 using HttpMethod = Amazon.CDK.AWS.Apigatewayv2.HttpMethod;
 
@@ -55,6 +58,8 @@ internal sealed class MainStack : Stack
         var api = SyncApi(settings, storage, syncEnvironment);
         Relay.AllowEndingConnections(api);
         var sweeper = Sweeper(settings, storage, syncEnvironment);
+        var prune = DeviceCodePrune(settings, storage, issuerUrl);
+        UnknownCodeAlarm(settings, issuer);
 
         var issuerHttp = NewHttpApi("IssuerHttpApi", "Chord account: the issuer");
         issuerHttp.AddRoutes(new AddRoutesOptions
@@ -91,6 +96,13 @@ internal sealed class MainStack : Stack
                     }),
                 }),
             },
+        });
+
+        _ = new Rule(this, "PruneDeviceCodes", new RuleProps
+        {
+            Description = "Chord account: deletes approved device codes that were not redeemed in time",
+            Schedule = Schedule.Rate(Duration.Minutes(5)),
+            Targets = new IRuleTarget[] { new LambdaFunction(prune.Function) },
         });
 
         var web = new Web(this, "Web", new WebProps(
@@ -137,15 +149,16 @@ internal sealed class MainStack : Stack
                 ["CHORD_GITHUB_HASH_KEY_ARN"] = storage.GitHubHashKey.SecretArn,
             }));
 
-        // Reads LINK, META and REVOKED, creates an account in a transaction of two puts, and updates META.
+        // Reads LINK, META, REVOKED and DEVICE, creates an account in a transaction of two puts, updates META,
+        // writes a device code's POLL item, and writes and deletes the record of an approved device code.
         issuer.Allow(
-            new[] { "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem" },
+            new[] { "dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem" },
             new[] { storage.AccountTable.TableArn },
             new Dictionary<string, object>
             {
                 ["ForAllValues:StringLike"] = new Dictionary<string, object>
                 {
-                    ["dynamodb:LeadingKeys"] = new[] { "ACCOUNT#*", "GITHUB#*" },
+                    ["dynamodb:LeadingKeys"] = new[] { "ACCOUNT#*", "GITHUB#*", "POLL#*", "DEVICECODE" },
                 },
                 // ForAllValues holds for a request that names no key at all.
                 ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
@@ -186,6 +199,67 @@ internal sealed class MainStack : Stack
             new[] { storage.GitHubHashKey.SecretArn, storage.GitHubClientSecret.Ref });
 
         return issuer;
+    }
+
+    /// <summary>
+    /// The issuer's binary run as its scheduled task: it deletes the entries of approved device codes that were not
+    /// redeemed in time. The schedule is the only caller.
+    /// </summary>
+    private ServiceFunction DeviceCodePrune(Settings settings, Storage storage, string issuerUrl)
+    {
+        var prune = new ServiceFunction(this, "DeviceCodePrune", new ServiceFunctionProps(
+            "Chord account: deletes approved device codes that were not redeemed in time",
+            CodePath(settings, "issuer"),
+            MemorySize: 512,
+            Timeout: Duration.Minutes(1),
+            // A run ends long before the next one starts.
+            ReservedConcurrency: null,
+            new Dictionary<string, string>
+            {
+                ["CHORD_ISSUER_TASK"] = "prune-device-codes",
+                ["CHORD_ISSUER"] = issuerUrl,
+                ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
+                ["CHORD_OPENIDDICT_TABLE"] = storage.OpenIddictTable.TableName,
+            }));
+
+        prune.Allow(
+            new[] { "dynamodb:DeleteItem", "dynamodb:Query" },
+            new[] { storage.AccountTable.TableArn },
+            new Dictionary<string, object>
+            {
+                ["ForAllValues:StringEquals"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { "DEVICECODE" } },
+                ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
+            });
+        // Finds a token entry by its id and deletes it with its lookups, then lowers the store's count.
+        prune.Allow(
+            new[] { "dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:Query", "dynamodb:UpdateItem" },
+            new[] { storage.OpenIddictTable.TableArn });
+
+        return prune;
+    }
+
+    /// <summary>An alarm when more than 1,000 codes the issuer does not know are entered in an hour.</summary>
+    private void UnknownCodeAlarm(Settings settings, ServiceFunction issuer)
+    {
+        var filter = new MetricFilter(this, "UnknownUserCodes", new MetricFilterProps
+        {
+            LogGroup = issuer.Logs,
+            FilterPattern = FilterPattern.AllTerms("chord_unknown_user_code"),
+            MetricNamespace = settings.Staged("chord-account"),
+            MetricName = "UnknownUserCodes",
+            MetricValue = "1",
+        });
+        var alarm = new Alarm(this, "UnknownUserCodesAlarm", new AlarmProps
+        {
+            AlarmDescription = "Chord account: more than 1,000 machine sign-in codes the issuer does not know were "
+                + "entered in an hour, which can be someone guessing codes.",
+            Metric = filter.Metric(new MetricOptions { Statistic = "Sum", Period = Duration.Hours(1) }),
+            Threshold = 1000,
+            ComparisonOperator = ComparisonOperator.GREATER_THAN_THRESHOLD,
+            EvaluationPeriods = 1,
+            TreatMissingData = TreatMissingData.NOT_BREACHING,
+        });
+        alarm.AddAlarmAction(new SnsAction(Relay.AlarmTopic(this, "IssuerAlarms", settings, "Chord account: the issuer's alarms")));
     }
 
     /// <summary>The sync API and the sweep are one program, and both are given the same.</summary>

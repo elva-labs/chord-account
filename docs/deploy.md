@@ -86,7 +86,7 @@ The CDK app receives the domain, the hosted zone and the client id as context va
 
 ### Reserved concurrency
 
-With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent executions, the sync API 50, the sweep 1 and the relay's authorizer 10. A reservation is a ceiling for the function and is taken out of the account's pool for the others, so a flood on one function cannot starve the rest, and the cost of a flood is bounded. Without it the functions share the account's concurrency limit, and a flood on one can use it up and throttle the others. Turning the variable on or off changes the functions at the next deploy. To turn it on, the account's limit has to be at least 181, because AWS keeps 100 unreserved; a deploy with a lower limit fails when Lambda rejects the reservation.
+With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent executions, the sync API 50, the sweep 1 and the relay's authorizer 10. The device code prune reserves none. A reservation is a ceiling for the function and is taken out of the account's pool for the others, so a flood on one function cannot starve the rest, and the cost of a flood is bounded. Without it the functions share the account's concurrency limit, and a flood on one can use it up and throttle the others. Turning the variable on or off changes the functions at the next deploy. To turn it on, the account's limit has to be at least 181, because AWS keeps 100 unreserved; a deploy with a lower limit fails when Lambda rejects the reservation.
 
 ## The GitHub App
 
@@ -225,7 +225,7 @@ Its role allows:
 
 | Actions | On |
 | --- | --- |
-| `dynamodb:GetItem`, `PutItem`, `UpdateItem` | The account table: every item in the partitions whose `pk` begins `ACCOUNT#` or `GITHUB#`, whatever its sort key. |
+| `dynamodb:DeleteItem`, `GetItem`, `PutItem`, `UpdateItem` | The account table: every item in the partitions whose `pk` begins `ACCOUNT#`, `GITHUB#` or `POLL#`, or is `DEVICECODE`, whatever its sort key. |
 | `dynamodb:BatchGetItem`, `BatchWriteItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The OpenIddict table. |
 | `dynamodb:Query` | The OpenIddict table's two indexes. |
 | `dynamodb:PutItem`, `Scan` | The key ring's table. |
@@ -234,7 +234,11 @@ Its role allows:
 | `secretsmanager:GetSecretValue` | The hash key and the client secret. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
 
-It has 1,024 MB, a 29 second timeout and, when `RESERVE_CONCURRENCY` is on, a reserved concurrency of 20.
+It has 1,024 MB, a 29 second timeout and, when `RESERVE_CONCURRENCY` is on, a reserved concurrency of 20. A metric filter on its log counts the lines `chord_unknown_user_code`, one for each machine sign-in code entered that the issuer does not know, and an alarm notifies the `IssuerAlarms` topic, which `ALARM_EMAIL` subscribes to, when there are more than 1,000 in an hour.
+
+### The device code prune
+
+The issuer's binary, run as a function of its own with `CHORD_ISSUER_TASK` set to `prune-device-codes`, serves no request. Every five minutes EventBridge invokes it, and it deletes the OpenIddict entries of approved device codes whose ten minutes have passed and that no machine redeemed, with the `DEVICECODE` items that record them. It is given `CHORD_ISSUER_TASK`, `CHORD_ISSUER`, `CHORD_ACCOUNT_TABLE` and `CHORD_OPENIDDICT_TABLE`. Its role allows `dynamodb:Query` and `DeleteItem` on the account table under the `DEVICECODE` partition alone, `dynamodb:DeleteItem`, `GetItem`, `Query` and `UpdateItem` on the OpenIddict table, and its own log group. It has 512 MB and a one minute timeout, and reserves no concurrency: the schedule is its only caller, and a run ends long before the next one starts.
 
 ### The sync API and the sweep
 

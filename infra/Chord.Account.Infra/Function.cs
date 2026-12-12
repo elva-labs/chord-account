@@ -20,6 +20,7 @@ internal sealed class ServiceFunction : Construct
             Retention = RetentionDays.ONE_MONTH,
             RemovalPolicy = RemovalPolicy.DESTROY,
         });
+        Logs = logs;
         Role = new Role(this, "Role", new RoleProps
         {
             AssumedBy = new ServicePrincipal("lambda.amazonaws.com"),
@@ -43,6 +44,8 @@ internal sealed class ServiceFunction : Construct
     }
 
     public Role Role { get; }
+
+    public LogGroup Logs { get; }
 
     public Function Function { get; }
 

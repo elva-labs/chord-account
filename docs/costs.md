@@ -9,8 +9,8 @@ What one user and an unused service cost in AWS per month. Prices are for eu-nor
 | Power User | $1.44 | $0.92 |
 | Developer by Trade | $0.48 | $0.30 |
 | Hobbyist | $0.09 | $0.06 |
-| Fixed, zero users, today | $10.21 | $10.21 |
-| Fixed, zero users, from 2027-02-01 | $10.51 | $10.51 |
+| Fixed, zero users, today | $11.63 | $11.63 |
+| Fixed, zero users, from 2027-02-01 | $10.93 | $10.93 |
 
 Per-user figures come on top of the fixed cost and include storage as it stands after twelve months. DynamoDB is the largest part, about 60% for the Power User and the Developer with sync on. All usage is assumed.
 
@@ -154,31 +154,33 @@ Session record writes are the largest single item: 15,000 writes of 47 units are
 
 - **Transcript retention** matters little. The 1 GB cap fills in about a month for the Power User. Keeping a year of transcripts, about 11 GB, would cost about $0.14 a month in storage, mostly in Infrequent Access.
 - **Segment interval** sets the number of segments far more than the 16 MiB size limit does. A shorter interval also brings a busy hour closer to the limit of 240 segments begun an hour.
-- **WAF** is $7 of the fixed cost and $0.05 of the Power User's requests. A CloudFront flat-rate plan includes WAF, and its free plan allows 1 million requests a month, about 12 Power Users. Whether it supports the rate-based rules and this setup was not checked.
+- **WAF** is $8 of the fixed cost and $0.05 of the Power User's requests. A CloudFront flat-rate plan includes WAF, and its free plan allows 1 million requests a month, about 12 Power Users. Whether it supports the rate-based rules and this setup was not checked.
 - **KMS calls** are 4% of the Power User's cost. Reusing the public key and the decrypted key ring while the issuer stays warm lowers them further.
 
 ## Fixed costs
 
 | Item | Today | From 2027-02-01 |
 |---|---:|---:|
-| WAF web ACL and its two rules | $7.00 | $0.00 |
+| WAF web ACL and its three rules | $8.00 | $0.00 |
 | WAF protected resource, $0.01 an hour | $0.00 | $7.30 |
 | Two KMS keys, $1 each | $2.00 | $2.00 |
 | Three secrets, $0.40 each | $1.20 | $1.20 |
 | Hourly sweep, 730 runs | $0.01 | $0.01 |
-| **Total** | **$10.21** | **$10.51** |
+| Device code prune every 5 minutes, 8,640 runs | $0.02 | $0.02 |
+| Custom metric and alarm on unknown device codes | $0.40 | $0.40 |
+| **Total** | **$11.63** | **$10.93** |
 
 Yearly rotation of the key ring key adds $1 a month after the first rotation and another $1 after the second. The DNS zone ($0.50 a month, shared with whatever else the domain serves), the deployment tooling's own storage and unsolicited traffic are not included. AWS's announced WAF pricing from February keeps requests at $0.60 per million.
 
 ## At 100, 1,000 and 10,000 users
 
-The mix is 10% Power Users, 60% Developers and 30% Hobbyists, which averages about $0.46 per user with sync on and $0.29 with it off. Totals include today's $10.21; add $0.30 from February 2027.
+The mix is 10% Power Users, 60% Developers and 30% Hobbyists, which averages about $0.46 per user with sync on and $0.29 with it off. Totals include today's $11.63; subtract $0.70 from February 2027.
 
 | Users | Sync on | Sync off |
 |---:|---:|---:|
-| 100 | $56 | $39 |
-| 1,000 | $473 | $301 |
-| 10,000 | $4,636 | $2,914 |
+| 100 | $58 | $41 |
+| 1,000 | $474 | $302 |
+| 10,000 | $4,637 | $2,915 |
 
 At 10,000 users the volumes stay within the first price tiers used above.
 

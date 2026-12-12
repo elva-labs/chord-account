@@ -11,7 +11,7 @@ internal static partial class Checks
 {
     private static readonly string[] IssuerGrants = Grants(
         ("logs:CreateLogStream logs:PutLogEvents", "IssuerLogs"),
-        ("dynamodb:GetItem dynamodb:PutItem dynamodb:UpdateItem", "StorageAccountTableV2"),
+        ("dynamodb:DeleteItem dynamodb:GetItem dynamodb:PutItem dynamodb:UpdateItem", "StorageAccountTableV2"),
         ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:DeleteItem dynamodb:GetItem dynamodb:PutItem "
             + "dynamodb:Query dynamodb:UpdateItem", "StorageOpenIddictTable"),
         ("dynamodb:Query", "StorageOpenIddictTable/index/ApplicationId-index"),
@@ -21,6 +21,11 @@ internal static partial class Checks
         ("kms:Decrypt kms:Encrypt", "StorageKeyRingKey"),
         ("secretsmanager:GetSecretValue", "StorageGitHubHashKey"),
         ("secretsmanager:GetSecretValue", "StorageGitHubClientSecret"));
+
+    private static readonly string[] DeviceCodePruneGrants = Grants(
+        ("logs:CreateLogStream logs:PutLogEvents", "DeviceCodePruneLogs"),
+        ("dynamodb:DeleteItem dynamodb:Query", "StorageAccountTableV2"),
+        ("dynamodb:DeleteItem dynamodb:GetItem dynamodb:Query dynamodb:UpdateItem", "StorageOpenIddictTable"));
 
     private static readonly string[] ApiGrants = Grants(
         ("logs:CreateLogStream logs:PutLogEvents", "ApiLogs"),
@@ -85,12 +90,12 @@ internal static partial class Checks
             var rate = rule!["Statement"]!["RateBasedStatement"]!;
             return $"{Text(rule["Name"])} {rate["Limit"]} {rate["EvaluationWindowSec"]} {Text(rate["AggregateKeyType"])}";
         });
-        Require(limits.SequenceEqual(new[] { "sign-in 100 300 IP", "api 1500 300 IP" }), "the rate limits hold");
+        Require(limits.SequenceEqual(new[] { "machine 10 300 IP", "sign-in 100 300 IP", "api 1500 300 IP" }), "the rate limits hold");
         var sampled = Descendants(acl).OfType<JsonObject>()
             .Where(node => node.ContainsKey("SampledRequestsEnabled"))
             .ToList();
         Require(
-            sampled.Count == 3 && sampled.All(node => !node["SampledRequestsEnabled"]!.GetValue<bool>()),
+            sampled.Count == 4 && sampled.All(node => !node["SampledRequestsEnabled"]!.GetValue<bool>()),
             "no request is sampled");
         Require(!edge.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");
         Require(edge.OfType("AWS::CertificateManager::Certificate").Count() == 1, "there is one certificate");
@@ -224,22 +229,22 @@ internal static partial class Checks
 
     private static void Functions(Template main, Settings settings)
     {
-        var expected = new[]
+        var expected = new (string, string[], int, int?)[]
         {
             ("Issuer", IssuerGrants, 29, 20), ("Api", ApiGrants, 29, 50), ("Sweeper", SweeperGrants, 300, 1),
-            ("RelayAuthorizer", AuthorizerGrants, 5, 10),
+            ("RelayAuthorizer", AuthorizerGrants, 5, 10), ("DeviceCodePrune", DeviceCodePruneGrants, 60, null),
         };
         Require(main.Resources.Count(resource => Short(resource.Key).EndsWith("Function", StringComparison.Ordinal)
-            && Text(resource.Value!["Type"]) == "AWS::Lambda::Function") == expected.Length, "there are four functions");
+            && Text(resource.Value!["Type"]) == "AWS::Lambda::Function") == expected.Length, "there are five functions");
         foreach (var (name, grants, timeout, reserved) in expected)
         {
             var function = main.Named($"{name}Function")["Properties"]!;
             Require(
                 Text(function["Runtime"]) == "provided.al2023"
                     && function["Architectures"]!.ToJsonString() == """["arm64"]"""
-                    && function["ReservedConcurrentExecutions"]?.GetValue<int>() == settings.Reserved(reserved),
+                    && function["ReservedConcurrentExecutions"]?.GetValue<int>() == (reserved is { } count ? settings.Reserved(count) : null),
                 $"{name} runs on provided.al2023 and arm64 "
-                    + (settings.ReserveConcurrency ? $"with {reserved} reserved" : "with no reserved concurrency"));
+                    + (settings.ReserveConcurrency && reserved is not null ? $"with {reserved} reserved" : "with no reserved concurrency"));
             Require(function["Timeout"]!.GetValue<int>() == timeout, $"{name} times out after {timeout} seconds");
 
             var role = main.Named($"{name}Role")["Properties"]!;
@@ -272,9 +277,16 @@ internal static partial class Checks
                     "signing is RS256 only");
                 Require(
                     Condition("dynamodb:UpdateItem", "StorageAccountTableV2")
-                        == """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*","GITHUB#*"]}"""
+                        == """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*","GITHUB#*","POLL#*","DEVICECODE"]}"""
                         + ""","Null":{"dynamodb:LeadingKeys":"false"}}""",
-                    "the issuer reaches every item in the account and link partitions, whatever the sort key");
+                    "the issuer reaches every item in the account, link and poll partitions and the approved device codes, whatever the sort key");
+            }
+            else if (name == "DeviceCodePrune")
+            {
+                Require(
+                    Condition("dynamodb:Query", "StorageAccountTableV2")
+                        == """{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["DEVICECODE"]},"Null":{"dynamodb:LeadingKeys":"false"}}""",
+                    "the prune reaches only the approved device codes in the account table");
             }
             else if (name == "Sweeper")
             {
@@ -321,13 +333,26 @@ internal static partial class Checks
                 && Text(authorizer["CHORD_ISSUER"]) == $"https://{settings.Domain}/",
             "the authorizer is given what it checks with and nothing else");
 
-        var rule = main.Single("AWS::Events::Rule");
-        var target = rule["Targets"]!.AsArray().Single()!;
+        var rules = main.OfType("AWS::Events::Rule").Select(rule => rule.Resource["Properties"]!).ToList();
+        JsonNode Target(JsonNode rule) => rule["Targets"]!.AsArray().Single()!;
+        Require(rules.Count == 2, "there are two schedules");
+        var sweep = rules.Single(rule => Render(Target(rule)["Arn"]) == "SweeperFunction");
         Require(
-            Text(rule["ScheduleExpression"]) == "rate(1 hour)"
-                && Render(target["Arn"]) == "SweeperFunction"
-                && Text(target["Input"]) == """{"source":"chord.sweep"}""",
+            Text(sweep["ScheduleExpression"]) == "rate(1 hour)"
+                && Text(Target(sweep)["Input"]) == """{"source":"chord.sweep"}""",
             "the sweep is hourly");
+        var prune = rules.Single(rule => Render(Target(rule)["Arn"]) == "DeviceCodePruneFunction");
+        Require(Text(prune["ScheduleExpression"]) == "rate(5 minutes)", "approved device codes are pruned every five minutes");
+        var pruneVariables = Variables("DeviceCodePrune");
+        Require(
+            pruneVariables.Select(variable => variable.Key).Order().SequenceEqual(new[]
+            {
+                "CHORD_ACCOUNT_TABLE", "CHORD_ISSUER", "CHORD_ISSUER_TASK", "CHORD_OPENIDDICT_TABLE",
+            })
+                && Text(pruneVariables["CHORD_ISSUER_TASK"]) == "prune-device-codes"
+                && main.Named("DeviceCodePruneFunction")["Properties"]!["Code"]!.ToJsonString()
+                    == main.Named("IssuerFunction")["Properties"]!["Code"]!.ToJsonString(),
+            "the prune is the issuer's binary, given its task and its tables and nothing else");
 
         var served = main.OfType("AWS::ApiGatewayV2::Integration")
             .Select(integration => Render(integration.Resource["Properties"]!["IntegrationUri"]));
@@ -507,8 +532,9 @@ internal static partial class Checks
                 $"{Infra.Relay.ConnectQuota * 30} GreaterThanThreshold RelayAlarms",
                 $"{Infra.Relay.PublishQuota * 30} GreaterThanThreshold RelayAlarms",
                 $"{Infra.Relay.PublishQuota * 30} GreaterThanThreshold RelayAlarms",
+                "1000 GreaterThanThreshold IssuerAlarms",
             }.Order()),
-            "three alarms, at half of each quota, notify the operators");
+            "three alarms, at half of each quota, and one on codes the issuer does not know, notify the operators");
 
         // The roles GitHub's workflows assume: the block's always, the probe's only where it is asked for.
         var subject = $"{settings.GitHubSubject}:environment:{settings.GitHubEnvironment}";
