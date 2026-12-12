@@ -13,7 +13,6 @@ const UNIT: usize = 5 * 1024;
 const HEADER: usize = 26;
 const TAG: usize = 16;
 const FRAME_MAX: usize = 120 * 1024;
-const BATCH_MS: u64 = 25;
 const BATCH_BYTES: usize = 4800;
 
 /// One record as it would be sent, at a time in milliseconds from the start.
@@ -112,7 +111,7 @@ fn frames(recs: &[Rec], raw: bool, batch: bool) -> Vec<Vec<u8>> {
             continue;
         }
         if let Some((start, _)) = &open
-            && r.at >= start + BATCH_MS
+            && r.at >= start + batch_ms()
         {
             flush(&mut open, &mut out);
         }
@@ -124,6 +123,14 @@ fn frames(recs: &[Rec], raw: bool, batch: bool) -> Vec<Vec<u8>> {
     }
     flush(&mut open, &mut out);
     out
+}
+
+/// The longest a sender holds records back, `SPIKE_BATCH_MS` or 25.
+fn batch_ms() -> u64 {
+    std::env::var("SPIKE_BATCH_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(25)
 }
 
 fn units(size: usize) -> usize {
