@@ -21,6 +21,7 @@ mod keys;
 mod pairings;
 mod records;
 mod relay;
+mod removals;
 mod sessions;
 mod signing;
 mod transcripts;
@@ -52,6 +53,10 @@ pub use relay::{
     RECORD_HEADER_BYTES, RELAY_PORT, RecordType, Records, RelayConfig, RelayState, TOPIC_PREFIX,
     Topic, TruncatedRecord, WEBSOCKET_PATH, all_filter, device_filter, here_flags, read_records,
     write_record,
+};
+pub use removals::{
+    DeclinePairing, RemovalHead, RemovalPage, RemovalStatement, RemoveDevice, Sha256,
+    SignOutEverywhere,
 };
 pub use sessions::SessionGit;
 pub use transcripts::{

@@ -78,6 +78,39 @@ for label, message_hex, rnd_hex, signature in signed:
           again.returncode == 0 and open(path("o.bin"), "rb").read() == b64(signature["ml_dsa_65"]))
     check(f"{label}: the same Ed25519 signature", ed25519.sign(message) == b64(signature["ed25519"]))
 
+# The removal log: each statement is signed by its removing device's DSK,
+# whose ML-DSA-65 half OpenSSL derives from its seed, names the SHA-256 of
+# the statement before it, and has the SHA-256 the vectors give.
+previous = bytes(32)
+for i, r in enumerate(vectors["removals"]):
+    by = vectors["certificates"][r["by_certificate"]]
+    pem = path(f"dsk{i}.pem")
+    openssl("genpkey", "-algorithm", "ML-DSA-65", "-pkeyopt",
+            f"hexseed:{by['dsk_ml_dsa_seed']}", "-out", pem)
+    openssl("pkey", "-in", pem, "-pubout", "-out", path(f"dsk{i}.pub.pem"))
+    check(f"removal {i}: the DSK's ML-DSA-65 public key from its seed",
+          public_der(pem)[-1952:] == b64(by["certificate"]["dsk"]["ml_dsa_65"]))
+    message = bytes.fromhex(r["signing_bytes"])
+    signature = r["statement"]["signature"]
+    open(path("m.bin"), "wb").write(message)
+    open(path("s.bin"), "wb").write(b64(signature["ml_dsa_65"]))
+    verified = openssl("pkeyutl", "-verify", "-pubin", "-inkey", path(f"dsk{i}.pub.pem"),
+                       "-rawin", "-in", path("m.bin"), "-sigfile", path("s.bin"))
+    check(f"removal {i}: OpenSSL verifies the ML-DSA-65 signature", verified.returncode == 0)
+    again = openssl("pkeyutl", "-sign", "-inkey", pem, "-rawin", "-in", path("m.bin"),
+                    "-pkeyopt", f"hextest-entropy:{r['ml_dsa_rnd']}", "-out", path("o.bin"))
+    check(f"removal {i}: OpenSSL signs the same ML-DSA-65 bytes with the pinned rnd",
+          again.returncode == 0 and open(path("o.bin"), "rb").read() == b64(signature["ml_dsa_65"]))
+    dsk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(by["dsk_ed25519_seed"]))
+    check(f"removal {i}: the DSK's Ed25519 public key from its seed",
+          dsk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+          == b64(by["certificate"]["dsk"]["ed25519"]))
+    check(f"removal {i}: the same Ed25519 signature", dsk.sign(message) == b64(signature["ed25519"]))
+    check(f"removal {i}: previous is the SHA-256 of the statement before it",
+          b64(r["statement"]["previous"]) == previous)
+    previous = hashlib.sha256(message).digest()
+    check(f"removal {i}: the SHA-256 of its signed bytes", previous.hex() == r["sha256"])
+
 # X-Wing public keys from their 32-byte seeds: SHAKE256 to 96 bytes, the
 # first 64 the ML-KEM-768 seed (d, z) and the last 32 the X25519 secret.
 for i, c in enumerate(vectors["certificates"]):

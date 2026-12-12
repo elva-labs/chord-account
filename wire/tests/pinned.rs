@@ -428,7 +428,10 @@ fn devices() {
             certificate_json()
         ),
     );
-    pin(&DeviceList::default(), r#"{"devices":[],"version":0}"#);
+    pin(
+        &DeviceList::default(),
+        &format!(r#"{{"devices":[],"version":0,"removals":{{"seq":0,"hash":"{ZERO_HASH}"}}}}"#),
+    );
     pin(&UpdateDevice::default(), "{}");
     pin(
         &UpdateDevice {
@@ -444,6 +447,121 @@ fn devices() {
     ] {
         pin(&platform, &format!("\"{name}\""));
     }
+}
+
+/// 32 zero bytes.
+const ZERO_HASH: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+/// 32 bytes of 13.
+const HASH: &str = "DQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0";
+
+fn removal() -> RemovalStatement {
+    RemovalStatement {
+        seq: 2,
+        previous: Fixed([13; 32]),
+        removed: id(3),
+        by: id(2),
+        created: 1_764_316_800,
+        signature: signature(),
+        by_certificate: None,
+    }
+}
+
+fn removal_json() -> String {
+    format!(
+        r#"{{"seq":2,"previous":"{HASH}","removed":"{OTHER}","by":"{DEVICE}","created":1764316800,"signature":{}}}"#,
+        signature_json()
+    )
+}
+
+#[test]
+fn removals() {
+    pin(&removal(), &removal_json());
+    pin(
+        &RemovalStatement {
+            by_certificate: Some(certificate()),
+            ..removal()
+        },
+        &format!(
+            r#"{{"seq":2,"previous":"{HASH}","removed":"{OTHER}","by":"{DEVICE}","created":1764316800,"signature":{},"by_certificate":{}}}"#,
+            signature_json(),
+            certificate_json()
+        ),
+    );
+    pin(
+        &RemovalHead {
+            seq: 2,
+            hash: Fixed([13; 32]),
+        },
+        &format!(r#"{{"seq":2,"hash":"{HASH}"}}"#),
+    );
+    assert_eq!(RemovalHead::default(), RemovalHead::EMPTY);
+    pin(
+        &DeviceList {
+            devices: vec![],
+            version: 4,
+            removals: RemovalHead {
+                seq: 2,
+                hash: Fixed([13; 32]),
+            },
+        },
+        &format!(r#"{{"devices":[],"version":4,"removals":{{"seq":2,"hash":"{HASH}"}}}}"#),
+    );
+    pin(&RemoveDevice::default(), "{}");
+    pin(
+        &RemoveDevice {
+            removal: Some(removal()),
+        },
+        &format!(r#"{{"removal":{}}}"#, removal_json()),
+    );
+    pin(&DeclinePairing::default(), "{}");
+    pin(
+        &DeclinePairing {
+            removal: Some(removal()),
+        },
+        &format!(r#"{{"removal":{}}}"#, removal_json()),
+    );
+    pin(&SignOutEverywhere::default(), "{}");
+    pin(
+        &SignOutEverywhere {
+            removals: vec![removal()],
+        },
+        &format!(r#"{{"removals":[{}]}}"#, removal_json()),
+    );
+    pin(&RemovalPage::default(), r#"{"removals":[]}"#);
+    pin(
+        &RemovalPage {
+            removals: vec![removal()],
+            next: Some(2),
+        },
+        &format!(r#"{{"removals":[{}],"next":2}}"#, removal_json()),
+    );
+}
+
+#[test]
+fn a_removal_follows_the_head_it_names() {
+    let head = RemovalHead {
+        seq: 1,
+        hash: Fixed([13; 32]),
+    };
+    assert!(removal().follows(&head));
+    assert!(!removal().follows(&RemovalHead { seq: 2, ..head }));
+    assert!(!removal().follows(&RemovalHead { seq: 0, ..head }));
+    assert!(!removal().follows(&RemovalHead::EMPTY));
+    let first = RemovalStatement {
+        seq: 1,
+        previous: Fixed([0; 32]),
+        ..removal()
+    };
+    assert!(first.follows(&RemovalHead::EMPTY));
+    assert_eq!(first.head(Fixed([13; 32])), head);
+    let last = RemovalStatement {
+        seq: u32::MAX,
+        ..removal()
+    };
+    assert!(!last.follows(&RemovalHead {
+        seq: u32::MAX,
+        ..head
+    }));
 }
 
 #[test]
@@ -873,6 +991,27 @@ fn signing_bytes_follow_the_design() {
     expected.extend_from_slice(&1_764_316_800u64.to_be_bytes());
     assert_eq!(expected.len(), 2039);
     assert_eq!(statement().signing_bytes(), expected);
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&15u32.to_be_bytes());
+    expected.extend_from_slice(b"chord remove v1");
+    expected.extend_from_slice(&16u32.to_be_bytes());
+    expected.extend_from_slice(&[1; 16]);
+    expected.extend_from_slice(&2u32.to_be_bytes());
+    expected.extend_from_slice(&[13; 32]);
+    expected.extend_from_slice(&16u32.to_be_bytes());
+    expected.extend_from_slice(&[3; 16]);
+    expected.extend_from_slice(&16u32.to_be_bytes());
+    expected.extend_from_slice(&[2; 16]);
+    expected.extend_from_slice(&1_764_316_800u64.to_be_bytes());
+    assert_eq!(expected.len(), 123);
+    assert_eq!(removal().signing_bytes(&id(1)), expected);
+    // The certificate an answer carries is not signed over.
+    let answered = RemovalStatement {
+        by_certificate: Some(certificate()),
+        ..removal()
+    };
+    assert_eq!(answered.signing_bytes(&id(1)), expected);
 }
 
 #[test]
@@ -1070,6 +1209,18 @@ fn defaulted_fields_may_be_absent() {
         },
     );
     reads("{}", &DeviceList::default());
+    reads(
+        r#"{"devices":[],"version":3}"#,
+        &DeviceList {
+            devices: vec![],
+            version: 3,
+            removals: RemovalHead::EMPTY,
+        },
+    );
+    reads("{}", &RemoveDevice::default());
+    reads("{}", &DeclinePairing::default());
+    reads("{}", &SignOutEverywhere::default());
+    reads("{}", &RemovalPage::default());
     reads("{}", &UpdateDevice::default());
     reads(
         &format!(

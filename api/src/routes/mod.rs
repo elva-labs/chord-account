@@ -74,6 +74,7 @@ enum Endpoint {
     RotateKeys,
     SealedKey,
     ListDevices,
+    ListRemovals,
     RegisterDevice,
     UpdateDevice,
     RemoveMe,
@@ -133,6 +134,7 @@ fn route(method: &str, segments: &[&str]) -> Option<Endpoint> {
         ("PUT", ["account", "keys"]) => PutKeys,
         ("POST", ["account", "keys", "rotate"]) => RotateKeys,
         ("GET", ["devices"]) => ListDevices,
+        ("GET", ["devices", "removals"]) => ListRemovals,
         ("POST", ["devices"]) => RegisterDevice,
         ("PATCH", ["devices", "me"]) => UpdateDevice,
         ("DELETE", ["devices", "me"]) => RemoveMe,
@@ -224,6 +226,7 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         RotateKeys => keys::rotate(&context).await,
         SealedKey => keys::sealed_key(&context),
         ListDevices => devices::list(&context).await,
+        ListRemovals => devices::list_removals(&context).await,
         RegisterDevice => devices::register(&context).await,
         UpdateDevice => devices::update_me(&context).await,
         RemoveMe => devices::remove(&context, context.caller.device_id()).await,
@@ -308,6 +311,10 @@ mod tests {
             route("POST", &["assets", "a", "commit"]),
             Some(Endpoint::CommitAsset)
         );
+        assert_eq!(
+            route("GET", &["devices", "removals"]),
+            Some(Endpoint::ListRemovals)
+        );
         assert_eq!(route("PUT", &["assets", "a"]), None);
         assert_eq!(route("PATCH", &["account"]), None);
         assert_eq!(route("GET", &["records", "note"]), None);
@@ -331,6 +338,7 @@ mod tests {
         for endpoint in [
             Endpoint::DeleteAccount,
             Endpoint::RotateKeys,
+            Endpoint::ListRemovals,
             Endpoint::ListRecords,
             Endpoint::Changes,
             Endpoint::AnswerPairing,
