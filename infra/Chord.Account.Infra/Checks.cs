@@ -92,6 +92,11 @@ internal static partial class Checks
             return $"{Text(rule["Name"])} {rate["Limit"]} {rate["EvaluationWindowSec"]} {Text(rate["AggregateKeyType"])}";
         });
         Require(limits.SequenceEqual(new[] { "machine 10 300 IP", "sign-in 100 300 IP", "api 1500 300 IP" }), "the rate limits hold");
+        var matches = Descendants(acl).OfType<JsonObject>().Where(node => node.ContainsKey("PositionalConstraint")).ToList();
+        Require(
+            matches.Count == 5 && matches.All(node => node["TextTransformations"]!.ToJsonString()
+                == """[{"Priority":0,"Type":"URL_DECODE"},{"Priority":1,"Type":"NORMALIZE_PATH"},{"Priority":2,"Type":"LOWERCASE"}]"""),
+            "every limit matches its paths decoded, normalized and in any case");
         var sampled = Descendants(acl).OfType<JsonObject>()
             .Where(node => node.ContainsKey("SampledRequestsEnabled"))
             .ToList();

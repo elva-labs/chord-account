@@ -96,6 +96,8 @@ internal sealed class EdgeStack : Stack
             {
                 new CfnWebACL.TextTransformationProperty { Priority = 0, Type = "URL_DECODE" },
                 new CfnWebACL.TextTransformationProperty { Priority = 1, Type = "NORMALIZE_PATH" },
+                // The issuer matches its paths in any case, so the limits do too.
+                new CfnWebACL.TextTransformationProperty { Priority = 2, Type = "LOWERCASE" },
             },
         },
     };
