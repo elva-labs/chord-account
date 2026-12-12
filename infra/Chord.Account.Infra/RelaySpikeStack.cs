@@ -106,6 +106,7 @@ internal sealed class RelaySpikeStack : Stack
             DomainConfigurationName = $"chord-relay-spike-{settings.Stage}",
             DomainName = relayDomain,
             ServiceType = "DATA",
+            DomainConfigurationStatus = "ENABLED",
             ServerCertificateArns = new[] { certificate.CertificateArn },
             AuthorizerConfig = new CfnDomainConfiguration.AuthorizerConfigProperty
             {
