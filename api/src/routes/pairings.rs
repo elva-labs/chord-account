@@ -133,10 +133,8 @@ pub async fn answer(ctx: &Context<'_>, id: Id) -> Result<Response> {
 }
 
 /// "Not me": ends the pairing and marks the joining device removed, whether
-/// it has registered or not.
-/// Declines a pairing and marks its joining device removed. A removal
-/// statement in the body, which must remove the joining device, joins the
-/// removal log in the same write.
+/// it has registered or not. A removal statement in the body, which must
+/// remove the joining device, joins the removal log in the same write.
 pub async fn decline(ctx: &Context<'_>, id: Id) -> Result<Response> {
     let request: DeclinePairing = ctx.request.json_or_default()?;
     let statements = Vec::from_iter(request.removal);
