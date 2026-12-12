@@ -1218,6 +1218,72 @@ async fn a_removal_that_does_not_end_the_relay_connection() {
         .error(401, ErrorCode::DeviceRevoked);
 }
 
+#[tokio::test]
+async fn every_removal_with_the_relay_failing() {
+    let Some(account) = account(&[
+        ("CHORD_RELAY_HOST", "relay.example.com"),
+        ("CHORD_RELAY_ACCOUNTS", "*"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.relay.fail(true);
+
+    // A declined pairing of a registered joiner.
+    let pairing = device(100);
+    account.start_pairing(c, pairing).await.ok::<Pairing>(201);
+    account.answer_pairing(a, pairing).await.ok::<Pairing>(200);
+    account.register(c).await;
+    let declined = account
+        .call(a, "POST", &format!("/v1/pairings/{pairing}/decline"), None)
+        .await;
+    assert_eq!(declined.status, 200, "{}", declined.body);
+    assert!(!account.registered(c).await);
+    relay(&account, c, VERSION)
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    // Signing out everywhere.
+    let signed_out = account
+        .call(a, "POST", "/v1/account/sign-out-everywhere", None)
+        .await;
+    assert_eq!(signed_out.status, 204, "{}", signed_out.body);
+    assert!(!account.registered(a).await);
+    assert!(!account.registered(b).await);
+    let mut event = account.event(b, "GET", "/v1/relay", None);
+    event["requestContext"]["authorizer"]["jwt"]["claims"]["auth_time"] =
+        json!((NOW - 1).to_string());
+    account.answer(event).await.error(401, ErrorCode::SignedOut);
+    relay(&account, b, VERSION)
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    // A reset, from a machine that signed in again in the same second and
+    // registered under the keys that stay.
+    let d = device(4);
+    account.register(d).await;
+    let reset = account.call(d, "POST", "/v1/account/reset", None).await;
+    assert_eq!(reset.status, 204, "{}", reset.body);
+    assert!(!account.registered(d).await);
+    relay(&account, d, VERSION)
+        .await
+        .error(403, ErrorCode::DeviceRequired);
+
+    // Deleting the account.
+    account.first_machine(d).await;
+    let deleted = account.call(d, "DELETE", "/v1/account", None).await;
+    assert_eq!(deleted.status, 204, "{}", deleted.body);
+    relay(&account, d, VERSION)
+        .await
+        .error(401, ErrorCode::Unauthorized);
+
+    assert!(account.relay.ended().is_empty());
+}
+
 /// `GET /v1/relay` from `device`, with `version` as its `Chord-Version`.
 async fn relay(account: &Account, device: Id, version: &str) -> Answer {
     let mut event = account.event(device, "GET", "/v1/relay", None);
