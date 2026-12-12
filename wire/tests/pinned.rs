@@ -1507,3 +1507,79 @@ fn data_records() {
         vec![Err(TruncatedRecord)]
     );
 }
+
+#[test]
+fn relay_config_refuses_a_missing_field_and_reads_a_newer_one() {
+    let mut json = serde_json::to_value(relay_config()).unwrap();
+    for field in [
+        "state",
+        "host",
+        "port",
+        "websocket_path",
+        "topic_prefix",
+        "max_publishes_per_second",
+        "max_bytes_per_second",
+        "max_frame_bytes",
+        "min_chord_version",
+    ] {
+        let mut missing = json.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(
+            serde_json::from_value::<RelayConfig>(missing).is_err(),
+            "{field} is required"
+        );
+    }
+    json["state"] = "paused".into();
+    json["region"] = "eu-north-1".into();
+    let read: RelayConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(read.state, RelayState::Unknown);
+}
+
+#[test]
+fn hostile_frames_and_records_are_refused() {
+    let feed = FrameHeader {
+        kind: FrameKind::Feed,
+        session: NO_SESSION,
+        counter: 42,
+    };
+    let mut expected = vec![1, 7];
+    expected.extend_from_slice(&[0; 16]);
+    expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 42]);
+    assert_eq!(feed.to_bytes().as_slice(), expected.as_slice());
+
+    for len in 0..FRAME_HEADER_BYTES {
+        assert_eq!(
+            FrameHeader::parse(&expected[..len]),
+            Err(FrameError::TooShort),
+            "{len}"
+        );
+    }
+    assert_eq!(
+        FrameHeader::parse(&[0; 26]),
+        Err(FrameError::UnknownVersion(0))
+    );
+
+    let huge = [1, 0xff, 0xff, 0xff, 0xff, 0, 0, 0];
+    assert_eq!(
+        read_records(&huge).collect::<Vec<_>>(),
+        vec![Err(TruncatedRecord)]
+    );
+    let mut after_error = read_records(&huge);
+    assert!(after_error.next().unwrap().is_err());
+    assert_eq!(after_error.next(), None);
+
+    let account = id(1);
+    let noncanonical = format!("{}R", &DEVICE[..21]);
+    assert!(noncanonical.parse::<Id>().is_err());
+    assert_eq!(
+        Topic::parse(&format!("chord/v1/{ACCOUNT}/all/{noncanonical}")),
+        None
+    );
+    assert_eq!(
+        Topic::parse(&format!("chord/v1/{ACCOUNT}/all/{DEVICE}")),
+        Some(Topic::All {
+            account,
+            from: id(2)
+        })
+    );
+}
