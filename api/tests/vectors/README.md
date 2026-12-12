@@ -1,6 +1,7 @@
 # Test vectors
 
 - `hybrid.json`: hybrid certificates, a rotation statement and a removal log of two statements made from fixed seeds with the crates the API uses (`ed25519-dalek` and `ml-dsa`, through `tests/support`). `tests/signing.rs` reads them, and its test `the_vectors_are_what_the_inputs_give` makes them again from their inputs.
+- `relay/`: an RSA 2048 key made for these tests alone with `openssl genrsa`, in PKCS #1 DER, and the key set that publishes its public half under the `kid` `test-key`. The relay authorizer's tests sign access tokens with it. Nothing outside the tests trusts it.
 - `acvp/`: a subset of NIST's ACVP vectors for ML-DSA-65, read by `tests/acvp.rs`. Its README says where they come from and how to select them again.
 
 ## Checking hybrid.json with other implementations

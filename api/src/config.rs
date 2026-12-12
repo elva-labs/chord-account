@@ -105,6 +105,14 @@ pub struct RelaySettings {
     /// The AWS account's IoT data endpoint, which `DeleteConnection` is
     /// sent to.
     pub data_endpoint: Option<String>,
+    /// The issuer's URL, with its trailing slash, as the `iss` claim holds
+    /// it. The relay's authorizer reads its key set and checks tokens
+    /// against it, and refuses every connection without it.
+    pub issuer: Option<String>,
+    /// `arn:<partition>:iot:<region>:<account>`, which the authorizer's
+    /// policies are written under. The authorizer refuses every connection
+    /// without it.
+    pub iot_arn: Option<String>,
 }
 
 impl RelaySettings {
@@ -260,6 +268,8 @@ fn relay_settings(lookup: &impl Fn(&str) -> Option<String>) -> Result<RelaySetti
         min_version,
         accounts,
         data_endpoint,
+        issuer: set("CHORD_ISSUER"),
+        iot_arn: set("CHORD_RELAY_IOT_ARN"),
     })
 }
 
