@@ -6,6 +6,7 @@ pub mod clock;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod relay;
 pub mod signing;
 pub mod storage;
 pub mod version;
@@ -22,6 +23,7 @@ use serde_json::Value;
 
 pub use clock::Clock;
 pub use config::Config;
+pub use relay::Relay;
 pub use storage::Storage;
 pub use sweep::{Budget, run as sweep};
 
@@ -33,6 +35,7 @@ use crate::http::{Request, Response};
 pub struct App {
     pub db: aws_sdk_dynamodb::Client,
     pub storage: Storage,
+    pub relay: Relay,
     pub config: Config,
     pub clock: Clock,
 }

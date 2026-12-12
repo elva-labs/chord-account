@@ -269,5 +269,6 @@ pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
         Ok(write)
     })
     .await?;
+    ctx.app.relay.end(&[device]).await;
     Ok(Response::no_content())
 }

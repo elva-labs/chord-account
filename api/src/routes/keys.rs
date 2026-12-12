@@ -140,7 +140,7 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
         ctx.app.config.limits.rotations_per_hour,
     )
     .await?;
-    feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
+    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
         let keys = store::load_keys(ctx.app, &account)
             .await?
             .ok_or_else(no_keys)?;
@@ -259,9 +259,13 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
                 expr,
             )?);
         }
-        let removed = (devices.len() - kept.len()) as i64;
+        let removed: Vec<Id> = devices
+            .iter()
+            .map(|device| device.id)
+            .filter(|id| !kept.contains(id))
+            .collect();
         write.meta = MetaUpdate::default()
-            .add("devices", -removed)
+            .add("devices", -(removed.len() as i64))
             .add("devices_version", 1);
         write.changes.insert(
             0,
@@ -269,9 +273,10 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
                 epoch: statement.to_epoch,
             },
         );
-        Ok(write)
+        Ok(write.with(removed))
     })
     .await?;
+    ctx.app.relay.end(&committed.value).await;
     Response::ok(&AccountKeys {
         aspk: statement.aspk.clone(),
         keyring: request.keyring.clone(),

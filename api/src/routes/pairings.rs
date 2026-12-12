@@ -196,6 +196,7 @@ pub async fn decline(ctx: &Context<'_>, id: Id) -> Result<Response> {
         Ok(write)
     })
     .await?;
+    ctx.app.relay.end(&[moved.joiner]).await;
     Response::ok(&moved.to_wire(now, &ctx.caller.device_id()))
 }
 

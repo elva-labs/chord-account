@@ -1,6 +1,8 @@
 //! The function's settings, read from the environment the CDK app gives it.
 
-use chord_account_wire::Limits;
+use std::collections::HashSet;
+
+use chord_account_wire::{Id, Limits};
 
 /// The per-account limits, with the design's values when a variable is unset.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +74,46 @@ pub const REQUEST_BYTES: usize = 1 << 20;
 /// The items one page of a listing reads at most.
 pub const READ_ITEMS: usize = 4_000;
 
+/// Which accounts the relay is on for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayAccounts {
+    Every,
+    Listed(HashSet<Id>),
+}
+
+impl RelayAccounts {
+    pub fn includes(&self, account: &Id) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Listed(accounts) => accounts.contains(account),
+        }
+    }
+}
+
+/// The relay's settings. A deployment without a relay leaves `host` and
+/// `data_endpoint` unset, and the relay is then off for every account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelaySettings {
+    /// `relay.<domain>`, which `GET /v1/relay` names.
+    pub host: String,
+    /// The authorizer a device names when it connects, when the host has
+    /// no default one.
+    pub authorizer: Option<String>,
+    /// The oldest Chord the relay accepts, apart from the API's minimum.
+    pub min_version: String,
+    pub accounts: RelayAccounts,
+    /// The AWS account's IoT data endpoint, which `DeleteConnection` is
+    /// sent to.
+    pub data_endpoint: Option<String>,
+}
+
+impl RelaySettings {
+    /// Whether the relay is on for `account`, apart from a block.
+    pub fn on_for(&self, account: &Id) -> bool {
+        !self.host.is_empty() && self.accounts.includes(account)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The value CloudFront sends in `x-chord-origin-secret`. A request is
@@ -84,6 +126,7 @@ pub struct Config {
     /// The items one page of a listing reads at most, those it skips
     /// included.
     pub read_items: usize,
+    pub relay: RelaySettings,
 }
 
 #[derive(Debug)]
@@ -157,6 +200,7 @@ impl Config {
                 "CHORD_MIN_VERSION is not a version: {min_version}"
             )));
         }
+        let relay = relay_settings(&lookup)?;
         let table = lookup("CHORD_ACCOUNT_TABLE")
             .filter(|value| !value.is_empty())
             .ok_or_else(|| ConfigError("CHORD_ACCOUNT_TABLE is not set".to_owned()))?;
@@ -167,8 +211,44 @@ impl Config {
             min_version,
             limits,
             read_items: READ_ITEMS,
+            relay,
         })
     }
+}
+
+/// The relay's settings. `CHORD_RELAY_ACCOUNTS` is `*` for every account,
+/// or account ids separated by commas; unset, it lists none.
+fn relay_settings(lookup: &impl Fn(&str) -> Option<String>) -> Result<RelaySettings, ConfigError> {
+    let set = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
+    let min_version = set("CHORD_RELAY_MIN_VERSION").unwrap_or_else(|| "0.0.0".to_owned());
+    if crate::version::parse(&min_version).is_none() {
+        return Err(ConfigError(format!(
+            "CHORD_RELAY_MIN_VERSION is not a version: {min_version}"
+        )));
+    }
+    let accounts = match set("CHORD_RELAY_ACCOUNTS") {
+        None => RelayAccounts::Listed(HashSet::new()),
+        Some(value) if value.trim() == "*" => RelayAccounts::Every,
+        Some(value) => RelayAccounts::Listed(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| {
+                    id.parse().map_err(|_| {
+                        ConfigError(format!("CHORD_RELAY_ACCOUNTS holds a bad account id: {id}"))
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+        ),
+    };
+    Ok(RelaySettings {
+        host: set("CHORD_RELAY_HOST").unwrap_or_default(),
+        authorizer: set("CHORD_RELAY_AUTHORIZER"),
+        min_version,
+        accounts,
+        data_endpoint: set("CHORD_RELAY_DATA_ENDPOINT"),
+    })
 }
 
 #[cfg(test)]
@@ -230,6 +310,76 @@ mod tests {
         );
         assert!(config(&[("CHORD_ACCOUNT_TABLE", "t"), ("CHORD_MIN_VERSION", "new")]).is_err());
         assert!(config(&[]).is_err());
+    }
+
+    #[test]
+    fn the_relay_is_off_until_it_is_set_up() {
+        let relay = config(&[("CHORD_ACCOUNT_TABLE", "t")]).unwrap().relay;
+        let account = Id::from([1; 16]);
+        assert_eq!(relay.host, "");
+        assert_eq!(relay.authorizer, None);
+        assert_eq!(relay.min_version, "0.0.0");
+        assert_eq!(relay.accounts, RelayAccounts::Listed(HashSet::new()));
+        assert_eq!(relay.data_endpoint, None);
+        assert!(!relay.on_for(&account));
+    }
+
+    #[test]
+    fn the_relay_is_on_for_the_accounts_it_lists() {
+        let listed = Id::from([1; 16]);
+        let other = Id::from([2; 16]);
+        let accounts = format!(" {listed} ,{},", Id::from([3; 16]));
+        let relay = config(&[
+            ("CHORD_ACCOUNT_TABLE", "t"),
+            ("CHORD_RELAY_HOST", "relay.example.com"),
+            ("CHORD_RELAY_ACCOUNTS", &accounts),
+            ("CHORD_RELAY_MIN_VERSION", "1.2.0"),
+            (
+                "CHORD_RELAY_DATA_ENDPOINT",
+                "a1-ats.iot.eu-north-1.amazonaws.com",
+            ),
+        ])
+        .unwrap()
+        .relay;
+        assert!(relay.on_for(&listed));
+        assert!(!relay.on_for(&other));
+        assert_eq!(relay.min_version, "1.2.0");
+        assert_eq!(
+            relay.data_endpoint.as_deref(),
+            Some("a1-ats.iot.eu-north-1.amazonaws.com")
+        );
+
+        let every = config(&[
+            ("CHORD_ACCOUNT_TABLE", "t"),
+            ("CHORD_RELAY_HOST", "relay.example.com"),
+            ("CHORD_RELAY_ACCOUNTS", "*"),
+        ])
+        .unwrap()
+        .relay;
+        assert!(every.on_for(&other));
+
+        let no_host = config(&[("CHORD_ACCOUNT_TABLE", "t"), ("CHORD_RELAY_ACCOUNTS", "*")])
+            .unwrap()
+            .relay;
+        assert!(!no_host.on_for(&other));
+    }
+
+    #[test]
+    fn a_bad_relay_value_is_an_error() {
+        assert!(
+            config(&[
+                ("CHORD_ACCOUNT_TABLE", "t"),
+                ("CHORD_RELAY_ACCOUNTS", "not-an-id")
+            ])
+            .is_err()
+        );
+        assert!(
+            config(&[
+                ("CHORD_ACCOUNT_TABLE", "t"),
+                ("CHORD_RELAY_MIN_VERSION", "soon")
+            ])
+            .is_err()
+        );
     }
 
     #[test]
