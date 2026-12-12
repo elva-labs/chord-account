@@ -1,0 +1,28 @@
+[package]
+name = "relay-bench"
+version = "0.0.0"
+description = "Throwaway: measures IoT Core as Chord's relay, for the relay spike"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "relay-bench"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto", "use_pem"] }
+relay-spike = { path = "../relay-spike" }
+rumqttc = { version = "0.25.1", features = ["websocket"] }
+rustls = "0.23.49"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "net", "sync"] }
+tokio-rustls = "0.26.6"
+webpki-roots = "1"
+zstd = "0.14.5"
+rand = "0.10.5"
+
+[lints]
+workspace = true

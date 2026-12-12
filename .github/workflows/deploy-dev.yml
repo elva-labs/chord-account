@@ -5,6 +5,16 @@ name: Deploy dev
 
 on:
   workflow_dispatch:
+    inputs:
+      spike:
+        description: The relay spike's stack (throwaway, on the spike branch only)
+        type: choice
+        options: [deploy, destroy, none]
+        default: deploy
+      bench:
+        description: Run relay-bench from this runner after deploying
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -28,10 +38,22 @@ jobs:
       - run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
       - uses: Swatinem/rust-cache@v2
       - run: build/build-api.sh
+      - name: Build the relay spike's functions
+        run: |
+          cargo build --release --locked --package relay-spike --target aarch64-unknown-linux-musl
+          for name in authorizer probe; do
+            mkdir -p "out/relay-spike/$name"
+            cp "target/aarch64-unknown-linux-musl/release/$name" "out/relay-spike/$name/bootstrap"
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: api
           path: out/api
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: relay-spike
+          path: out/relay-spike
           if-no-files-found: error
 
   issuer:
@@ -83,8 +105,21 @@ jobs:
         with:
           name: issuer
           path: out/issuer
+      - uses: actions/download-artifact@v8
+        with:
+          name: relay-spike
+          path: out/relay-spike
       # Artifacts lose file modes, and Lambda runs bootstrap as an executable.
-      - run: chmod +x ../out/api/bootstrap ../out/issuer/bootstrap
+      - run: chmod +x ../out/api/bootstrap ../out/issuer/bootstrap ../out/relay-spike/*/bootstrap
+      # The spike's authorizer trusts two test keys besides the issuer's: the one the spike's author holds, and one
+      # made for this run, whose private half never leaves the runner and which the bench below signs with.
+      - name: Make the run's test key
+        id: keys
+        run: |
+          openssl genrsa -out "$RUNNER_TEMP/spike.pem" 2048 2>/dev/null
+          n=$(openssl rsa -in "$RUNNER_TEMP/spike.pem" -noout -modulus | cut -d= -f2 | python3 -c 'import sys,base64;print(base64.urlsafe_b64encode(bytes.fromhex(sys.stdin.read().strip())).rstrip(b"=").decode())')
+          local='{"kid":"spike-local","n":"w401MDtKzFQ-HFT06vBharueo6YgS8pA8rcq26XVc90vXxv1jp-bqoxWQAIzsKXH6coDc3v2Ke8YmxVyPEHZs3bIvkkIhVIUopWxDv4P6JXLKNCgf1ax_xE9fSGN1YWRS8DcInjsTn3jyojBIqJpILmej5uXTa6UGRrz7lcby1qgwP68xqm57HnhMCQy_qVXzO6O5fqKYNA7kGCV971VQLE43Ju3feAi6Xoxx1YBxHfJDRmWHD_cYH5xe8VJsO0WSlNIe5DPsNiJMyN_PVTrlzbMcx-MxTbP49QTe-juv94Qk4XGWgvMeo6HnX2ewHwdRKqkv4-QOsb51iQIyyAmPw","e":"AQAB"}'
+          echo "keys={\"keys\":[$local,{\"kid\":\"spike-ci-$GITHUB_RUN_ID\",\"n\":\"$n\",\"e\":\"AQAB\"}]}" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
@@ -100,10 +135,22 @@ jobs:
           aws-region: eu-north-1
           allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
       # Naming the stacks keeps a deploy to the stage's own.
-      - name: Deploy both stacks
-        run: >-
-          npx cdk deploy "ChordAccountEdge-$STAGE" "ChordAccount-$STAGE" --ci --require-approval never
-          -c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "githubClientId=$GH_APP_CLIENT_ID"
+      - name: Deploy the stacks
+        env:
+          SPIKE: ${{ inputs.spike || 'none' }}
+          SPIKE_KEYS: ${{ steps.keys.outputs.keys }}
+        run: |
+          context=(-c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "githubClientId=$GH_APP_CLIENT_ID")
+          if [ "$SPIKE" = deploy ]; then
+            npx cdk deploy "ChordAccountEdge-$STAGE" "ChordAccount-$STAGE" "ChordRelaySpike-$STAGE" --ci \
+              --require-approval never "${context[@]}" -c relaySpike=true -c "relaySpikeTestKeys=$SPIKE_KEYS" \
+              --outputs-file "$RUNNER_TEMP/outputs.json"
+          elif [ "$SPIKE" = destroy ]; then
+            npx cdk destroy "ChordRelaySpike-$STAGE" --force "${context[@]}" -c relaySpike=true
+            npx cdk deploy "ChordAccountEdge-$STAGE" "ChordAccount-$STAGE" --ci --require-approval never "${context[@]}"
+          else
+            npx cdk deploy "ChordAccountEdge-$STAGE" "ChordAccount-$STAGE" --ci --require-approval never "${context[@]}"
+          fi
       - name: Store the GitHub App client secret
         env:
           CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
@@ -116,3 +163,36 @@ jobs:
           else
             aws secretsmanager put-secret-value --secret-id "$SECRET_ID" --secret-string "$CLIENT_SECRET" >/dev/null
           fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: inputs.bench && inputs.spike == 'deploy'
+      - name: Run relay-bench from this runner
+        if: inputs.bench && inputs.spike == 'deploy'
+        working-directory: .
+        run: |
+          cargo build --release --locked --package relay-bench
+          export SPIKE_KEY="$RUNNER_TEMP/spike.pem" SPIKE_KID="spike-ci-$GITHUB_RUN_ID" SPIKE_STAGE="$STAGE"
+          export SPIKE_DOMAIN="relay.$ACCOUNT_DOMAIN"
+          export SPIKE_ATS=$(jq -r '.["ChordRelaySpike-dev"].AtsEndpoint' "$RUNNER_TEMP/outputs.json")
+          b=target/release/relay-bench
+          {
+            $b connect --label us-cold --endpoint domain --auth 128 --n 100 --rate 5
+            $b connect --label us --endpoint ats --auth 256 --n 100 --rate 5
+            $b connect --label us --endpoint ats --auth 128 --n 100 --rate 5
+            $b connect --label us --endpoint domain --auth 128 --n 100 --rate 5
+            $b tls --label us --n 20
+            $b echo --label us --n 200 --rate 10 --qos 1
+            $b echo --label us --n 200 --rate 10 --qos 0
+            $b order --label us --n 2400 --rate 80 --qos 1
+            $b order --label us --n 2400 --rate 80 --qos 0
+            $b throughput --label us --paced 400
+            $b takeover --label us
+            $b delete --label us
+            $b transports --label us
+            $b isolation --label us
+          } | tee "$RUNNER_TEMP/bench-us.jsonl"
+          cp "$RUNNER_TEMP/bench-us.jsonl" bench-us.jsonl
+      - uses: actions/upload-artifact@v7
+        if: inputs.bench && inputs.spike == 'deploy'
+        with:
+          name: bench-us
+          path: bench-us.jsonl

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["wire", "api"]
+members = ["wire", "api", "relay-spike", "relay-bench"]
 
 [workspace.package]
 edition = "2024"

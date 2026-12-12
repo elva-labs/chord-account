@@ -14,11 +14,20 @@ var edge = new EdgeStack(app, settings.EdgeStackName, settings, new StackProps
     Description = "Chord account: the certificate and web ACL CloudFront uses",
 });
 
-_ = new MainStack(app, settings.MainStackName, settings, edge, new StackProps
+var main = new MainStack(app, settings.MainStackName, settings, edge, new StackProps
 {
     Env = new Amazon.CDK.Environment { Account = settings.Account, Region = Settings.MainRegion },
     CrossRegionReferences = true,
     Description = "Chord account: the issuer, the sync API, their storage and the pages",
 });
+
+if (settings.RelaySpike)
+{
+    _ = new RelaySpikeStack(app, settings.RelaySpikeStackName, settings, main, new StackProps
+    {
+        Env = new Amazon.CDK.Environment { Account = settings.Account, Region = Settings.MainRegion },
+        Description = "Chord relay spike: IoT Core with a custom authorizer (throwaway)",
+    });
+}
 
 Checks.Run(app.Synth(), settings);

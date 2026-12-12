@@ -22,7 +22,9 @@ internal sealed partial record Settings(
     string GitHubClientId,
     string MinChordVersion,
     bool ReserveConcurrency,
-    bool IsPlaceholder)
+    bool IsPlaceholder,
+    bool RelaySpike,
+    string RelaySpikeTestKeys)
 {
     public const string EdgeRegion = "us-east-1";
     public const string MainRegion = "eu-north-1";
@@ -35,6 +37,11 @@ internal sealed partial record Settings(
         {
             throw new InvalidOperationException(
                 $"The stage context value is a lowercase letter followed by up to 15 lowercase letters or digits, not '{stage}'.");
+        }
+
+        if (stage == Production && Flag(app, "relaySpike"))
+        {
+            throw new InvalidOperationException("The relay spike is never synthesised for production.");
         }
 
         var domain = Context(app, "domain");
@@ -54,7 +61,9 @@ internal sealed partial record Settings(
             gitHubClientId ?? "",
             Context(app, "minChordVersion") ?? "0.0.0",
             Flag(app, "reserveConcurrency"),
-            isPlaceholder);
+            isPlaceholder,
+            Flag(app, "relaySpike"),
+            Context(app, "relaySpikeTestKeys") ?? """{"keys":[]}""");
     }
 
     public bool IsProduction => Stage == Production;
@@ -65,6 +74,8 @@ internal sealed partial record Settings(
     public string EdgeStackName => Staged("ChordAccountEdge");
 
     public string MainStackName => Staged("ChordAccount");
+
+    public string RelaySpikeStackName => Staged("ChordRelaySpike");
 
     /// <summary>
     /// The secret the Deploy workflow writes the GitHub App's client secret into. Another stage's name extends

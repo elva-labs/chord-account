@@ -40,6 +40,7 @@ internal sealed class MainStack : Stack
         : base(scope, id, props)
     {
         var storage = new Storage(this, "Storage", settings);
+        AccountTable = storage.AccountTable;
         // The value of the `iss` claim, which the authorizer compares as it stands.
         var issuerUrl = $"https://{settings.Domain}/";
         // Resolved by CloudFormation, so the value is in no template.
@@ -100,6 +101,8 @@ internal sealed class MainStack : Stack
             authorizer.Node.AddDependency(ready.Check);
         }
     }
+
+    public Amazon.CDK.AWS.DynamoDB.Table AccountTable { get; }
 
     private ServiceFunction Issuer(Settings settings, Storage storage, string issuerUrl, string originSecret)
     {

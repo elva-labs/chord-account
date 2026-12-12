@@ -46,9 +46,15 @@ internal static partial class Checks
         var artifacts = Json("manifest.json")["artifacts"]!;
         bool In(string stack, string region) =>
             Text(artifacts[stack]!["environment"]).EndsWith($"/{region}", StringComparison.Ordinal);
+        var names = new List<string> { settings.MainStackName, settings.EdgeStackName };
+        if (settings.RelaySpike && !settings.IsProduction)
+        {
+            names.Add(settings.RelaySpikeStackName);
+        }
+
         Require(
-            stacks.Keys.Order().SequenceEqual(new[] { settings.MainStackName, settings.EdgeStackName }.Order()),
-            $"the stacks are {settings.MainStackName} and {settings.EdgeStackName}");
+            stacks.Keys.Order().SequenceEqual(names.Order()),
+            $"the stacks are {string.Join(", ", names)}");
         Require(In(settings.EdgeStackName, "us-east-1"), "the edge stack is in us-east-1");
         Require(In(settings.MainStackName, "eu-north-1"), "the main stack is in eu-north-1");
 
