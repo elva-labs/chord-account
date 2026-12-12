@@ -20,6 +20,7 @@ mod hybrid;
 mod keys;
 mod pairings;
 mod records;
+mod relay;
 mod sessions;
 mod signing;
 mod transcripts;
@@ -43,6 +44,14 @@ pub use pairings::{
 pub use records::{
     HistoryEntry, HistoryList, HistoryReason, PutRecord, Record, RecordPage, TOMBSTONE_BYTES,
     WriteResult, is_valid_kind, is_valid_record_id,
+};
+pub use relay::{
+    ALPN, CloseReason, Compression, DataRecord, FRAME_HEADER_BYTES, FRAME_VERSION, FrameError,
+    FrameHeader, FrameKind, KEEP_ALIVE_SECONDS, MAX_BYTES_PER_SECOND, MAX_FRAME_BYTES,
+    MAX_FRAME_RECORDS_BYTES, MAX_PUBLISHES_PER_SECOND, MAX_RECORD_BYTES, NO_SESSION, Purpose,
+    RECORD_HEADER_BYTES, RELAY_PORT, RecordType, Records, RelayConfig, RelayState, TOPIC_PREFIX,
+    Topic, TruncatedRecord, WEBSOCKET_PATH, all_filter, device_filter, here_flags, read_records,
+    write_record,
 };
 pub use sessions::SessionGit;
 pub use transcripts::{

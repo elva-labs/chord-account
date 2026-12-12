@@ -810,7 +810,7 @@ Each record is `type (u8) || length (u32) || bytes`:
 | 3 | a part of a record too large for one frame; the next part follows |
 | 4 | the last part of such a record |
 
-A record too large for the frame it would go in is written whole, type and length included, and cut into parts, each sent as a type 3 record but the last, which is type 4, in consecutive frames and with nothing between them. The receiver joins the parts and reads the result as one record. A record is at most 16 MiB, and a receiver closes the session on a larger one. A receiver skips a record of a type it does not know. It closes the session with reason 9 when an opened frame does not read: a compression byte other than 0 or 1, a zstd frame that does not decode, a record whose length runs past the end of the records, or a part followed by anything other than the next part.
+A record too large for the frame it would go in is written whole, type and length included, and cut into parts, each sent as a type 3 record but the last, which is type 4, in consecutive frames and with nothing between them. The receiver joins the parts and reads the result as one record. A record is at most 16 MiB, its type and length included, and a receiver closes the session on a larger one. A receiver skips a record of a type it does not know. It closes the session with reason 9 when an opened frame does not read: a compression byte other than 0 or 1, a zstd frame that does not decode, a record whose length runs past the end of the records, or a part followed by anything other than the next part.
 
 The plaintext of a sealed `close` is its reason, one byte.
 
@@ -908,7 +908,7 @@ The authorizer reserves a concurrency of 10 when the deployment reserves concurr
 - **Labels.** Every signed and sealed byte string begins with a versioned label, `chord relay open v1` and its kin, and a changed form gets a new label, as elsewhere in this design.
 - **Topics.** The topics are under `chord/v1/`. A change an older Chord cannot follow goes under `chord/v2/`, and the authorizer's policy grants both while both are in use, as the API keeps `/v1` beside a `/v2`.
 - **The relay's minimum Chord version** is configuration of its own, so the relay can refuse a Chord too old for it without refusing that Chord sync. `GET /v1/relay` returns it.
-- **The wire crate** holds `RelayConfig` and its state, the topics as functions, the frame header, the kinds, the record types, the reasons and the removal statement's form, pinned by tests like every other form in it. The sealing and the handshake are cryptography and are in Chord's core.
+- **The wire crate** holds `RelayConfig` and its state, the topics as functions, the frame header, the kinds, the `here` flags, the purposes, the compression byte, the record types and their framing, the reasons and the removal statement's form, pinned by tests like every other form in it. The sealing and the handshake are cryptography and are in Chord's core.
 
 ## The API
 
@@ -1002,6 +1002,8 @@ A removal statement in a request or an answer carries `seq`, `previous`, `remove
 | `max_bytes_per_second` | 409,600 |
 | `max_frame_bytes` | 122,880 |
 | `min_chord_version` | the relay's minimum Chord version |
+
+Every field is present in every state apart from `authorizer`.
 
 **Records**
 

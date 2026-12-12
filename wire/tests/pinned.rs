@@ -1214,3 +1214,372 @@ fn unknown_values_read_as_unknown() {
         vec![Change::Unknown, Change::Keys { feed: 10, epoch: 3 }]
     );
 }
+
+fn relay_config() -> RelayConfig {
+    RelayConfig {
+        state: RelayState::On,
+        host: "relay.example.com".into(),
+        port: 443,
+        websocket_path: "/mqtt".into(),
+        authorizer: None,
+        topic_prefix: "chord/v1".into(),
+        max_publishes_per_second: 80,
+        max_bytes_per_second: 409_600,
+        max_frame_bytes: 122_880,
+        min_chord_version: "1.0.0-beta.20".into(),
+    }
+}
+
+#[test]
+fn relay_config_and_state() {
+    pin(
+        &relay_config(),
+        r#"{"state":"on","host":"relay.example.com","port":443,"websocket_path":"/mqtt","topic_prefix":"chord/v1","max_publishes_per_second":80,"max_bytes_per_second":409600,"max_frame_bytes":122880,"min_chord_version":"1.0.0-beta.20"}"#,
+    );
+    pin(
+        &RelayConfig {
+            state: RelayState::UpgradeRequired,
+            authorizer: Some("chord-relay".into()),
+            ..relay_config()
+        },
+        r#"{"state":"upgrade_required","host":"relay.example.com","port":443,"websocket_path":"/mqtt","authorizer":"chord-relay","topic_prefix":"chord/v1","max_publishes_per_second":80,"max_bytes_per_second":409600,"max_frame_bytes":122880,"min_chord_version":"1.0.0-beta.20"}"#,
+    );
+    for (state, json) in [
+        (RelayState::On, r#""on""#),
+        (RelayState::Off, r#""off""#),
+        (RelayState::Blocked, r#""blocked""#),
+        (RelayState::UpgradeRequired, r#""upgrade_required""#),
+    ] {
+        pin(&state, json);
+    }
+    assert_eq!(
+        serde_json::from_str::<RelayState>(r#""paused""#).unwrap(),
+        RelayState::Unknown
+    );
+}
+
+#[test]
+fn relay_constants_are_the_designs() {
+    let config = relay_config();
+    assert_eq!(TOPIC_PREFIX, config.topic_prefix);
+    assert_eq!(RELAY_PORT, config.port);
+    assert_eq!(WEBSOCKET_PATH, config.websocket_path);
+    assert_eq!(MAX_PUBLISHES_PER_SECOND, config.max_publishes_per_second);
+    assert_eq!(MAX_BYTES_PER_SECOND, config.max_bytes_per_second);
+    assert_eq!(MAX_FRAME_BYTES, config.max_frame_bytes as usize);
+    assert_eq!(ALPN, "mqtt");
+    assert_eq!(KEEP_ALIVE_SECONDS, 60);
+    assert_eq!(MAX_FRAME_RECORDS_BYTES, 1_048_576);
+    assert_eq!(MAX_RECORD_BYTES, 16_777_216);
+}
+
+#[test]
+fn topics() {
+    let account = id(1);
+    let device = id(2);
+    let other = id(3);
+    let pinned = [
+        (
+            Topic::Device {
+                account,
+                to: device,
+                from: other,
+            },
+            format!("chord/v1/{ACCOUNT}/{DEVICE}/{OTHER}"),
+        ),
+        (
+            Topic::All {
+                account,
+                from: device,
+            },
+            format!("chord/v1/{ACCOUNT}/all/{DEVICE}"),
+        ),
+        (
+            Topic::Server { account },
+            format!("chord/v1/{ACCOUNT}/all/server"),
+        ),
+    ];
+    for (topic, text) in &pinned {
+        assert_eq!(&topic.to_string(), text);
+        assert_eq!(Topic::parse(text), Some(*topic), "{text}");
+        assert_eq!(topic.account(), account);
+    }
+    assert_eq!(pinned[0].0.to_string().len(), 77, "the longest topic");
+    assert_eq!(pinned[0].0.from(), Some(other));
+    assert_eq!(pinned[1].0.from(), Some(device));
+    assert_eq!(pinned[2].0.from(), None);
+    assert_eq!(
+        device_filter(&account, &device),
+        format!("chord/v1/{ACCOUNT}/{DEVICE}/+")
+    );
+    assert_eq!(all_filter(&account), format!("chord/v1/{ACCOUNT}/all/+"));
+
+    for refused in [
+        format!("chord/v2/{ACCOUNT}/all/{DEVICE}"),
+        format!("chord/v1/{ACCOUNT}/all"),
+        format!("chord/v1/{ACCOUNT}/all/{DEVICE}/x"),
+        format!("chord/v1/{ACCOUNT}/{DEVICE}/server"),
+        format!("chord/v1/{ACCOUNT}/server/{DEVICE}"),
+        format!("chord/v1/{ACCOUNT}/all/+"),
+        format!("chord/v1/all/{ACCOUNT}/{DEVICE}"),
+        format!("chord/v1/{ACCOUNT}/all/{}", &DEVICE[..21]),
+        format!("chord/v1x/{ACCOUNT}/all/{DEVICE}"),
+    ] {
+        assert_eq!(Topic::parse(&refused), None, "{refused}");
+    }
+}
+
+#[test]
+fn frame_kinds_reasons_and_codes() {
+    let kinds = [
+        (FrameKind::Here, 1),
+        (FrameKind::Open, 2),
+        (FrameKind::Accept, 3),
+        (FrameKind::Data, 4),
+        (FrameKind::Close, 5),
+        (FrameKind::Gone, 6),
+        (FrameKind::Feed, 7),
+    ];
+    for (kind, byte) in kinds {
+        assert_eq!(u8::from(kind), byte);
+        assert_eq!(FrameKind::from(byte), kind);
+    }
+    assert_eq!(FrameKind::from(0), FrameKind::Unknown(0));
+    assert_eq!(FrameKind::from(8), FrameKind::Unknown(8));
+    assert_eq!(u8::from(FrameKind::Unknown(200)), 200);
+
+    let types = [
+        (RecordType::Line, 1),
+        (RecordType::TerminalOutput, 2),
+        (RecordType::Part, 3),
+        (RecordType::LastPart, 4),
+    ];
+    for (kind, byte) in types {
+        assert_eq!(u8::from(kind), byte);
+        assert_eq!(RecordType::from(byte), kind);
+    }
+    assert_eq!(RecordType::from(5), RecordType::Unknown(5));
+
+    let reasons = [
+        (CloseReason::Done, 1),
+        (CloseReason::NotAllowed, 2),
+        (CloseReason::HandshakeFailed, 3),
+        (CloseReason::Gap, 4),
+        (CloseReason::TooLarge, 5),
+        (CloseReason::Expired, 6),
+        (CloseReason::Quitting, 7),
+        (CloseReason::Removed, 8),
+        (CloseReason::Unreadable, 9),
+    ];
+    for (reason, byte) in reasons {
+        assert_eq!(u8::from(reason), byte);
+        assert_eq!(CloseReason::from(byte), reason);
+    }
+    for unknown in [0, 10, 255] {
+        assert_eq!(CloseReason::from(unknown), CloseReason::Done, "{unknown}");
+    }
+
+    assert_eq!(u8::from(Purpose::Session), 1);
+    assert_eq!(u8::from(Purpose::Check), 2);
+    assert_eq!(Purpose::from(1), Purpose::Session);
+    assert_eq!(Purpose::from(2), Purpose::Check);
+    assert_eq!(Purpose::from(3), Purpose::Unknown(3));
+
+    assert_eq!(here_flags::OPENABLE, 0b01);
+    assert_eq!(here_flags::ANSWER, 0b10);
+
+    assert_eq!(Compression::None.to_byte(), 0);
+    assert_eq!(Compression::Zstd.to_byte(), 1);
+    assert_eq!(Compression::from_byte(0), Some(Compression::None));
+    assert_eq!(Compression::from_byte(1), Some(Compression::Zstd));
+    assert_eq!(Compression::from_byte(2), None);
+}
+
+#[test]
+fn frame_header_bytes() {
+    let header = FrameHeader {
+        kind: FrameKind::Data,
+        session: id(9),
+        counter: 0x0102_0304_0506_0708,
+    };
+    let mut expected = vec![1, 4];
+    expected.extend_from_slice(&[9; 16]);
+    expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(FRAME_VERSION, 1);
+    assert_eq!(FRAME_HEADER_BYTES, 26);
+    assert_eq!(header.to_bytes().as_slice(), expected.as_slice());
+
+    let frame = header.frame(b"body").unwrap();
+    expected.extend_from_slice(b"body");
+    assert_eq!(frame, expected);
+    assert_eq!(FrameHeader::parse(&frame), Ok((header, b"body".as_slice())));
+
+    let gone = FrameHeader {
+        kind: FrameKind::Gone,
+        session: NO_SESSION,
+        counter: 1_764_316_800_000,
+    };
+    let mut expected = vec![1, 6];
+    expected.extend_from_slice(&[0; 16]);
+    expected.extend_from_slice(&1_764_316_800_000u64.to_be_bytes());
+    assert_eq!(gone.frame(&[]).unwrap(), expected);
+    assert_eq!(FrameHeader::parse(&expected), Ok((gone, [].as_slice())));
+}
+
+#[test]
+fn frames_are_bounded_and_versioned() {
+    let header = FrameHeader {
+        kind: FrameKind::Data,
+        session: id(9),
+        counter: 1,
+    };
+    let largest = vec![0; MAX_FRAME_BYTES - FRAME_HEADER_BYTES];
+    let frame = header.frame(&largest).unwrap();
+    assert_eq!(frame.len(), 122_880);
+    assert!(FrameHeader::parse(&frame).is_ok());
+    assert_eq!(
+        header.frame(&[0; MAX_FRAME_BYTES - FRAME_HEADER_BYTES + 1]),
+        Err(FrameError::TooLarge)
+    );
+    let mut over = frame.clone();
+    over.push(0);
+    assert_eq!(FrameHeader::parse(&over), Err(FrameError::TooLarge));
+
+    assert_eq!(
+        FrameHeader::parse(&frame[..FRAME_HEADER_BYTES - 1]),
+        Err(FrameError::TooShort)
+    );
+    let mut newer = frame[..FRAME_HEADER_BYTES].to_vec();
+    newer[0] = 2;
+    assert_eq!(
+        FrameHeader::parse(&newer),
+        Err(FrameError::UnknownVersion(2))
+    );
+
+    let mut unknown_kind = frame[..FRAME_HEADER_BYTES].to_vec();
+    unknown_kind[1] = 42;
+    let (read, body) = FrameHeader::parse(&unknown_kind).unwrap();
+    assert_eq!(read.kind, FrameKind::Unknown(42));
+    assert!(body.is_empty());
+}
+
+#[test]
+fn data_records() {
+    let mut records = Vec::new();
+    write_record(&mut records, RecordType::Line, br#"{"a":1}"#);
+    write_record(&mut records, RecordType::Unknown(9), b"");
+    write_record(&mut records, RecordType::LastPart, &[0xff; 2]);
+    let mut expected = vec![1, 0, 0, 0, 7];
+    expected.extend_from_slice(br#"{"a":1}"#);
+    expected.extend_from_slice(&[9, 0, 0, 0, 0]);
+    expected.extend_from_slice(&[4, 0, 0, 0, 2, 0xff, 0xff]);
+    assert_eq!(records, expected);
+    assert_eq!(RECORD_HEADER_BYTES, 5);
+
+    let read: Vec<_> = read_records(&records).collect();
+    assert_eq!(
+        read,
+        vec![
+            Ok(DataRecord {
+                kind: RecordType::Line,
+                bytes: br#"{"a":1}"#,
+            }),
+            Ok(DataRecord {
+                kind: RecordType::Unknown(9),
+                bytes: &[],
+            }),
+            Ok(DataRecord {
+                kind: RecordType::LastPart,
+                bytes: &[0xff; 2],
+            }),
+        ]
+    );
+    assert_eq!(read_records(&[]).count(), 0);
+
+    let runs_past = &records[..records.len() - 1];
+    let read: Vec<_> = read_records(runs_past).collect();
+    assert_eq!(read.len(), 3);
+    assert_eq!(read[2], Err(TruncatedRecord));
+
+    let short_header = [1, 0, 0];
+    assert_eq!(
+        read_records(&short_header).collect::<Vec<_>>(),
+        vec![Err(TruncatedRecord)]
+    );
+}
+
+#[test]
+fn relay_config_refuses_a_missing_field_and_reads_a_newer_one() {
+    let mut json = serde_json::to_value(relay_config()).unwrap();
+    for field in [
+        "state",
+        "host",
+        "port",
+        "websocket_path",
+        "topic_prefix",
+        "max_publishes_per_second",
+        "max_bytes_per_second",
+        "max_frame_bytes",
+        "min_chord_version",
+    ] {
+        let mut missing = json.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(
+            serde_json::from_value::<RelayConfig>(missing).is_err(),
+            "{field} is required"
+        );
+    }
+    json["state"] = "paused".into();
+    json["region"] = "eu-north-1".into();
+    let read: RelayConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(read.state, RelayState::Unknown);
+}
+
+#[test]
+fn hostile_frames_and_records_are_refused() {
+    let feed = FrameHeader {
+        kind: FrameKind::Feed,
+        session: NO_SESSION,
+        counter: 42,
+    };
+    let mut expected = vec![1, 7];
+    expected.extend_from_slice(&[0; 16]);
+    expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 42]);
+    assert_eq!(feed.to_bytes().as_slice(), expected.as_slice());
+
+    for len in 0..FRAME_HEADER_BYTES {
+        assert_eq!(
+            FrameHeader::parse(&expected[..len]),
+            Err(FrameError::TooShort),
+            "{len}"
+        );
+    }
+    assert_eq!(
+        FrameHeader::parse(&[0; 26]),
+        Err(FrameError::UnknownVersion(0))
+    );
+
+    let huge = [1, 0xff, 0xff, 0xff, 0xff, 0, 0, 0];
+    assert_eq!(
+        read_records(&huge).collect::<Vec<_>>(),
+        vec![Err(TruncatedRecord)]
+    );
+    let mut after_error = read_records(&huge);
+    assert!(after_error.next().unwrap().is_err());
+    assert_eq!(after_error.next(), None);
+
+    let account = id(1);
+    let noncanonical = format!("{}R", &DEVICE[..21]);
+    assert!(noncanonical.parse::<Id>().is_err());
+    assert_eq!(
+        Topic::parse(&format!("chord/v1/{ACCOUNT}/all/{noncanonical}")),
+        None
+    );
+    assert_eq!(
+        Topic::parse(&format!("chord/v1/{ACCOUNT}/all/{DEVICE}")),
+        Some(Topic::All {
+            account,
+            from: id(2)
+        })
+    );
+}
