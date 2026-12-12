@@ -16,16 +16,18 @@ use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, BillingMode, GlobalSecondaryIndex, KeySchemaElement,
     KeyType, Projection, ProjectionType, ScalarAttributeType,
 };
+use chord_account_api::relay::Connections;
 use chord_account_api::storage::{Memory, Object};
-use chord_account_api::{App, Budget, Clock, Config, Storage, handle, signing, sweep};
+use chord_account_api::{App, Budget, Clock, Config, Relay, Storage, handle, signing, sweep};
 use chord_account_wire::{
     AccountKeys, AccountSettings, AnswerPairing, Asset, AssetList, BeginAsset, BeginSegment, Bytes,
     Change, Changes, CommitResult, CreateKeys, DeclinePairing, DeviceCertificate, DeviceList,
     Download, ErrorBody, ErrorCode, EvictResult, EvictTranscripts, FinishPairing, Fixed,
     HistoryList, HistoryReason, Id, Keyring, Pairing, PairingList, PairingOutcome, PairingState,
-    Platform, PutRecord, Record, RecordPage, RegisterDevice, RemovalHead, RemovalPage,
-    RemovalStatement, RemoveDevice, RotateKeys, SealedAccountKey, SealedKeyFor, SignOutEverywhere,
-    StartPairing, Transcript, TranscriptPage, UpdateDevice, Upload, Usage, WriteResult,
+    Platform, PutRecord, Record, RecordPage, RegisterDevice, RelayConfig, RelayState, RemovalHead,
+    RemovalPage, RemovalStatement, RemoveDevice, RotateKeys, SealedAccountKey, SealedKeyFor,
+    SignOutEverywhere, StartPairing, Transcript, TranscriptPage, UpdateDevice, Upload, Usage,
+    WriteResult,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -42,6 +44,8 @@ struct Account {
     app: App,
     /// The bucket the app's storage stands for.
     bucket: Memory,
+    /// The relay connections the app ended.
+    relay: Connections,
     id: Id,
     aspk: HybridKey,
 }
@@ -122,14 +126,17 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
         .expect("the META item is written");
 
     let bucket = Memory::default();
+    let relay = Connections::default();
     Some(Account {
         app: App {
             db,
             storage: Storage::Memory(bucket.clone()),
+            relay: Relay::Memory(relay.clone()),
             config,
             clock: Clock::fixed(NOW),
         },
         bucket,
+        relay,
         id,
         aspk: HybridKey::from_seeds([7; 32], [0x17; 32]),
     })
@@ -383,6 +390,16 @@ fn keyring(epoch: u32) -> Keyring {
         wrapped: Bytes::from(vec![epoch as u8; 48]),
         older: Vec::new(),
     }
+}
+
+/// The devices whose relay connections the app ended.
+fn ended(account: &Account) -> HashSet<Id> {
+    account
+        .relay
+        .ended()
+        .iter()
+        .map(|id| id.parse().expect("a device id"))
+        .collect()
 }
 
 fn device(n: u8) -> Id {
@@ -679,6 +696,7 @@ async fn a_removed_device() {
         .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
         .await;
     assert_eq!(removed.status, 204, "{}", removed.body);
+    assert_eq!(account.relay.ended(), [b.to_string()]);
 
     account
         .get(b, "/v1/account")
@@ -792,6 +810,7 @@ async fn a_pairing_through_every_state() {
         .get(joiner, "/v1/account")
         .await
         .error(401, ErrorCode::DeviceRevoked);
+    assert_eq!(account.relay.ended(), [joiner.to_string()]);
 
     // Declined before the joiner registered.
     let (joiner, pairing) = (device(5), device(105));
@@ -1058,6 +1077,7 @@ async fn a_rotation_with_a_stale_devices_version() {
         change,
         Change::Device { device_id, removed: true, .. } if *device_id == c
     )));
+    assert_eq!(account.relay.ended(), [c.to_string()]);
 }
 
 #[tokio::test]
@@ -1178,6 +1198,223 @@ async fn a_feed_page_cut_by_bytes() {
 }
 
 #[tokio::test]
+async fn a_removal_that_does_not_end_the_relay_connection() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.relay.fail(true);
+
+    let removed = account
+        .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    assert!(account.relay.ended().is_empty());
+    account
+        .get(b, "/v1/account")
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+}
+
+#[tokio::test]
+async fn every_removal_with_the_relay_failing() {
+    let Some(account) = account(&[
+        ("CHORD_RELAY_HOST", "relay.example.com"),
+        ("CHORD_RELAY_ACCOUNTS", "*"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.relay.fail(true);
+
+    // A declined pairing of a registered joiner.
+    let pairing = device(100);
+    account.start_pairing(c, pairing).await.ok::<Pairing>(201);
+    account.answer_pairing(a, pairing).await.ok::<Pairing>(200);
+    account.register(c).await;
+    let declined = account
+        .call(a, "POST", &format!("/v1/pairings/{pairing}/decline"), None)
+        .await;
+    assert_eq!(declined.status, 200, "{}", declined.body);
+    assert!(!account.registered(c).await);
+    relay(&account, c, VERSION)
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    // Signing out everywhere.
+    let signed_out = account
+        .call(a, "POST", "/v1/account/sign-out-everywhere", None)
+        .await;
+    assert_eq!(signed_out.status, 204, "{}", signed_out.body);
+    assert!(!account.registered(a).await);
+    assert!(!account.registered(b).await);
+    let mut event = account.event(b, "GET", "/v1/relay", None);
+    event["requestContext"]["authorizer"]["jwt"]["claims"]["auth_time"] =
+        json!((NOW - 1).to_string());
+    account.answer(event).await.error(401, ErrorCode::SignedOut);
+    relay(&account, b, VERSION)
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    // A reset, from a machine that signed in again in the same second and
+    // registered under the keys that stay.
+    let d = device(4);
+    account.register(d).await;
+    let reset = account.call(d, "POST", "/v1/account/reset", None).await;
+    assert_eq!(reset.status, 204, "{}", reset.body);
+    assert!(!account.registered(d).await);
+    relay(&account, d, VERSION)
+        .await
+        .error(403, ErrorCode::DeviceRequired);
+
+    // Deleting the account.
+    account.first_machine(d).await;
+    let deleted = account.call(d, "DELETE", "/v1/account", None).await;
+    assert_eq!(deleted.status, 204, "{}", deleted.body);
+    relay(&account, d, VERSION)
+        .await
+        .error(401, ErrorCode::Unauthorized);
+
+    assert!(account.relay.ended().is_empty());
+}
+
+/// `GET /v1/relay` from `device`, with `version` as its `Chord-Version`.
+async fn relay(account: &Account, device: Id, version: &str) -> Answer {
+    let mut event = account.event(device, "GET", "/v1/relay", None);
+    event["headers"]["chord-version"] = json!(version);
+    account.answer(event).await
+}
+
+#[tokio::test]
+async fn the_relay_for_a_listed_account() {
+    let listed = format!("{},{}", device(9), Id::from([0xA0; 16]));
+    let Some(account) = account(&[
+        ("CHORD_RELAY_HOST", "relay.example.com"),
+        ("CHORD_RELAY_ACCOUNTS", &listed),
+        ("CHORD_RELAY_MIN_VERSION", "1.3.0"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+
+    let config: RelayConfig = relay(&account, a, VERSION).await.ok(200);
+    assert_eq!(
+        config,
+        RelayConfig {
+            state: RelayState::On,
+            host: "relay.example.com".into(),
+            port: 443,
+            websocket_path: "/mqtt".into(),
+            authorizer: None,
+            topic_prefix: "chord/v1".into(),
+            max_publishes_per_second: 80,
+            max_bytes_per_second: 409_600,
+            max_frame_bytes: 122_880,
+            min_chord_version: "1.3.0".into(),
+        }
+    );
+    // A Chord the API takes and the relay does not.
+    let old: RelayConfig = relay(&account, a, "1.2.9").await.ok(200);
+    assert_eq!(old.state, RelayState::UpgradeRequired);
+    assert_eq!(old.host, "relay.example.com");
+
+    // The block workflow's attribute.
+    let block = |value: &str| {
+        account
+            .app
+            .db
+            .update_item()
+            .table_name(&account.app.config.table)
+            .key("pk", AttributeValue::S(account.pk()))
+            .key("sk", AttributeValue::S("META".into()))
+            .update_expression("SET relay_blocked = :v")
+            .expression_attribute_values(":v", AttributeValue::N(value.into()))
+            .send()
+    };
+    block("1").await.expect("the block is written");
+    let blocked: RelayConfig = relay(&account, a, VERSION).await.ok(200);
+    assert_eq!(blocked.state, RelayState::Blocked);
+    assert_eq!(blocked.min_chord_version, "1.3.0");
+    let blocked_and_old: RelayConfig = relay(&account, a, "1.2.9").await.ok(200);
+    assert_eq!(blocked_and_old.state, RelayState::Blocked);
+    block("0").await.expect("the block is cleared");
+    let cleared: RelayConfig = relay(&account, a, VERSION).await.ok(200);
+    assert_eq!(cleared.state, RelayState::On);
+
+    // A device that is not registered, or was removed, is told nothing.
+    relay(&account, c, VERSION)
+        .await
+        .error(403, ErrorCode::DeviceRequired);
+    let removed = account
+        .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    relay(&account, b, VERSION)
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+    // The API's own minimum comes first.
+    relay(&account, a, "0.9.0")
+        .await
+        .error(426, ErrorCode::UpgradeRequired);
+}
+
+#[tokio::test]
+async fn the_relay_off_unless_listed() {
+    let a = device(1);
+
+    // No relay is set up.
+    let Some(unset) = account(&[("CHORD_RELAY_ACCOUNTS", "*")]).await else {
+        return;
+    };
+    unset.first_machine(a).await;
+    let config: RelayConfig = relay(&unset, a, VERSION).await.ok(200);
+    assert_eq!(config.state, RelayState::Off);
+    assert_eq!(config.host, "");
+    assert_eq!(config.min_chord_version, "0.0.0");
+
+    // Set up, and listing other accounts or none.
+    for listed in [device(9).to_string(), String::new()] {
+        let Some(other) = account(&[
+            ("CHORD_RELAY_HOST", "relay.example.com"),
+            ("CHORD_RELAY_ACCOUNTS", &listed),
+            ("CHORD_RELAY_AUTHORIZER", "chord-relay"),
+        ])
+        .await
+        else {
+            return;
+        };
+        other.first_machine(a).await;
+        let config: RelayConfig = relay(&other, a, VERSION).await.ok(200);
+        assert_eq!(config.state, RelayState::Off, "listing {listed:?}");
+        assert_eq!(config.host, "relay.example.com");
+        assert_eq!(config.authorizer.as_deref(), Some("chord-relay"));
+    }
+
+    // On for every account.
+    let Some(every) = account(&[
+        ("CHORD_RELAY_HOST", "relay.example.com"),
+        ("CHORD_RELAY_ACCOUNTS", "*"),
+    ])
+    .await
+    else {
+        return;
+    };
+    every.first_machine(a).await;
+    let config: RelayConfig = relay(&every, a, VERSION).await.ok(200);
+    assert_eq!(config.state, RelayState::On);
+}
+
+#[tokio::test]
 async fn a_reset() {
     let Some(account) = account(&[]).await else {
         return;
@@ -1205,6 +1442,8 @@ async fn a_reset() {
 
     let reset = account.call(a, "POST", "/v1/account/reset", None).await;
     assert_eq!(reset.status, 204, "{}", reset.body);
+    // The resetting machine's device is removed too, and registers again.
+    assert_eq!(ended(&account), HashSet::from([a, b]));
 
     // The account is empty at once: no keys, no devices, nothing counted.
     let after: chord_account_wire::Account = account.get(a, "/v1/account").await.ok(200);
@@ -1390,6 +1629,7 @@ async fn signed_out_everywhere() {
         .call(a, "POST", "/v1/account/sign-out-everywhere", None)
         .await;
     assert_eq!(signed_out.status, 204, "{}", signed_out.body);
+    assert_eq!(ended(&account), HashSet::from([a, b]));
 
     // A sign-in before that second is refused, whatever the device.
     for device in [a, b, c] {
@@ -1466,6 +1706,7 @@ async fn a_deleted_account() {
         .call_signed_in(a, fresh, "DELETE", "/v1/account")
         .await;
     assert_eq!(deleted.status, 204, "{}", deleted.body);
+    assert_eq!(account.relay.ended(), [a.to_string()]);
 
     account
         .call_signed_in(a, fresh, "GET", "/v1/account")

@@ -231,6 +231,11 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_LIMIT_ROTATIONS_PER_HOUR` | Rotations of the account key an hour: 5. |
 | `CHORD_LIMIT_RESETS_PER_HOUR` | Resets an hour: 2. |
 | `CHORD_LIMIT_DELETIONS_PER_HOUR` | Account deletions an hour by one GitHub user: 2. |
+| `CHORD_RELAY_HOST` | `relay.<domain>`, which `GET /v1/relay` names. Unset, the relay is off for every account. |
+| `CHORD_RELAY_ACCOUNTS` | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset, none. A value that is neither also means none, and the function logs an error when it starts. |
+| `CHORD_RELAY_MIN_VERSION` | The oldest Chord version the relay accepts: `0.0.0` when unset. |
+| `CHORD_RELAY_AUTHORIZER` | The authorizer a device names when it connects. Unset when the host's default authorizer applies. |
+| `CHORD_RELAY_DATA_ENDPOINT` | The AWS account's IoT data endpoint, a host name with no scheme, which the API sends `DeleteConnection` to, signed for the function's own region, so the endpoint is the one of the region the function runs in. Unset or not a host name, no connection is ended. |
 
 The sync API's role allows:
 

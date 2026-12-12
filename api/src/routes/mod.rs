@@ -9,6 +9,7 @@ mod history;
 mod keys;
 mod pairings;
 mod records;
+mod relay;
 pub(crate) mod transcripts;
 
 use chord_account_wire::{CHORD_VERSION_HEADER, Id};
@@ -103,6 +104,7 @@ enum Endpoint {
     CommitAsset,
     GetAsset,
     DeleteAsset,
+    GetRelay,
 }
 
 impl Endpoint {
@@ -164,6 +166,7 @@ fn route(method: &str, segments: &[&str]) -> Option<Endpoint> {
         ("POST", ["assets", _, "commit"]) => CommitAsset,
         ("GET", ["assets", _]) => GetAsset,
         ("DELETE", ["assets", _]) => DeleteAsset,
+        ("GET", ["relay"]) => GetRelay,
         _ => return None,
     })
 }
@@ -259,6 +262,7 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         CommitAsset => assets::commit(&context, parse_id(path[1])?).await,
         GetAsset => assets::get(&context, parse_id(path[1])?).await,
         DeleteAsset => assets::delete(&context, parse_id(path[1])?).await,
+        GetRelay => relay::get(&context),
     }
 }
 
@@ -315,6 +319,7 @@ mod tests {
             route("GET", &["devices", "removals"]),
             Some(Endpoint::ListRemovals)
         );
+        assert_eq!(route("GET", &["relay"]), Some(Endpoint::GetRelay));
         assert_eq!(route("PUT", &["assets", "a"]), None);
         assert_eq!(route("PATCH", &["account"]), None);
         assert_eq!(route("GET", &["records", "note"]), None);
@@ -348,6 +353,7 @@ mod tests {
             Endpoint::EvictTranscripts,
             Endpoint::BeginAsset,
             Endpoint::DeleteAsset,
+            Endpoint::GetRelay,
         ] {
             assert_eq!(endpoint.needs(), Needs::Device, "{endpoint:?}");
         }

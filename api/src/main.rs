@@ -1,4 +1,4 @@
-use chord_account_api::{App, Clock, Config, Storage, handle};
+use chord_account_api::{App, Clock, Config, Relay, Storage, handle};
 use lambda_runtime::{Error, LambdaEvent, service_fn};
 use serde_json::Value;
 
@@ -31,8 +31,17 @@ async fn serve() -> Result<(), Error> {
         .init();
     let config = Config::from_env()?;
     let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+    let relay = match &config.relay.data_endpoint {
+        None => Relay::None,
+        Some(endpoint) => Relay::Iot(aws_sdk_iotdataplane::Client::from_conf(
+            aws_sdk_iotdataplane::config::Builder::from(&aws)
+                .endpoint_url(format!("https://{endpoint}"))
+                .build(),
+        )),
+    };
     let app = App {
         db: aws_sdk_dynamodb::Client::new(&aws),
+        relay,
         storage: Storage::S3 {
             client: aws_sdk_s3::Client::new(&aws),
             bucket: config.bucket.clone(),

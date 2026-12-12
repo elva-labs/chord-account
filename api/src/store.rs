@@ -356,6 +356,9 @@ pub struct Meta {
     /// The last object key the daily search for unnamed objects reached,
     /// absent when the next search starts from the first.
     pub orphans_after: Option<String>,
+    /// Whether the account is cut off from the relay, which only the
+    /// workflow that blocks an account writes.
+    pub relay_blocked: bool,
 }
 
 impl Meta {
@@ -405,6 +408,7 @@ impl Meta {
             },
             settings,
             orphans_after: item.opt_str("orphans_after")?.map(str::to_owned),
+            relay_blocked: item.opt_num("relay_blocked")? == Some(1),
         })
     }
 
