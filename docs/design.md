@@ -661,14 +661,14 @@ Ids are their 22 characters of base64url, which hold no `+`, `#` or `/`. The lon
 
 ### The authorizer
 
-The relay's authorizer is a Lambda function, made from the API's program as the sweep is, with a role of its own that may only `dynamodb:GetItem` on the account table, for keys whose `pk` begins with `ACCOUNT#`. IoT calls it at every connect and every refresh, and its event does not say which; the checks are the same for both. IoT gives it the password in base64, and it reads the token from that. It allows the connection only when:
+The relay's authorizer is a Lambda function, made from the API's program as the sweep is, with a role of its own that may only `dynamodb:GetItem` on the account table, for keys whose `pk` begins with `ACCOUNT#`, and of those items only the attributes it checks: `pk`, `sk`, `relay_blocked`, `signed_out_at` and `ttl`. IoT calls it at every connect and every refresh, and its event does not say which; the checks are the same for both. IoT gives it the password in base64, and it reads the token from that. It allows the connection only when:
 
 1. the token is an RS256 JWT that verifies against the issuer's key set, which the function reads once per instance and again for a `kid` it does not know, at most once a minute;
 2. `iss` is the issuer, `aud` is `chord-account-api`, `exp` has not passed, with no leeway, the scope holds `chord.sync`, and `sub` and `did` are ids, whichever client of the issuer the token was issued to;
 3. the client id is the token's `did`;
 4. the user name carries a Chord version, ordered as [Older and newer Chord](#older-and-newer-chord) orders versions, that is at least the relay's minimum, a value of configuration apart from the minimum Chord version for the API;
 5. strongly consistent reads of `META`, `DEVICE#<did>` and `REVOKED#<did>`, so that a removal that has committed is seen at once, find the account, find `auth_time` not before `signed_out_at`, find no `REVOKED` item whose `ttl` has not passed, and find the device registered, as the API's own checks do (see [Checking a token](#checking-a-token));
-6. the relay is on for the account: `relay_blocked` in `META` is not 1, and configuration has the relay on for every account or lists this one.
+6. the relay is on for the account: `relay_blocked` in `META` is absent or 0, and configuration has the relay on for every account or lists this one.
 
 Allowed, it answers:
 
@@ -896,7 +896,7 @@ where `version` is the highest version of the record the machine has read from t
 
 The broker enforces its own limits per connection: 100 publishes a second, 512 KB a second, a message of 128 KB, one connect a second per client id, and 100 unacknowledged QoS 1 messages each way. Nothing bounds an account as a whole, and the relay is free: there is no per-account cap. What stands against an account that costs too much:
 
-- **`relay_blocked`** in an account's `META`, which the authorizer reads at every connect and refresh. It is set and cleared by a workflow started by hand, which takes an account id, writes the attribute and calls `DeleteConnection` for each of the account's registered devices, so one account is cut off at once without a deploy. While it is set, `GET /v1/relay` answers `blocked`.
+- **`relay_blocked`** in an account's `META`, which the authorizer reads at every connect and refresh. A value other than an absent attribute, 0 or 1 is logged as malformed and counts as a block, for the authorizer and for `GET /v1/relay` alike, so a bad write fails closed on the relay and leaves the account's other requests alone. It is set and cleared by a workflow started by hand, which takes an account id, writes the attribute and calls `DeleteConnection` for each of the account's registered devices, so one account is cut off at once without a deploy. While it is set, `GET /v1/relay` answers `blocked`.
 - **A budget** in AWS Budgets on the AWS account's IoT Core cost, a monthly amount set in configuration, which notifies the operators when the actual cost passes 80% of it and when the forecast passes all of it.
 - **CloudWatch alarms** on IoT's `PublishIn.Success`, `PublishOut.Success` and `Connect.Success`, each at half of its AWS account quota, which in eu-north-1 is 2,000 publishes in, 2,000 out and 100 connects a second. A quota is raised when an alarm fires twice in a week, or before a launch is announced, since a raise takes days.
 
@@ -1165,7 +1165,7 @@ The four items both functions read are fixed attribute by attribute, since each 
 | `devices` | N | registered devices | the API |
 | `removals` | N | the removal log's last `seq`, 0 when the log is empty or the attribute absent | the API |
 | `removals_head` | B | the SHA-256 of the last statement's signed bytes, absent when the log is empty | the API |
-| `relay_blocked` | N | 1 when the account is cut off from the relay, absent otherwise | the block workflow |
+| `relay_blocked` | N | 1 when the account is cut off from the relay, absent otherwise; any other value also counts as a block | the block workflow |
 | `settings` | M | the account's settings, such as `transcript_retention_days` N | the API |
 | `orphans_after` | S | the last object key the daily search for unnamed objects reached, absent when the next search starts from the first | the API |
 | `sweep_pk` | S | `SWEEP` | the issuer, once |
@@ -1233,8 +1233,8 @@ Public access is blocked, encryption is SSE-S3, requests without TLS are refused
 
 The CDK app, in C#, has two stacks.
 
-- **The edge stack**, in us-east-1: the certificate for `<domain>` and the web ACL, which keeps no log, samples no request and answers a caller past one of its [limits](#limits) with 429.
-- **The main stack**, in eu-north-1: the account table and the issuer's tables, the bucket, the KMS signing key, the KMS key that wraps the Data Protection key ring, the secrets (the GitHub hash key, 32 random letters and digits whose ASCII bytes are the key, generated once and retained, the GitHub App credentials, and the origin secret), the issuer's and the API's functions and their HTTP APIs, the sweep's function and its hourly schedule, the pages bucket and its content, the CloudFront distribution, the Route 53 records, and the relay: the authorizer's function, the IoT authorizer that calls it with token signing off, the permission for IoT to invoke it, a certificate for `relay.<domain>` in eu-north-1, the IoT domain configuration with the authorizer as its default, overriding turned off and the TLS 1.3 security policy, its Route 53 record, the CloudWatch alarms and the budget.
+- **The edge stack**, in us-east-1: the certificate for `<domain>`, the web ACL, which keeps no log, samples no request and answers a caller past one of its [limits](#limits) with 429, and the relay's budget, since AWS Budgets is not in eu-north-1, with an SNS topic for its notifications.
+- **The main stack**, in eu-north-1: the account table and the issuer's tables, the bucket, the KMS signing key, the KMS key that wraps the Data Protection key ring, the secrets (the GitHub hash key, 32 random letters and digits whose ASCII bytes are the key, generated once and retained, the GitHub App credentials, and the origin secret), the issuer's and the API's functions and their HTTP APIs, the sweep's function and its hourly schedule, the pages bucket and its content, the CloudFront distribution, the Route 53 records, and the relay: the authorizer's function, the IoT authorizer that calls it with token signing off, the permission for IoT to invoke it, a certificate for `relay.<domain>` in eu-north-1, the IoT domain configuration with the authorizer as its default, overriding turned off and the TLS 1.3 security policy, its Route 53 record, which points at the AWS account's IoT data endpoint, the CloudWatch alarms and an SNS topic for them, and the role the block workflow runs as, which GitHub's OIDC provider lets only the stage's environment of this repository assume and which may only write `relay_blocked` in `META`, query the keys under an `ACCOUNT#` partition and call `DeleteConnection`. A stage other than production also has the relay probe's role, which may sign with the stage's signing key and write the probe's own two accounts.
 
 On the pages path alone, CloudFront functions serve `/` from `index.html` and a path such as `/sign-in` from `sign-in.html`, and answer a path with no file with `404.html` and the status 404. The error answers of the issuer and the API pass through unchanged. The pages are sent with a content security policy that allows no script and nothing from another origin. Its `form-action` names the account's own origin, `https://github.com` and `http://127.0.0.1:*`, because a browser may apply it to every redirect that follows a form post, and signing in redirects to GitHub and to Chord's loopback. The icon has a policy of its own, which allows its inline style.
 

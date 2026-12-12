@@ -38,6 +38,7 @@ issuer-tests/  its tests
 infra/         the CDK app that deploys everything (C#)
 pages/         the static pages the browser sees during sign-in, and the legal pages
 build/         scripts CI runs to build the functions
+ops/           scripts the operations workflows run: blocking an account from the relay, and the relay probe
 docs/          the design and the deploy notes
 ```
 

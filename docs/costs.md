@@ -249,7 +249,7 @@ The relay has no cap per account. Chord keeps a connection to 409,600 bytes a se
 
 ### Fixed
 
-Three CloudWatch alarms on IoT's publish and connect rates are $0.10 each, $0.30 a month, from when the relay is deployed; the fixed totals above do not include them. The budget in AWS Budgets has no actions and costs nothing. The IoT domain configuration's price was not looked up.
+Three CloudWatch alarms on IoT's publish and connect rates are $0.10 each, $0.30 a month, from when the relay is deployed, whether or not it is on for any account; the fixed totals above do not include them. The budget in AWS Budgets has no actions and costs nothing, and the SNS topics cost nothing at the volume of alarms. An idle authorizer and a certificate from ACM cost nothing. The IoT domain configuration's price was not looked up.
 
 ## Free tier
 
