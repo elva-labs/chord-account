@@ -137,6 +137,14 @@ impl Request {
             .map_err(|error| ApiError::bad_request(format!("The body is not valid: {error}")))
     }
 
+    /// The body as JSON, or the type's default when the request has none.
+    pub fn json_or_default<T: DeserializeOwned + Default>(&self) -> Result<T> {
+        if self.body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(T::default());
+        }
+        self.json()
+    }
+
     pub fn query(&self, name: &str) -> Option<&str> {
         self.query
             .get(name)

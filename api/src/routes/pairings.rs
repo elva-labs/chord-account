@@ -2,7 +2,8 @@
 //! the new machine reports how it ended.
 
 use chord_account_wire::{
-    AnswerPairing, FinishPairing, Id, PairingList, PairingOutcome, PairingState, StartPairing,
+    AnswerPairing, DeclinePairing, FinishPairing, Id, PairingList, PairingOutcome, PairingState,
+    StartPairing,
 };
 
 use super::{Context, SPAKE_BYTES, VERSION_BYTES, check_size};
@@ -10,7 +11,10 @@ use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
 use crate::rate;
-use crate::store::{self, Attrs, DAY, Expr, PAIRING_OPEN, Range, StoredPairing};
+use crate::removals;
+use crate::store::{
+    self, Attrs, DAY, Expr, Meta, PAIRING_OPEN, Range, StoredDevice, StoredPairing,
+};
 
 pub async fn start(ctx: &Context<'_>) -> Result<Response> {
     let request: StartPairing = ctx.request.json()?;
@@ -114,7 +118,7 @@ pub async fn answer(ctx: &Context<'_>, id: Id) -> Result<Response> {
     check_size("The message", request.msg_b.0.len(), SPAKE_BYTES)?;
     let account = ctx.account();
     let approver = ctx.caller.device_id();
-    let moved = move_pairing(ctx, id, &[PairingState::Pending], async |pairing| {
+    let moved = move_pairing(ctx, id, &[PairingState::Pending], async |pairing, _| {
         pairing.msg_b = Some(request.msg_b.clone());
         pairing.enc = Some(request.enc);
         pairing.sealed = Some(request.sealed);
@@ -130,13 +134,26 @@ pub async fn answer(ctx: &Context<'_>, id: Id) -> Result<Response> {
 
 /// "Not me": ends the pairing and marks the joining device removed, whether
 /// it has registered or not.
+/// Declines a pairing and marks its joining device removed. A removal
+/// statement in the body, which must remove the joining device, joins the
+/// removal log in the same write.
 pub async fn decline(ctx: &Context<'_>, id: Id) -> Result<Response> {
+    let request: DeclinePairing = ctx.request.json_or_default()?;
+    let statements = Vec::from_iter(request.removal);
     let account = ctx.account();
     let caller = ctx.caller.device_id();
     let now = ctx.now();
     let open = [PairingState::Pending, PairingState::Answered];
     let pk = store::pk(&account);
-    let moved = move_pairing(ctx, id, &open, async |pairing| {
+    let moved = move_pairing(ctx, id, &open, async |pairing, meta| {
+        if statements
+            .iter()
+            .any(|statement| statement.removed != pairing.joiner)
+        {
+            return Err(ApiError::bad_request(
+                "The removal is of another device than the pairing's.",
+            ));
+        }
         let joiner = store::key(&pk, store::device_sk(&pairing.joiner));
         let registered = store::get(ctx.app, joiner.clone()).await?.is_some();
         pairing.state = PairingState::Declined;
@@ -162,6 +179,22 @@ pub async fn decline(ctx: &Context<'_>, id: Id) -> Result<Response> {
                 removed: true,
             });
         }
+        if !statements.is_empty() {
+            let by = store::get(ctx.app, store::key(&pk, store::device_sk(&caller)))
+                .await?
+                .ok_or_else(feed::device_removed)?;
+            let by = StoredDevice::from_item(&by)?;
+            let head = removals::check(&account, &meta.removals, &statements, &by)?;
+            removals::add(
+                &mut write,
+                ctx.app,
+                &account,
+                meta.generation,
+                &statements,
+                &by,
+                &head,
+            )?;
+        }
         Ok(write)
     })
     .await?;
@@ -183,7 +216,7 @@ pub async fn finish(ctx: &Context<'_>, id: Id) -> Result<Response> {
         return Err(ApiError::device_required());
     }
     let now = ctx.now();
-    let moved = move_pairing(ctx, id, &[PairingState::Answered], async |pairing| {
+    let moved = move_pairing(ctx, id, &[PairingState::Answered], async |pairing, _| {
         if pairing.joiner != caller {
             return Err(ApiError::pairing_closed());
         }
@@ -206,7 +239,7 @@ async fn move_pairing(
     ctx: &Context<'_>,
     id: Id,
     from: &[PairingState],
-    mut change: impl AsyncFnMut(&mut StoredPairing) -> Result<Write<()>>,
+    mut change: impl AsyncFnMut(&mut StoredPairing, &Meta) -> Result<Write<()>>,
 ) -> Result<StoredPairing> {
     let account = ctx.account();
     let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
@@ -218,7 +251,7 @@ async fn move_pairing(
         if !from.contains(&prior) || pairing.state_at(now) == PairingState::Expired {
             return Err(ApiError::pairing_closed());
         }
-        let mut write = change(&mut pairing).await?;
+        let mut write = change(&mut pairing, meta).await?;
         let mut expr = Expr::default();
         let state = expr.name("state");
         let prior_value = expr.value(store::s(store::state_name(prior)));

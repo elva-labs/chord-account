@@ -2,14 +2,23 @@
 
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::ReturnValue;
-use chord_account_wire::{DeviceList, ErrorCode, Id, RegisterDevice, UpdateDevice};
+use chord_account_wire::{
+    DeviceList, ErrorCode, Id, RegisterDevice, RemovalPage, RemoveDevice, UpdateDevice,
+};
 
 use super::keys::{check_registration, device_limit};
 use super::{Context, LABEL_BYTES, VERSION_BYTES, check_size};
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
-use crate::store::{self, Expr, StoredDevice};
+use crate::removals;
+use crate::store::{self, Attrs, Expr, Range, StoredDevice};
+
+/// The most statements in a page of the removal log.
+const REMOVAL_PAGE: usize = 100;
+/// A statement's weight in a page, roughly: its signature and its removing
+/// device's certificate in JSON.
+const REMOVAL_BYTES: usize = 14 << 10;
 
 pub async fn list(ctx: &Context<'_>) -> Result<Response> {
     let account = ctx.account();
@@ -21,6 +30,57 @@ pub async fn list(ctx: &Context<'_>) -> Result<Response> {
             .map(|device| device.to_wire(account, device.id == caller))
             .collect(),
         version: ctx.caller.meta.devices_version,
+        removals: ctx.caller.meta.removals,
+    })
+}
+
+/// The removal log after `after`, in order, each statement with its
+/// removing device's certificate.
+pub async fn list_removals(ctx: &Context<'_>) -> Result<Response> {
+    let after = match ctx.request.query_number("after")? {
+        None => 0,
+        Some(after) => u32::try_from(after)
+            .map_err(|_| ApiError::bad_request("The removal log is not that long."))?,
+    };
+    let limit = match ctx.request.query_number("limit")? {
+        None => REMOVAL_PAGE,
+        Some(0) => return Err(ApiError::bad_request("The limit is at least 1.")),
+        Some(limit) => usize::try_from(limit)
+            .unwrap_or(REMOVAL_PAGE)
+            .min(REMOVAL_PAGE),
+    };
+    let account = ctx.account();
+    let generation = ctx.caller.meta.generation;
+    let after_sk = (after > 0).then(|| store::removal_sk(after));
+    let page = store::collect(
+        ctx.app,
+        &store::pk(&account),
+        &Range::Prefix("REMOVAL#".to_owned()),
+        after_sk.as_deref(),
+        limit,
+        super::records::PAGE_BYTES,
+        |item| {
+            if !item.live(generation)? {
+                return Ok(None);
+            }
+            Ok(Some((
+                store::removal_from_item(account, item)?,
+                REMOVAL_BYTES,
+            )))
+        },
+    )
+    .await?;
+    let next = match (&page.last_sk, page.more) {
+        (Some(last), true) => Some(
+            last.strip_prefix("REMOVAL#")
+                .and_then(|seq| seq.parse().ok())
+                .ok_or_else(|| ApiError::internal("a REMOVAL item's key is malformed"))?,
+        ),
+        _ => None,
+    };
+    Response::ok(&RemovalPage {
+        removals: page.values,
+        next,
     })
 }
 
@@ -138,23 +198,42 @@ pub async fn update_me(ctx: &Context<'_>) -> Result<Response> {
     }
 }
 
-/// Removes a device and marks it removed, so its tokens stop working.
+/// Removes a device and marks it removed, so its tokens stop working. A
+/// removal statement in the body joins the removal log in the same write.
 pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
+    let request: RemoveDevice = ctx.request.json_or_default()?;
     let account = ctx.account();
     let caller = ctx.caller.device_id();
-    feed::write(ctx.app, &account, &ctx.caller.meta, async |_| {
-        let key = store::key(store::pk(&account), store::device_sk(&device));
-        if store::get(ctx.app, key.clone()).await?.is_none() {
+    let statements = Vec::from_iter(request.removal);
+    if statements
+        .iter()
+        .any(|statement| statement.removed != device)
+    {
+        return Err(ApiError::bad_request(
+            "The removal is of another device than the one removed.",
+        ));
+    }
+    feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
+        let pk = store::pk(&account);
+        let key = store::key(&pk, store::device_sk(&device));
+        let Some(removed) = store::get(ctx.app, key.clone()).await? else {
             return Err(if device == caller {
                 feed::device_removed()
             } else {
                 ApiError::not_found("There is no such device.")
             });
-        }
+        };
         let mut write = Write::new(());
-        if device != caller {
+        let by = if device == caller {
+            Some(removed)
+        } else {
             write.needs_device(ctx.app, &account, &caller)?;
-        }
+            if statements.is_empty() {
+                None
+            } else {
+                store::get(ctx.app, store::key(&pk, store::device_sk(&caller))).await?
+            }
+        };
         write.items.push(feed::delete_existing(ctx.app, key)?);
         write.items.push(feed::put(
             ctx.app,
@@ -167,6 +246,19 @@ pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
             id: device,
             removed: true,
         });
+        if !statements.is_empty() {
+            let by = StoredDevice::from_item(&by.ok_or_else(feed::device_removed)?)?;
+            let head = removals::check(&account, &meta.removals, &statements, &by)?;
+            removals::add(
+                &mut write,
+                ctx.app,
+                &account,
+                meta.generation,
+                &statements,
+                &by,
+                &head,
+            )?;
+        }
         Ok(write)
     })
     .await?;

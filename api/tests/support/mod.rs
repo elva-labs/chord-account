@@ -5,10 +5,12 @@
 #![allow(dead_code)]
 
 use chord_account_wire::{
-    DeviceCertificate, ExchangeKey, Fixed, HybridSignature, Id, RotationStatement, SigningPublicKey,
+    DeviceCertificate, ExchangeKey, Fixed, HybridSignature, Id, RemovalStatement,
+    RotationStatement, SigningPublicKey,
 };
 use ed25519_dalek::Signer;
 use ml_dsa::{ExpandedSigningKey, MlDsa65};
+use sha2::Digest;
 use x_wing::{Decapsulator, KeyExport};
 
 /// A hybrid signing key: the ASK, or the signing half of a DSK.
@@ -124,6 +126,38 @@ pub fn statement(
     };
     statement.signature = old.sign(&statement.signing_bytes(), rnd);
     statement
+}
+
+/// A removal statement at `seq` after the statement whose SHA-256 is
+/// `previous`, signed by the removing device's DSK `dsk` with `rnd`.
+#[allow(clippy::too_many_arguments)]
+pub fn removal(
+    dsk: &HybridKey,
+    account: Id,
+    seq: u32,
+    previous: [u8; 32],
+    removed: Id,
+    by: Id,
+    created: u64,
+    rnd: [u8; 32],
+) -> RemovalStatement {
+    let mut statement = RemovalStatement {
+        seq,
+        previous: Fixed::from(previous),
+        removed,
+        by,
+        created,
+        signature: unsigned(),
+        by_certificate: None,
+    };
+    statement.signature = dsk.sign(&statement.signing_bytes(&account), rnd);
+    statement
+}
+
+/// The SHA-256 of the statement's signed bytes, which the next statement
+/// names as `previous`.
+pub fn removal_hash(account: Id, statement: &RemovalStatement) -> [u8; 32] {
+    sha2::Sha256::digest(statement.signing_bytes(&account)).into()
 }
 
 fn unsigned() -> HybridSignature {

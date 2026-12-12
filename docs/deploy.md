@@ -224,7 +224,7 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_LIMIT_ASSETS` | Assets an account may hold: 32. |
 | `CHORD_LIMIT_ASSET_BYTES` | An asset, in bytes: 8388608. |
 | `CHORD_LIMIT_TOTAL_ASSET_BYTES` | All assets, in bytes: 268435456. |
-| `CHORD_LIMIT_DEVICES` | Registered devices: 20. At most 32. |
+| `CHORD_LIMIT_DEVICES` | Registered devices: 20. At most 24. |
 | `CHORD_LIMIT_WRITES_PER_HOUR` | Record writes and deletes an hour: 1200. |
 | `CHORD_LIMIT_SEGMENTS_PER_HOUR` | Segments begun an hour: 240. |
 | `CHORD_LIMIT_PAIRINGS_PER_HOUR` | Pairings started an hour: 5. |

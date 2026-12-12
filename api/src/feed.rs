@@ -99,6 +99,7 @@ impl FeedChange {
 pub struct MetaUpdate {
     pub set: Vec<(&'static str, AttributeValue)>,
     pub add: Vec<(&'static str, i64)>,
+    pub remove: Vec<&'static str>,
     /// Counters that must be at most the given value before the write. One
     /// that is over makes the write a race, so it is built again from
     /// `META` as it is.
@@ -119,6 +120,12 @@ impl MetaUpdate {
         self
     }
 
+    /// Removes an attribute.
+    pub fn remove(mut self, name: &'static str) -> Self {
+        self.remove.push(name);
+        self
+    }
+
     /// Makes the write depend on the counter being at most `max`.
     pub fn within(mut self, name: &'static str, max: i64) -> Self {
         self.within.push((name, max));
@@ -127,7 +134,10 @@ impl MetaUpdate {
 
     /// Whether the update neither changes nor checks a counter.
     fn is_empty(&self) -> bool {
-        self.set.is_empty() && self.add.is_empty() && self.within.is_empty()
+        self.set.is_empty()
+            && self.add.is_empty()
+            && self.remove.is_empty()
+            && self.within.is_empty()
     }
 }
 
@@ -387,6 +397,14 @@ fn meta_update(
             })
             .collect::<Vec<_>>();
         expression.push_str(&format!(" ADD {}", adds.join(", ")));
+    }
+    if !update.remove.is_empty() {
+        let removes = update
+            .remove
+            .iter()
+            .map(|name| expr.name(name))
+            .collect::<Vec<_>>();
+        expression.push_str(&format!(" REMOVE {}", removes.join(", ")));
     }
     let current = expr.value(store::n(feed));
     let mut condition = if feed == 0 {

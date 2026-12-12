@@ -26,6 +26,7 @@ lambda_runtime = "1.5.0"
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11.3"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter"] }

@@ -13,6 +13,7 @@ pub mod version;
 mod auth;
 mod feed;
 mod rate;
+mod removals;
 mod routes;
 mod store;
 mod sweep;

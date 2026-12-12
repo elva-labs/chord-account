@@ -20,11 +20,12 @@ use chord_account_api::storage::{Memory, Object};
 use chord_account_api::{App, Budget, Clock, Config, Storage, handle, signing, sweep};
 use chord_account_wire::{
     AccountKeys, AccountSettings, AnswerPairing, Asset, AssetList, BeginAsset, BeginSegment, Bytes,
-    Change, Changes, CommitResult, CreateKeys, DeviceCertificate, DeviceList, Download, ErrorBody,
-    ErrorCode, EvictResult, EvictTranscripts, FinishPairing, Fixed, HistoryList, HistoryReason, Id,
-    Keyring, Pairing, PairingList, PairingOutcome, PairingState, Platform, PutRecord, Record,
-    RecordPage, RegisterDevice, RotateKeys, SealedAccountKey, SealedKeyFor, StartPairing,
-    Transcript, TranscriptPage, UpdateDevice, Upload, Usage, WriteResult,
+    Change, Changes, CommitResult, CreateKeys, DeclinePairing, DeviceCertificate, DeviceList,
+    Download, ErrorBody, ErrorCode, EvictResult, EvictTranscripts, FinishPairing, Fixed,
+    HistoryList, HistoryReason, Id, Keyring, Pairing, PairingList, PairingOutcome, PairingState,
+    Platform, PutRecord, Record, RecordPage, RegisterDevice, RemovalHead, RemovalPage,
+    RemovalStatement, RemoveDevice, RotateKeys, SealedAccountKey, SealedKeyFor, SignOutEverywhere,
+    StartPairing, Transcript, TranscriptPage, UpdateDevice, Upload, Usage, WriteResult,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -3407,4 +3408,422 @@ async fn two_sweeps_at_once() {
     assert_eq!(account.sort_keys("REC#").await.len(), 0);
     assert_eq!(account.bucket.keys(), [second_key]);
     account.assert_named().await;
+}
+
+/// The DSK of `device`, from the seeds its certificate's keys come from.
+fn dsk(device: Id) -> HybridKey {
+    HybridKey::from_seeds(device_seed(device, 1), device_seed(device, 2))
+}
+
+/// The head of a log whose last statement is `statement`.
+fn head_after(account: &Account, statement: &RemovalStatement) -> RemovalHead {
+    RemovalHead {
+        seq: statement.seq,
+        hash: Fixed::from(support::removal_hash(account.id, statement)),
+    }
+}
+
+impl Account {
+    /// A removal of `removed` by `by`, signed with `signer`'s DSK, after
+    /// `head`.
+    fn removal_signed_by(
+        &self,
+        signer: Id,
+        by: Id,
+        removed: Id,
+        head: &RemovalHead,
+    ) -> RemovalStatement {
+        support::removal(
+            &dsk(signer),
+            self.id,
+            head.seq + 1,
+            *head.hash.as_bytes(),
+            removed,
+            by,
+            self.app.clock.now(),
+            device_seed(removed, 5),
+        )
+    }
+
+    /// A removal of `removed` by `by`, as Chord signs one after `head`.
+    fn removal(&self, by: Id, removed: Id, head: &RemovalHead) -> RemovalStatement {
+        self.removal_signed_by(by, by, removed, head)
+    }
+
+    /// The removal log's head as `device` reads it with the device list.
+    async fn head(&self, device: Id) -> RemovalHead {
+        let devices: DeviceList = self.get(device, "/v1/devices").await.ok(200);
+        devices.removals
+    }
+
+    async fn remove_device(&self, by: Id, removed: Id, removal: RemovalStatement) -> Answer {
+        let path = if by == removed {
+            "/v1/devices/me".to_owned()
+        } else {
+            format!("/v1/devices/{removed}")
+        };
+        let request = RemoveDevice {
+            removal: Some(removal),
+        };
+        self.send(by, "DELETE", &path, request).await
+    }
+
+    async fn removals(&self, device: Id, query: &str) -> RemovalPage {
+        self.get(device, &format!("/v1/devices/removals{query}"))
+            .await
+            .ok(200)
+    }
+
+    async fn registered(&self, device: Id) -> bool {
+        self.item(&self.pk(), &format!("DEVICE#{device}"))
+            .await
+            .is_some()
+    }
+}
+
+#[tokio::test]
+async fn signed_removals() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c, d, e) = (device(1), device(2), device(3), device(4), device(5));
+    account.first_machine(a).await;
+    for device in [b, c, d] {
+        account.register(device).await;
+    }
+    assert_eq!(account.head(a).await, RemovalHead::EMPTY);
+    assert_eq!(account.removals(a, "").await, RemovalPage::default());
+
+    let first = account.removal(a, b, &RemovalHead::EMPTY);
+    let removed = account.remove_device(a, b, first.clone()).await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    assert_eq!(account.head(a).await, head_after(&account, &first));
+    account
+        .get(b, "/v1/account")
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    // The log carries the removing device's certificate, so the statement
+    // verifies after that device is gone.
+    let page = account.removals(c, "").await;
+    assert_eq!(page.next, None);
+    let [listed] = &page.removals[..] else {
+        panic!("one statement: {page:?}");
+    };
+    let certificate = listed.by_certificate.clone().expect("its certificate");
+    assert_eq!(certificate, account.certificate(&account.aspk, a));
+    assert_eq!(
+        &RemovalStatement {
+            by_certificate: None,
+            ..listed.clone()
+        },
+        &first
+    );
+    assert!(signing::removal_verifies(
+        listed,
+        &account.id,
+        &certificate.dsk
+    ));
+
+    // A statement signed after a head the log has moved past is refused, and
+    // nothing is removed.
+    account
+        .remove_device(c, d, account.removal(c, d, &RemovalHead::EMPTY))
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+    assert!(account.registered(d).await);
+    assert_eq!(account.head(c).await, head_after(&account, &first));
+
+    let second = account.removal(c, d, &head_after(&account, &first));
+    let removed = account.remove_device(c, d, second.clone()).await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    let third = account.removal(c, c, &head_after(&account, &second));
+    let removed = account.remove_device(c, c, third.clone()).await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    assert!(!account.registered(c).await);
+
+    // A Chord that sends no statement removes a device all the same and adds
+    // nothing to the log.
+    account.register(e).await;
+    let removed = account
+        .call(a, "DELETE", &format!("/v1/devices/{e}"), None)
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    assert!(!account.registered(e).await);
+    assert_eq!(account.head(a).await, head_after(&account, &third));
+
+    let page = account.removals(a, "?limit=2").await;
+    assert_eq!(page.next, Some(2));
+    assert_eq!(
+        page.removals.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(
+        page.removals[1].by_certificate.as_ref().unwrap().device_id,
+        c
+    );
+    let page = account.removals(a, "?after=2&limit=2").await;
+    assert_eq!(page.next, None);
+    assert_eq!(page.removals.len(), 1);
+    assert_eq!(page.removals[0].removed, c);
+    assert_eq!(
+        page.removals[0].previous,
+        head_after(&account, &second).hash
+    );
+    assert_eq!(
+        account.removals(a, "?after=3").await,
+        RemovalPage::default()
+    );
+    account
+        .get(a, "/v1/devices/removals?limit=0")
+        .await
+        .error(400, ErrorCode::BadRequest);
+}
+
+#[tokio::test]
+async fn removals_the_api_refuses() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.register(c).await;
+    let empty = RemovalHead::EMPTY;
+
+    // Made by another device than the one that sends it.
+    account
+        .remove_device(a, c, account.removal(b, c, &empty))
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // Of another device than the one removed.
+    account
+        .remove_device(a, b, account.removal(a, c, &empty))
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // Naming the sender but signed with another device's key.
+    account
+        .remove_device(a, b, account.removal_signed_by(c, a, b, &empty))
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // With a half of its signature broken.
+    let mut broken = account.removal(a, b, &empty);
+    broken.signature.ml_dsa_65.0[0] ^= 1;
+    account
+        .remove_device(a, b, broken)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // Not continuing the log: a first statement that names a previous one,
+    // and one past the head.
+    let mut previous = account.removal(a, b, &empty);
+    previous.previous = Fixed::from([1; 32]);
+    previous.signature = dsk(a).sign(&previous.signing_bytes(&account.id), [9; 32]);
+    account
+        .remove_device(a, b, previous)
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+    let ahead = RemovalHead {
+        seq: 1,
+        hash: Fixed::from([0; 32]),
+    };
+    account
+        .remove_device(a, b, account.removal(a, b, &ahead))
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+
+    for device in [a, b, c] {
+        assert!(account.registered(device).await);
+    }
+    assert_eq!(account.head(a).await, empty);
+    assert!(account.sort_keys("REMOVAL#").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_declined_pairing_with_its_removal() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, joiner, other) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    let (pairing, second) = (device(100), device(101));
+    account
+        .start_pairing(joiner, pairing)
+        .await
+        .ok::<Pairing>(201);
+    account
+        .start_pairing(other, second)
+        .await
+        .ok::<Pairing>(201);
+
+    // A statement removing another device than the joining one is refused,
+    // and the pairing stays as it was.
+    let wrong = DeclinePairing {
+        removal: Some(account.removal(a, other, &RemovalHead::EMPTY)),
+    };
+    account
+        .send(a, "POST", &format!("/v1/pairings/{pairing}/decline"), wrong)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    let read: Pairing = account
+        .get(joiner, &format!("/v1/pairings/{pairing}"))
+        .await
+        .ok(200);
+    assert_eq!(read.state, PairingState::Pending);
+
+    let removal = account.removal(a, joiner, &RemovalHead::EMPTY);
+    let declined: Pairing = account
+        .send(
+            a,
+            "POST",
+            &format!("/v1/pairings/{pairing}/decline"),
+            DeclinePairing {
+                removal: Some(removal.clone()),
+            },
+        )
+        .await
+        .ok(200);
+    assert_eq!(declined.state, PairingState::Declined);
+    assert_eq!(account.head(a).await, head_after(&account, &removal));
+    let page = account.removals(a, "").await;
+    assert_eq!(page.removals.len(), 1);
+    assert_eq!(page.removals[0].removed, joiner);
+    account
+        .get(joiner, &format!("/v1/pairings/{pairing}"))
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    // A decline without a statement adds nothing.
+    let declined: Pairing = account
+        .call(a, "POST", &format!("/v1/pairings/{second}/decline"), None)
+        .await
+        .ok(200);
+    assert_eq!(declined.state, PairingState::Declined);
+    assert_eq!(account.head(a).await, head_after(&account, &removal));
+}
+
+#[tokio::test]
+async fn signed_out_everywhere_with_removals() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.register(c).await;
+    let chain = |devices: &[Id]| {
+        let mut head = RemovalHead::EMPTY;
+        let mut statements = Vec::new();
+        for device in devices {
+            let statement = account.removal(a, *device, &head);
+            head = head_after(&account, &statement);
+            statements.push(statement);
+        }
+        SignOutEverywhere {
+            removals: statements,
+        }
+    };
+    let path = "/v1/account/sign-out-everywhere";
+
+    // One device left out: a device registered since the list was read.
+    account
+        .send(a, "POST", path, chain(&[b, a]))
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+    account
+        .send(a, "POST", path, chain(&[b, b, a]))
+        .await
+        .error(400, ErrorCode::BadRequest);
+    let mut unchained = chain(&[b, c, a]);
+    unchained.removals[2] = account.removal(a, a, &RemovalHead::EMPTY);
+    unchained.removals[2].seq = 3;
+    unchained.removals[2].signature =
+        dsk(a).sign(&unchained.removals[2].signing_bytes(&account.id), [9; 32]);
+    account
+        .send(a, "POST", path, unchained)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    for device in [a, b, c] {
+        assert!(account.registered(device).await);
+    }
+
+    let all = chain(&[b, c, a]);
+    let signed_out = account.send(a, "POST", path, all.clone()).await;
+    assert_eq!(signed_out.status, 204, "{}", signed_out.body);
+    for device in [a, b, c] {
+        assert!(!account.registered(device).await);
+    }
+    let meta = account.item(&account.pk(), "META").await.unwrap();
+    assert_eq!(number(&meta, "removals"), Some(3));
+    assert_eq!(
+        meta.get("removals_head")
+            .and_then(|value| value.as_b().ok())
+            .unwrap()
+            .as_ref(),
+        head_after(&account, &all.removals[2]).hash.as_bytes()
+    );
+    assert_eq!(account.sort_keys("REMOVAL#").await.len(), 3);
+}
+
+#[tokio::test]
+async fn signed_out_everywhere_at_the_device_limit_with_removals() {
+    let Some(account) = account(&[("CHORD_LIMIT_DEVICES", "24")]).await else {
+        return;
+    };
+    let devices: Vec<Id> = (1..=24).map(device).collect();
+    account.first_machine(devices[0]).await;
+    for device in &devices[1..] {
+        account.register(*device).await;
+    }
+    let mut head = RemovalHead::EMPTY;
+    let mut removals = Vec::new();
+    for device in &devices {
+        let statement = account.removal(devices[0], *device, &head);
+        head = head_after(&account, &statement);
+        removals.push(statement);
+    }
+    let signed_out = account
+        .send(
+            devices[0],
+            "POST",
+            "/v1/account/sign-out-everywhere",
+            SignOutEverywhere { removals },
+        )
+        .await;
+    assert_eq!(signed_out.status, 204, "{}", signed_out.body);
+    assert_eq!(account.sort_keys("REMOVAL#").await.len(), 24);
+    assert!(account.sort_keys("DEVICE#").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_reset_empties_the_removal_log() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+    let removed = account
+        .remove_device(a, b, account.removal(a, b, &RemovalHead::EMPTY))
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+
+    let reset = account.call(a, "POST", "/v1/account/reset", None).await;
+    assert_eq!(reset.status, 204, "{}", reset.body);
+    let meta = account.item(&account.pk(), "META").await.unwrap();
+    assert_eq!(number(&meta, "removals"), Some(0));
+    assert!(!meta.contains_key("removals_head"));
+
+    account.first_machine(a).await;
+    account.register(c).await;
+    assert_eq!(account.head(a).await, RemovalHead::EMPTY);
+    assert_eq!(account.removals(a, "").await, RemovalPage::default());
+
+    // The log starts again from 1, over the statement the reset left.
+    let removal = account.removal(a, c, &RemovalHead::EMPTY);
+    let removed = account.remove_device(a, c, removal.clone()).await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    let page = account.removals(a, "").await;
+    assert_eq!(page.removals.len(), 1);
+    assert_eq!(page.removals[0].removed, c);
+    assert_eq!(account.head(a).await, head_after(&account, &removal));
 }

@@ -1,16 +1,19 @@
 //! The account: its usage and settings, signing out everywhere, a reset and
 //! the deletion.
 
+use std::collections::HashSet;
+
 use aws_sdk_dynamodb::types::{AttributeValue, Delete, Put, TransactWriteItem};
 use chord_account_wire::Id;
-use chord_account_wire::{Account, AccountSettings, ErrorCode, Usage};
+use chord_account_wire::{Account, AccountSettings, ErrorCode, SignOutEverywhere, Usage};
 
 use super::Context;
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
 use crate::rate;
-use crate::store::{self, Expr, KEYS, LINK, META, PURGE, SWEEP};
+use crate::removals;
+use crate::store::{self, Expr, KEYS, LINK, META, PURGE, SWEEP, StoredDevice};
 
 /// A deletion needs a sign-in at most this old.
 const SIGN_IN_AGE: u64 = 600;
@@ -51,17 +54,53 @@ pub async fn put_settings(ctx: &Context<'_>) -> Result<Response> {
     Response::ok(&committed.value)
 }
 
-/// Removes every device and refuses every token issued before now.
+/// Removes every device and refuses every token issued before now. Removal
+/// statements in the body, one for each device, join the removal log in the
+/// same write.
 pub async fn sign_out_everywhere(ctx: &Context<'_>) -> Result<Response> {
+    let request: SignOutEverywhere = ctx.request.json_or_default()?;
+    let statements = request.removals;
+    let mut named = HashSet::new();
+    if !statements
+        .iter()
+        .all(|statement| named.insert(statement.removed))
+    {
+        return Err(ApiError::bad_request("A device is removed twice."));
+    }
     let account = ctx.account();
     let now = ctx.now();
     let caller = ctx.caller.device_id();
-    feed::write(ctx.app, &account, &ctx.caller.meta, async |_| {
+    feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
         let (mut write, removed) = remove_devices(ctx, None).await?;
         if !removed.contains(&caller) {
             return Err(feed::device_removed());
         }
         write.meta = write.meta.set("signed_out_at", store::n(now));
+        if !statements.is_empty() {
+            if removed.len() != named.len() || !removed.iter().all(|id| named.contains(id)) {
+                return Err(ApiError::new(
+                    ErrorCode::DevicesChanged,
+                    "The devices changed since they were read.",
+                ));
+            }
+            let by = store::get(
+                ctx.app,
+                store::key(store::pk(&account), store::device_sk(&caller)),
+            )
+            .await?
+            .ok_or_else(feed::device_removed)?;
+            let by = StoredDevice::from_item(&by)?;
+            let head = removals::check(&account, &meta.removals, &statements, &by)?;
+            removals::add(
+                &mut write,
+                ctx.app,
+                &account,
+                meta.generation,
+                &statements,
+                &by,
+                &head,
+            )?;
+        }
         Ok(write)
     })
     .await?;
@@ -135,6 +174,8 @@ pub async fn reset(ctx: &Context<'_>) -> Result<Response> {
             .set("assets", zero())
             .set("asset_bytes", zero())
             .set("schemas", AttributeValue::M(Default::default()))
+            .set("removals", zero())
+            .remove("removals_head")
             // The account's change is the first the feed holds after it.
             .set("feed_floor", store::n(meta.feed + 1))
             .add("generation", 1);

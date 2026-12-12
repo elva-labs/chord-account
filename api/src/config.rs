@@ -61,10 +61,10 @@ impl AccountLimits {
     }
 }
 
-/// The most devices an account may be allowed. Removing every device, or
-/// rotating the keys with every device left out, writes three items for each
-/// in one transaction, which holds 100.
-pub const MAX_DEVICES: u32 = 32;
+/// The most devices an account may be allowed. Signing out everywhere with a
+/// removal statement for each device writes four items for each in one
+/// transaction, which holds 100.
+pub const MAX_DEVICES: u32 = 24;
 
 /// A request body is at most 1 MiB.
 pub const REQUEST_BYTES: usize = 1 << 20;
@@ -236,7 +236,7 @@ mod tests {
     fn the_device_limit_is_what_one_transaction_removes() {
         let devices =
             |value| config(&[("CHORD_ACCOUNT_TABLE", "t"), ("CHORD_LIMIT_DEVICES", value)]);
-        assert_eq!(devices("32").unwrap().limits.devices, 32);
-        assert!(devices("33").is_err());
+        assert_eq!(devices("24").unwrap().limits.devices, 24);
+        assert!(devices("25").is_err());
     }
 }
