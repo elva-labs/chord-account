@@ -810,7 +810,7 @@ Each record is `type (u8) || length (u32) || bytes`:
 | 3 | a part of a record too large for one frame; the next part follows |
 | 4 | the last part of such a record |
 
-A record too large for the frame it would go in is written whole, type and length included, and cut into parts, each sent as a type 3 record but the last, which is type 4, in consecutive frames and with nothing between them. The receiver joins the parts and reads the result as one record. A record is at most 16 MiB, and a receiver closes the session on a larger one. A receiver skips a record of a type it does not know. It closes the session with reason 9 when an opened frame does not read: a compression byte other than 0 or 1, a zstd frame that does not decode, a record whose length runs past the end of the records, or a part followed by anything other than the next part.
+A record too large for the frame it would go in is written whole, type and length included, and cut into parts, each sent as a type 3 record but the last, which is type 4, in consecutive frames and with nothing between them. The receiver joins the parts and reads the result as one record. A record is at most 16 MiB, its type and length included, and a receiver closes the session on a larger one. A receiver skips a record of a type it does not know. It closes the session with reason 9 when an opened frame does not read: a compression byte other than 0 or 1, a zstd frame that does not decode, a record whose length runs past the end of the records, or a part followed by anything other than the next part.
 
 The plaintext of a sealed `close` is its reason, one byte.
 
