@@ -3606,6 +3606,33 @@ async fn removals_the_api_refuses() {
         .remove_device(a, b, account.removal_signed_by(c, a, b, &empty))
         .await
         .error(400, ErrorCode::BadRequest);
+    // Signed for another account.
+    let elsewhere = support::removal(
+        &dsk(a),
+        Id::from([0x0b; 16]),
+        1,
+        [0; 32],
+        b,
+        a,
+        account.app.clock.now(),
+        [9; 32],
+    );
+    account
+        .remove_device(a, b, elsewhere)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // Removing another device than the caller's own on `DELETE /me`.
+    account
+        .send(
+            a,
+            "DELETE",
+            "/v1/devices/me",
+            RemoveDevice {
+                removal: Some(account.removal(a, b, &empty)),
+            },
+        )
+        .await
+        .error(400, ErrorCode::BadRequest);
     // With a half of its signature broken.
     let mut broken = account.removal(a, b, &empty);
     broken.signature.ml_dsa_65.0[0] ^= 1;
@@ -3742,9 +3769,17 @@ async fn signed_out_everywhere_with_removals() {
         .send(a, "POST", path, unchained)
         .await
         .error(400, ErrorCode::BadRequest);
+    let mut forged = chain(&[b, c, a]);
+    forged.removals[1] =
+        account.removal_signed_by(b, a, c, &head_after(&account, &forged.removals[0]));
+    account
+        .send(a, "POST", path, forged)
+        .await
+        .error(400, ErrorCode::BadRequest);
     for device in [a, b, c] {
         assert!(account.registered(device).await);
     }
+    assert_eq!(account.head(a).await, RemovalHead::EMPTY);
 
     let all = chain(&[b, c, a]);
     let signed_out = account.send(a, "POST", path, all.clone()).await;
@@ -3826,6 +3861,38 @@ async fn a_reset_empties_the_removal_log() {
     assert_eq!(page.removals.len(), 1);
     assert_eq!(page.removals[0].removed, c);
     assert_eq!(account.head(a).await, head_after(&account, &removal));
+}
+
+#[tokio::test]
+async fn two_removals_after_the_same_head() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c, d) = (device(1), device(2), device(3), device(4));
+    account.first_machine(a).await;
+    for device in [b, c, d] {
+        account.register(device).await;
+    }
+    let empty = RemovalHead::EMPTY;
+    let (one, two) = (account.removal(a, c, &empty), account.removal(b, d, &empty));
+    let (first, second) = tokio::join!(
+        account.remove_device(a, c, one.clone()),
+        account.remove_device(b, d, two.clone())
+    );
+    // One joins the log and the other is answered as signed after a head
+    // that moved, with nothing removed.
+    let (taken, refused, kept) = match (first.status, second.status) {
+        (204, 409) => (one, second, d),
+        (409, 204) => (two, first, c),
+        statuses => panic!("the removals answered {statuses:?}"),
+    };
+    refused.error(409, ErrorCode::DevicesChanged);
+    assert!(account.registered(kept).await);
+    assert!(!account.registered(taken.removed).await);
+    assert_eq!(account.head(a).await, head_after(&account, &taken));
+    let page = account.removals(a, "").await;
+    assert_eq!(page.removals.len(), 1);
+    assert_eq!(page.removals[0].removed, taken.removed);
 }
 
 #[tokio::test]
