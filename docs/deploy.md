@@ -192,7 +192,7 @@ The Relay block workflow, started by hand with the stage, an account id and `blo
 
 ### The relay probe
 
-The Relay probe workflow, started by hand after Deploy dev, checks the dev stage's relay from outside. As the probe's role it makes two accounts of its own, signs tokens for their devices with the stage's signing key, connects to `relay.<domain>`, and checks that the authorizer accepts a registered device of an account the relay is on for and refuses a missing, broken, expired or foreign token, another device's token, a missing or unreadable Chord version, an unregistered, removed or signed-out device, an account that does not exist, one the relay is off for, a blocked one and one whose `relay_blocked` is malformed, that a device is held to its own topics, and that the block script ends a connection. It removes what it wrote when it ends. The role exists on the dev stage alone.
+The Relay probe workflow, which Deploy dev runs once the stacks are deployed and which can also be started by hand, checks the dev stage's relay from outside. As the probe's role it makes two accounts of its own, signs tokens for their devices with the stage's signing key, connects to `relay.<domain>`, and checks that the authorizer accepts a registered device of an account the relay is on for and refuses a missing, broken, expired or foreign token, another device's token, a missing or unreadable Chord version, an unregistered, removed or signed-out device, an account that does not exist, one the relay is off for, a blocked one and one whose `relay_blocked` is malformed, that a device is held to its own topics, and that the block script ends a connection. It removes what it wrote when it ends. The role exists on the dev stage alone.
 
 ### The authorizer
 

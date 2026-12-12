@@ -1,8 +1,8 @@
 name: Deploy dev
 
 # Deploys the branch it is started from to the dev stage, which has an AWS account of its own, at the domain the dev
-# environment names. It is only ever started by hand. docs/deploy.md says what the stage has of its own. The stage has
-# the relay probe's role, which the Relay probe workflow runs as.
+# environment names. It is only ever started by hand. docs/deploy.md says what the stage has of its own. Once the stacks
+# are deployed, it runs the Relay probe against them.
 
 on:
   workflow_dispatch:
@@ -120,3 +120,11 @@ jobs:
           else
             aws secretsmanager put-secret-value --secret-id "$SECRET_ID" --secret-string "$CLIENT_SECRET" >/dev/null
           fi
+
+  relay:
+    name: Probe the relay
+    needs: deploy
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/relay-probe.yml

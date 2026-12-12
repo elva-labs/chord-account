@@ -2,10 +2,12 @@ name: Relay probe
 
 # Checks the dev stage's relay from outside, as a device would see it: connects to relay.<domain> as devices of two
 # accounts the probe makes for itself, and checks what the authorizer allows and refuses, that a device is held to its
-# own topics, and that the Relay block workflow's script ends a blocked account's connection. Started by hand after
-# Deploy dev; the probe's role exists on the dev stage alone. It removes what it wrote when it ends.
+# own topics, and that the Relay block workflow's script ends a blocked account's connection. Deploy dev runs it after
+# each deploy, and it can be started by hand; the probe's role exists on the dev stage alone. It removes what it wrote
+# when it ends.
 
 on:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
