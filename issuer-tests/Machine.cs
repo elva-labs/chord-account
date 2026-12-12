@@ -50,6 +50,9 @@ internal sealed class Machine(IssuerFactory factory) : IDisposable
     public Task<(HttpStatusCode Status, JsonElement Body)> RefreshAsync(string refreshToken) =>
         PostAsync("/connect/token", [("grant_type", "refresh_token"), ("client_id", "chord-remote"), ("refresh_token", refreshToken)]);
 
+    public Task<(HttpStatusCode Status, JsonElement Body)> TokenAsync(params (string Name, string Value)[] form) =>
+        PostAsync("/connect/token", form);
+
     /// <summary>The code typed on <c>/machine</c> and posted to the verification endpoint.</summary>
     public Task<HttpResponseMessage> EnterAsync(string typed, string? origin = IssuerFactory.Origin) =>
         PostFromPageAsync(Browser, [("user_code", typed)], origin);

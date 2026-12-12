@@ -72,6 +72,57 @@ public sealed partial class MachineTests : IAsyncLifetime
         using var json = JsonDocument.Parse(await pushed.Content.ReadAsStringAsync(Cancel));
         Assert.Equal("invalid_request", json.RootElement.GetProperty("error").GetString());
         Assert.False(json.RootElement.TryGetProperty("request_uri", out _));
+
+        // chord-remote has no authorize endpoint, so a request there gets no code.
+        using var authorize = await machine.Browser.GetAsync("/connect/authorize?client_id=chord-remote&response_type=code&scope=openid", Cancel);
+        Assert.Equal("/expired", authorize.Headers.Location!.OriginalString);
+    }
+
+    [Fact]
+    public async Task At_the_token_endpoint_each_client_is_held_to_its_own_grants()
+    {
+        var githubId = await AccountAsync();
+        using var machine = new Machine(_factory);
+        var (deviceCode, _) = await machine.CodeAsync();
+
+        // chord-desktop polling a device code is refused for its grant, not told the code's state.
+        var (status, body) = await machine.PollAsync(deviceCode, clientId: "chord-desktop");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("unauthorized_client", body.GetProperty("error").GetString());
+
+        // chord-remote can redeem neither an authorization code nor a refresh token issued to chord-desktop.
+        using var desktop = new Desktop(_factory);
+        var code = await desktop.CodeAsync(githubId);
+        (status, body) = await machine.TokenAsync(("grant_type", "authorization_code"), ("client_id", "chord-remote"), ("code", code), ("redirect_uri", desktop.RedirectUri), ("code_verifier", desktop.Verifier));
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("unauthorized_client", body.GetProperty("error").GetString());
+        var (redeemed, tokens) = await desktop.RedeemAsync(code);
+        Assert.True(redeemed == HttpStatusCode.OK, tokens.ToString());
+        (status, body) = await machine.RefreshAsync(Tokens.From(tokens).RefreshToken);
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("invalid_grant", body.GetProperty("error").GetString());
+
+        (status, body) = await machine.TokenAsync(("grant_type", "client_credentials"), ("client_id", "chord-remote"));
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("unsupported_grant_type", body.GetProperty("error").GetString());
+    }
+
+    [Fact]
+    public async Task A_poll_from_chord_desktop_leaves_an_approved_code_to_its_machine()
+    {
+        var githubId = await AccountAsync();
+        using var machine = new Machine(_factory);
+        var (deviceCode, userCode) = await machine.CodeAsync();
+        using var confirmation = await machine.ConfirmationAsync(userCode, githubId);
+        using var answered = await machine.AnswerAsync(Compact(userCode), MachineSignIn.Approve);
+
+        var (status, body) = await machine.PollAsync(deviceCode, clientId: "chord-desktop");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("unauthorized_client", body.GetProperty("error").GetString());
+        Assert.Single(await ApprovedAsync());
+
+        (status, body) = await machine.PollAsync(deviceCode);
+        Assert.True(status == HttpStatusCode.OK, body.ToString());
     }
 
     [Fact]
@@ -159,6 +210,10 @@ public sealed partial class MachineTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.BadRequest, status);
         Assert.Equal("access_denied", body.GetProperty("error").GetString());
         Assert.Empty(await ApprovedAsync());
+
+        // The user code works once.
+        using var again = await machine.EnterAsync(userCode);
+        Assert.Equal("/machine-unknown", again.Headers.Location!.OriginalString);
     }
 
     [Fact]
@@ -191,6 +246,23 @@ public sealed partial class MachineTests : IAsyncLifetime
         Assert.Equal(accounts, await CountAsync("META"));
         var (_, body) = await machine.PollAsync(deviceCode);
         Assert.Equal("access_denied", body.GetProperty("error").GetString());
+        using var again = await machine.EnterAsync(userCode);
+        Assert.Equal("/machine-unknown", again.Headers.Location!.OriginalString);
+    }
+
+    [Fact]
+    public async Task The_confirmation_encodes_what_the_machine_said()
+    {
+        var githubId = await AccountAsync();
+        using var machine = new Machine(_factory);
+        var (status, body) = await machine.AskAsync(("chord_version", "<b>1</b>\"'&"));
+        Assert.True(status == HttpStatusCode.OK, body.ToString());
+
+        using var confirmation = await machine.ConfirmationAsync(body.GetProperty("user_code").GetString()!, githubId);
+        var page = await confirmation.Content.ReadAsStringAsync(Cancel);
+
+        Assert.Contains("chord-remote &lt;b&gt;1&lt;/b&gt;&quot;&#39;&amp; on Linux", page, StringComparison.Ordinal);
+        Assert.DoesNotContain("<b>", page, StringComparison.Ordinal);
     }
 
     [Theory]

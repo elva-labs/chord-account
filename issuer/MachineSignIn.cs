@@ -129,7 +129,10 @@ internal static class MachineSignIn
             .SetOrder(int.MaxValue - 100_000)
             .SetType(OpenIddictServerHandlerType.Custom));
 
-        // A poll that comes too soon after the one before it is answered slow_down, before OpenIddict reads the code.
+        // A poll from a client without the device code grant is refused, and one that comes too soon after the one
+        // before it is answered slow_down, both before OpenIddict reads the code. OpenIddict reads the code before it
+        // checks the client's grant types, so the client is checked here: a client without the grant learns nothing
+        // of the code, writes no POLL item, and leaves an approved code's entry in place.
         _ = options.AddEventHandler<ValidateTokenRequestContext>(handler => handler
             .UseInlineHandler(async context =>
             {
@@ -138,7 +141,17 @@ internal static class MachineSignIn
                     return;
                 }
 
-                var codes = Services(context.Transaction).GetRequiredService<DeviceCodes>();
+                var services = Services(context.Transaction);
+                var applications = services.GetRequiredService<IOpenIddictApplicationManager>();
+                if (string.IsNullOrEmpty(context.ClientId)
+                    || await applications.FindByClientIdAsync(context.ClientId, context.CancellationToken) is not { } application
+                    || !await applications.HasPermissionAsync(application, Permissions.GrantTypes.DeviceCode, context.CancellationToken))
+                {
+                    context.Reject(Errors.UnauthorizedClient, "This client may not use the device code grant.");
+                    return;
+                }
+
+                var codes = services.GetRequiredService<DeviceCodes>();
                 if (!await codes.PollAsync(context.Request.DeviceCode, context.CancellationToken))
                 {
                     context.Reject(Errors.SlowDown, "Polls come too often.");
