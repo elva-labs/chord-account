@@ -11,7 +11,8 @@ internal static partial class Checks
 {
     private static readonly string[] IssuerGrants = Grants(
         ("logs:CreateLogStream logs:PutLogEvents", "IssuerLogs"),
-        ("dynamodb:DeleteItem dynamodb:GetItem dynamodb:PutItem dynamodb:UpdateItem", "StorageAccountTableV2"),
+        ("dynamodb:GetItem dynamodb:PutItem dynamodb:UpdateItem", "StorageAccountTableV2"),
+        ("dynamodb:DeleteItem", "StorageAccountTableV2"),
         ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:DeleteItem dynamodb:GetItem dynamodb:PutItem "
             + "dynamodb:Query dynamodb:UpdateItem", "StorageOpenIddictTable"),
         ("dynamodb:Query", "StorageOpenIddictTable/index/ApplicationId-index"),
@@ -280,6 +281,10 @@ internal static partial class Checks
                         == """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*","GITHUB#*","POLL#*","DEVICECODE"]}"""
                         + ""","Null":{"dynamodb:LeadingKeys":"false"}}""",
                     "the issuer reaches every item in the account, link and poll partitions and the approved device codes, whatever the sort key");
+                Require(
+                    Condition("dynamodb:DeleteItem", "StorageAccountTableV2")
+                        == """{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["DEVICECODE"]},"Null":{"dynamodb:LeadingKeys":"false"}}""",
+                    "the issuer deletes only the records of approved device codes in the account table");
             }
             else if (name == "DeviceCodePrune")
             {

@@ -150,9 +150,9 @@ internal sealed class MainStack : Stack
             }));
 
         // Reads LINK, META, REVOKED and DEVICE, creates an account in a transaction of two puts, updates META,
-        // writes a device code's POLL item, and writes and deletes the record of an approved device code.
+        // writes a device code's POLL item, and writes the record of an approved device code.
         issuer.Allow(
-            new[] { "dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem" },
+            new[] { "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem" },
             new[] { storage.AccountTable.TableArn },
             new Dictionary<string, object>
             {
@@ -161,6 +161,15 @@ internal sealed class MainStack : Stack
                     ["dynamodb:LeadingKeys"] = new[] { "ACCOUNT#*", "GITHUB#*", "POLL#*", "DEVICECODE" },
                 },
                 // ForAllValues holds for a request that names no key at all.
+                ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
+            });
+        // Deletes the record of an approved device code once the code is redeemed or refused.
+        issuer.Allow(
+            new[] { "dynamodb:DeleteItem" },
+            new[] { storage.AccountTable.TableArn },
+            new Dictionary<string, object>
+            {
+                ["ForAllValues:StringEquals"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { "DEVICECODE" } },
                 ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
             });
         // What the OpenIddict stores call while serving requests. The issuer neither sets the table up nor prunes it,
