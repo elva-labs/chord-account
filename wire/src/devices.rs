@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::signing::Signed;
-use crate::{Bytes, ExchangeKey, HybridSignature, Id, SigningPublicKey};
+use crate::{Bytes, ExchangeKey, HybridSignature, Id, RemovalHead, SigningPublicKey};
 
 /// A device's keys, signed by the account signing key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,4 +86,7 @@ pub struct DeviceList {
     /// How many times a device has registered or been removed.
     #[serde(default)]
     pub version: u64,
+    /// The head of the account's removal log.
+    #[serde(default)]
+    pub removals: RemovalHead,
 }
