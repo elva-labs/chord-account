@@ -14,7 +14,7 @@ What one user and an unused service cost in AWS per month. Prices are for eu-nor
 
 Per-user figures come on top of the fixed cost and include storage as it stands after twelve months. DynamoDB is the largest part, about 60% for the Power User and the Developer with sync on. All usage is assumed.
 
-The relay comes on top of these: $2.32, $0.58 and $0.08 a month for a Power User, a Developer and a Hobbyist who drive another machine through it 60, 15 and 2 hours a month, and a few cents or less for one who stays connected without driving. See [The relay](#the-relay).
+The relay comes on top of these: $2.33, $0.58 and $0.08 a month for a Power User, a Developer and a Hobbyist who drive another machine through it 60, 15 and 2 hours a month, and a few cents or less for one who stays connected without driving. See [The relay](#the-relay).
 
 ## Usage
 
@@ -202,7 +202,7 @@ Assumed:
 | Machines `m`, and machine hours `H`, as above | 2.5, 1,200 | 2, 396 | 2, 120 |
 
 - **The mix of an hour of driving**: 30% a reply streaming, 5% a build printing, 10% typing at about three frames a key (the keystroke, its answer and its echo), and 55% idle at 0.2 frames a second. With 100 ms batching that is 4.4 frames a second while driving, each one unit, counted in and out. This mix is the weakest number here: nothing was recorded from real use.
-- A desktop is connected to the relay whenever Chord is open, `H` hours a month. It connects again with a fresh token four times an hour, and each connection's authorizer runs about three times, at the connect and at two refreshes: 12 runs a connected hour, at 256 MB and 5 ms, with two read units each.
+- A desktop is connected to the relay whenever Chord is open, `H` hours a month. It connects again with a fresh token four times an hour, and each connection's authorizer runs about three times, at the connect and at two refreshes: 12 runs a connected hour, at 256 MB and 5 ms, with four read units each, since its three reads are strongly consistent.
 - Each connect publishes the device's `here` and, for the connection it replaces, its `gone`, each delivered to the account's other devices: `2m` units a connect.
 - A session to another machine is opened twice an hour of driving, at three units for its `open` and `accept`, counted in and out.
 
@@ -214,22 +214,22 @@ Assumed:
 | Live messages, twice that in units | $2.281 | $0.570 | $0.076 |
 | Presence and handshakes, units | 24,720: $0.030 | 6,516: $0.008 | 1,944: $0.002 |
 | Connection minutes, `H` × 60 | 72,000: $0.007 | 23,760: $0.002 | 7,200: $0.001 |
-| Authorizer runs, `H` × 12 | 14,400: $0.007 | 4,752: $0.002 | 1,440: $0.001 |
-| **Total, driving another machine** | **$2.32** | **$0.58** | **$0.08** |
-| Connected, never driving | $0.043 | $0.012 | $0.004 |
+| Authorizer runs, `H` × 12 | 14,400: $0.011 | 4,752: $0.004 | 1,440: $0.001 |
+| **Total, driving another machine** | **$2.33** | **$0.58** | **$0.08** |
+| Connected, never driving | $0.047 | $0.014 | $0.004 |
 | A machine that only hosts, connected all month | +$0.02 | +$0.02 | +$0.02 |
 
-An authorizer run is $0.20 per million Lambda requests, 0.00125 GB-s at $0.0000133334 per GB-s, and two read units at $0.1345 per million: about $0.49 per million runs. A machine that only hosts is 720 connected hours: $0.004 of connection time, $0.004 of authorizer runs, and $0.014 of its presence, taken as delivered to one other device.
+An authorizer run is $0.20 per million Lambda requests, 0.00125 GB-s at $0.0000133334 per GB-s, and four read units at $0.1345 per million: about $0.75 per million runs. A machine that only hosts is 720 connected hours: $0.004 of connection time, $0.007 of authorizer runs, and $0.014 of its presence, taken as delivered to one other device.
 
-On the mix of 10% Power Users, 60% Developers and 30% Hobbyists used above, a user who drives another machine averages about $0.60 a month, and one who stays connected without driving about $0.01. If every user drove another machine:
+On the mix of 10% Power Users, 60% Developers and 30% Hobbyists used above, a user who drives another machine averages about $0.61 a month, and one who stays connected without driving about $0.01. If every user drove another machine:
 
 | Users | Relay, per month |
 |---:|---:|
 | 100 | $60 |
-| 1,000 | $604 |
-| 10,000 | $5,100 |
+| 1,000 | $607 |
+| 10,000 | $5,110 |
 
-At 10,000 users the messages pass a billion units a month, past which they cost $0.96 per million, and $0.84 past five billion; at the first tier's price alone it would be $6,040.
+At 10,000 users the messages pass a billion units a month, past which they cost $0.96 per million, and $0.84 past five billion; at the first tier's price alone it would be $6,070.
 
 ### What dominates
 
@@ -238,12 +238,12 @@ Live messages are 98% of a Power User's relay cost, and they follow the number o
 | Change, Power User driving another machine | Per month | Difference |
 |---|---:|---:|
 | Streamed output batched every 25 ms, 7.9 frames a second | $4.14 | +$1.81 |
-| Batched every 200 ms, 3.3 frames a second | $1.75 | -$0.57 |
+| Batched every 200 ms, 3.3 frames a second | $1.76 | -$0.57 |
 | 2 frames a second | $1.08 | -$1.24 |
 | 5.7 frames a second | $3.00 | +$0.67 |
-| Driving 30 hours a month | $1.18 | -$1.14 |
+| Driving 30 hours a month | $1.19 | -$1.14 |
 | Driving 120 hours a month | $4.61 | +$2.28 |
-| Authorizer refreshing every hour instead of 5 minutes | $2.32 | -$0.005 |
+| Authorizer refreshing every hour instead of 5 minutes | $2.32 | -$0.007 |
 
 The relay has no cap per account. Chord keeps a connection to 409,600 bytes a second, and IoT holds any connection to 512 KB a second. A connection publishing 409,600 bytes a second in full frames for an hour, each delivered once, is 288,000 units in and as many out, about $0.69; two devices doing it at each other, about $1.38 an hour. The budget alarm and blocking the account are what stand against an account that does that for long.
 

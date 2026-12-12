@@ -137,7 +137,7 @@ A device label is padded to a fixed size instead: the name in UTF-8, cut at a ch
 Each machine signed in to the account is a device. It has two keys of its own, generated on the machine and kept in its keychain:
 
 - the device signing key (DSK), which proves which device is speaking: in the relay's handshake and presence, and in a removal. Like the ASK it is a hybrid key: an Ed25519 key from 32 random bytes and an ML-DSA-65 key from a 32-byte random seed ξ. The keychain holds the two 32-byte seeds.
-- the device exchange key (DXK), an X-Wing key pair (draft-connolly-cfrg-xwing-kem-11), which a new account key is sealed to. Its secret is a 32-byte X-Wing decapsulation seed from the operating system's generator, from which X-Wing expands an ML-KEM-768 key and an X25519 key. Its public half is 1,216 bytes: the ML-KEM-768 encapsulation key (1,184) followed by the X25519 public key (32).
+- the device exchange key (DXK), an X-Wing key pair (draft-connolly-cfrg-xwing-kem-11), which a new account key is sealed to and which the relay's handshake encapsulates to. Its secret is a 32-byte X-Wing decapsulation seed from the operating system's generator, from which X-Wing expands an ML-KEM-768 key and an X25519 key. Its public half is 1,216 bytes: the ML-KEM-768 encapsulation key (1,184) followed by the X25519 public key (32).
 
 A device is trusted only through a certificate signed by the account signing key. The certificate holds the account id, the device id, both public keys and the time it was made. The bytes signed are:
 
@@ -205,11 +205,11 @@ The statements of an account form one log, numbered from 1, each bound to the on
 lp("chord remove v1") || lp(account id) || seq (u32) || previous (32) || lp(removed device id) || lp(removing device id) || created (u64)
 ```
 
-`previous` is the SHA-256 of the signed bytes of statement `seq - 1`, and 32 zero bytes for the first. The log's head is its last `seq` and the SHA-256 of that statement's signed bytes, or 0 and 32 zero bytes while the log is empty. The removing device signs with both halves of its DSK, as [Signatures](#signatures) describes. A machine verifies a statement by verifying the removing device's certificate against the ASPK it trusts or one before it in the chain of rotation statements it verified, then both signatures with that certificate's DSK, then `previous` against the statement before it. The API keeps the removing device's certificate with the statement, so a statement stays verifiable after that device is gone. A statement that fails any of this is ignored, and so is every later one, since the chain breaks there.
+`previous` is the SHA-256 of the signed bytes of statement `seq - 1`, and 32 zero bytes for the first. The log's head is its last `seq` and the SHA-256 of that statement's signed bytes, or 0 and 32 zero bytes while the log is empty. The removing device signs with both halves of its DSK, as [Signatures](#signatures) describes. A machine verifies a statement by verifying the removing device's certificate against the ASPK it trusts or one before it in the chain of rotation statements it verified, then both signatures with that certificate's DSK, then `previous` against the statement before it, and it checks that no earlier statement in the log removed the removing device. The API keeps the removing device's certificate with the statement, so a statement stays verifiable after that device is gone. A statement that fails any of this is ignored, and so is every later one, since the chain breaks there.
 
 A machine signs a statement for each device it removes: with "Remove", with "Not me" on a pairing, for its former device when it registers again after a new sign-in, for its own device when it signs out, and for every device in the list it read, its own included, when it signs the account out everywhere. A rotation that leaves a device out needs no statement, since the device is left without a certificate under the new ASPK, and a reset needs none, since it replaces the ASPK. A removal request names the head the machine signed after, and the API takes it only when that is still the account's head; otherwise it answers `409 devices_changed`, and the machine reads the log again and signs again. A request may carry no statement, as one from a Chord that does not sign removals does; the device is removed at the server all the same, and other machines learn of it from the device list alone.
 
-A server can still withhold a statement: list the log only up to an earlier head. Each device therefore says, in its signed `here` on the relay (see [Presence](#presence)), the head of the log it holds. A machine that hears a head beyond its own reads the log, and when the server's log does not reach that head with the same hash, Chord says that the server is withholding a removal, and the machine opens and accepts no relay session and makes no new account key until the log it reads reaches that head. A head counts only from a device whose certificate verifies and which has no removal in the log the machine holds. Withholding a removal therefore takes hiding it from every machine, and keeping the machine that made it off the relay.
+A server can still withhold a statement: list the log only up to an earlier head. Each device therefore says, in its signed `here` on the relay (see [Presence](#presence)), the head of the log it holds. A machine that hears a head it does not hold, one beyond its own or one whose hash is not that of its own statement at that `seq`, reads the log, and when the server's log does not reach that head with the same hash, Chord says that the server is withholding a removal, and the machine opens and accepts no relay session and makes no new account key until the log it reads reaches that head. A head counts only from a device whose certificate verifies and which has no removal in the log the machine holds. Withholding a removal therefore takes hiding it from every machine, and keeping the machine that made it off the relay.
 
 The API takes a statement only when its `seq` and `previous` continue the account's log, its removing device is the caller's `did`, its removed device is the one the request removes, and both signatures verify with the DSK in the caller's `DEVICE` item. `GET /v1/devices/removals?after=<seq>` returns the statements after `seq` in order, paged as the history is, each with its removing device's certificate. A machine keeps the statements it has verified, under the account's id, and reads only past the last of them. A reset empties the log with everything else.
 
@@ -321,7 +321,7 @@ The next sign-in names an account id, the `sub` of its tokens. When that is the 
 
 In the last case no answer hands the server a key. Joining what is there takes that account's key, typed or through a pairing, and setting the account up again uses a key made on this machine. What a yes gives a lying server is a forked account: this machine goes on in an account its user's other machines are not in. The question is there so that a person who made no reset notices.
 
-Once the user has chosen, Chord sets this machine's former account key, the ASPK it trusted, its epoch keys and the highest epoch it has seen aside, under the account's id, before it makes or takes new ones, and drops the device keys that key certified, so that the machine registers again with new ones. Nothing is destroyed by the choice, and a second reset sets aside a second set. What was set aside is kept until the machine is signed out. A record that has since come to trust another key than the one the user was asked about is left as it is.
+Once the user has chosen, Chord sets this machine's former account key, the ASPK it trusted, its epoch keys, the highest epoch it has seen and the removal statements it kept aside, under the account's id, before it makes or takes new ones, and drops the device keys that key certified, so that the machine registers again with new ones. Nothing is destroyed by the choice, and a second reset sets aside a second set. What was set aside is kept until the machine is signed out. A record that has since come to trust another key than the one the user was asked about is left as it is.
 
 When the sign-in names another account id, the account the machine was in is gone: it was deleted on another machine, and signing in again made a new, empty one. Chord says "Your account was deleted on another machine", with the same caution that it cannot tell this from a server that is lying, and asks before it sets up the new account from what this machine holds, as its first machine. The material kept for the old account id stays where it is and is compared with nothing.
 
@@ -624,7 +624,9 @@ The server has no export endpoint and needs none: everything it holds for an acc
 
 Every machine signed in to the account can open the others through a relay, so that a session on one machine is driven from another. The relay is AWS IoT Core. It carries frames between the account's devices and never holds a key that opens them: every frame that carries content is sealed between two devices with keys from their device keys, and every device key is trusted only through a certificate that verifies against the ASPK the machine trusts, as for everything else.
 
-Inside a session Chord speaks its own protocol between its desktop and the machine it opens, the JSON lines it speaks over any connection, with methods, events and resuming as they are there. The relay changes none of it and this document does not describe it. What follows is what a device sends to the relay and to other devices through it.
+Inside a session Chord speaks its own protocol between the device that opens the session and the device it opens, the JSON lines it speaks over any connection, with methods, events and resuming as they are there. The relay changes none of it and this document does not describe it. What follows is what a device sends to the relay and to other devices through it.
+
+Nothing in the connection, the topics, the authorizer or the frames depends on the device being a desktop. A phone or a browser with a device certificate is a device like any other: it connects with MQTT over WebSockets, the form a browser can open, opens other machines and is never opened itself, so it never sets bit 0 of its `here`.
 
 ### The connection
 
@@ -643,7 +645,7 @@ The CONNECT carries:
 
 Once connected, the device subscribes to `chord/v1/<account>/<device>/+` and `chord/v1/<account>/all/+`, both with a maximum QoS of 1, and publishes its `here`.
 
-The broker checks the token only when the device connects and when it refreshes the connection's policy, and it presents the token given at the connect both times; it has no way to take a newer one. An access token lives 15 minutes. So a device connects only with an access token that has at least ten minutes left, refreshing it first when it has not, and connects again with a fresh token before the one it connected with has two minutes left. The new connection takes the client id over and the broker closes the old one. A sealed session belongs to the two devices and not to a connection, so it goes on across the change; a frame lost in the change is a gap like any other (see [Ordering and loss](#ordering-and-loss)).
+The broker checks the token only when the device connects and when it refreshes the connection's policy, and it presents the token given at the connect both times; it has no way to take a newer one. An access token lives 15 minutes. So a device connects only with an access token that has at least ten minutes left, refreshing it first when it has not, and connects again with a fresh token before the one it connected with has two minutes left. It measures what is left from when it received the token, by `exp - iat`, on a clock that does not jump, so that its own wall clock being wrong does not matter. The new connection takes the client id over and the broker closes the old one. A sealed session belongs to the two devices and not to a connection, so it goes on across the change; a frame lost in the change is a gap like any other (see [Ordering and loss](#ordering-and-loss)).
 
 A device reconnects after a dropped connection with a backoff that starts at one second, doubles to at most a minute, and is jittered by up to half, since the broker takes one connect a second per client id. On a refusal it refreshes its access token and calls `GET /v1/relay`. When that says `on`, it goes on with the backoff; when it says the relay is off, blocked or wants a newer Chord, it shows why and tries again only when the answer changes, which it reads again once an hour.
 
@@ -655,17 +657,17 @@ chord/v1/<account>/all/<from device>             a frame to every device of the 
 chord/v1/<account>/all/server                    a nudge from the API
 ```
 
-Ids are their 22 characters of base64url, which hold no `+`, `#` or `/`. The longest topic is 77 bytes, within IoT's 256 bytes and seven slashes. The last level says who sent the frame, and the broker enforces it through the policy below, so a device cannot publish as another device or as the API. `all` and `server` are not 22 characters long and so are never a device id.
+Ids are their 22 characters of base64url, which hold no `+`, `#` or `/`. The longest topic is 77 bytes, within IoT's 256 bytes and seven slashes. The last level says who sent the frame, and the broker enforces it through the policy below, so a device cannot publish as another device or as the API. `all` and `server` are not 22 characters long and so are never a device id. A device drops a frame on `all` whose last level is its own id, which the broker can deliver back to it.
 
 ### The authorizer
 
 The relay's authorizer is a Lambda function, made from the API's program as the sweep is, with a role of its own that may only `dynamodb:GetItem` on the account table, for keys whose `pk` begins with `ACCOUNT#`. IoT calls it at every connect and every refresh, and its event does not say which; the checks are the same for both. IoT gives it the password in base64, and it reads the token from that. It allows the connection only when:
 
 1. the token is an RS256 JWT that verifies against the issuer's key set, which the function reads once per instance and again for a `kid` it does not know, at most once a minute;
-2. `iss` is the issuer, `aud` is `chord-account-api`, `exp` has not passed, with no leeway, the scope holds `chord.sync`, and `sub` and `did` are ids;
+2. `iss` is the issuer, `aud` is `chord-account-api`, `exp` has not passed, with no leeway, the scope holds `chord.sync`, and `sub` and `did` are ids, whichever client of the issuer the token was issued to;
 3. the client id is the token's `did`;
 4. the user name carries a Chord version, ordered as [Older and newer Chord](#older-and-newer-chord) orders versions, that is at least the relay's minimum, a value of configuration apart from the minimum Chord version for the API;
-5. eventually consistent reads of `META`, `DEVICE#<did>` and `REVOKED#<did>` find the account, find `auth_time` not before `signed_out_at`, find no `REVOKED` item whose `ttl` has not passed, and find the device registered, as the API's own checks do (see [Checking a token](#checking-a-token));
+5. strongly consistent reads of `META`, `DEVICE#<did>` and `REVOKED#<did>`, so that a removal that has committed is seen at once, find the account, find `auth_time` not before `signed_out_at`, find no `REVOKED` item whose `ttl` has not passed, and find the device registered, as the API's own checks do (see [Checking a token](#checking-a-token));
 6. the relay is on for the account: `relay_blocked` in `META` is not 1, and configuration has the relay on for every account or lists this one.
 
 Allowed, it answers:
@@ -720,16 +722,16 @@ A **connection's number** is the time the device connected, in milliseconds sinc
 **`here`** says that a device is connected, and what it is:
 
 ```
-flags (u8) || protocol oldest (u32) || protocol newest (u32) || lp(Chord version) || time (u64) || removals seq (u32) || removals head (32) || Ed25519 signature (64) || ML-DSA-65 signature (3,309)
+flags (u8) || frames oldest (u8) || frames newest (u8) || protocol oldest (u32) || protocol newest (u32) || lp(Chord version) || time (u64) || removals seq (u32) || removals head (32) || Ed25519 signature (64) || ML-DSA-65 signature (3,309)
 ```
 
-Bit 0 of `flags` is set when the device lets itself be opened, and bit 1 when it asks every other device to answer; the other bits are 0 and are ignored. The protocol range is that of Chord's own protocol, and the removals seq and head are those of the log the device holds (see [Signed removals](#signed-removals)). The device signs, with both halves of its DSK:
+Bit 0 of `flags` is set when the device lets itself be opened, and bit 1 when it asks every other device to answer; the other bits are 0 and are ignored. The frames range is the frame versions the device reads, both 1 while 1 is the only version; the protocol range is that of Chord's own protocol; and the removals seq and head are those of the log the device holds (see [Signed removals](#signed-removals)). The device signs, with both halves of its DSK:
 
 ```
-lp("chord relay here v1") || lp(account id) || lp(device id) || connection number (u64) || flags || protocol oldest || protocol newest || lp(Chord version) || time || removals seq || removals head
+lp("chord relay here v1") || lp(account id) || lp(device id) || connection number (u64) || flags || frames oldest || frames newest || protocol oldest || protocol newest || lp(Chord version) || time || removals seq || removals head
 ```
 
-A device publishes a `here` to `all` each time it connects, with bit 1 set the first time after it starts and clear on a connection that replaces another, and again whenever its flags change. Every device answers a `here` with bit 1 set by publishing its own, with bit 1 clear, to the asking device alone. A receiver takes a `here` only from a device whose certificate verifies, which the device list it last read still shows, and which it holds no removal of, and only when the time is within two minutes of its own clock; it ignores one whose connection number is below the last it took from that device. A `here` carries nothing the device list does not already show the server. A device's name is never in it: a machine shows names from the device list, which it decrypts.
+A device publishes a `here` to `all` each time it connects, and again whenever its flags change. Bit 1 is set on every connection but one made to renew the token while the connection before it was still open, since a device that was away has missed the `here` of every device that connected meanwhile. Every device answers a `here` with bit 1 set by publishing its own, with bit 1 clear, to the asking device alone. A receiver takes a `here` only from a device whose certificate verifies, which the device list it last read still shows, and which it holds no removal of, and only when the time is within two minutes of its own clock; it ignores one whose connection number is below the last it took from that device. Beyond what the device list shows the server, a `here` tells it whether the device lets itself be opened and which versions it speaks; see [The server](#the-server). A device's name is never in it: a machine shows names from the device list, which it decrypts.
 
 **`gone`** is the device's will: the header alone, with the connection's number as its counter, which the broker publishes when the connection ends without a DISCONNECT, including when another connection takes the client id over. A receiver marks the device away when the counter is not below the number of the last `here` it took from it. It is not signed, since the broker publishes it, and the topic's last level, which the broker enforces, says whose it is. A `gone` closes no session: a session ends by its own rules.
 
@@ -777,9 +779,9 @@ A session runs between a client, the device that opens it, and a host, the devic
 
    The first 32 bytes are the key from C to H, and the last 32 the key from H to C.
 
-A client that has no `accept` ten seconds after its `open` gives the session up. The ranges in the handshake are for the client to show what it is talking to; the two sides agree on a protocol inside the session, as Chord does over any connection.
+A client that has no `accept` ten seconds after its `open` gives the session up. The host sends no `data` until the client's first `data` has arrived and opened, since a `data` frame sent at QoS 0 can overtake the `accept` sent at QoS 1. A session is known to each side by the other device and the session id together. The ranges in the handshake are for the client to show what it is talking to; the two sides agree on a protocol inside the session, as Chord does over any connection.
 
-**Who may open whom.** A host takes a session from a device of its own account whose certificate verifies against the ASPK the host trusts, which the device list the host last read still shows, which no removal statement the host holds names, and which the host has not removed itself. For purpose 1 the host must also let itself be opened, which is the person's choice on the machine; every device takes purpose 2. A host learns of a removal from the change feed, which a nudge prompts, and closes that device's sessions at once. A client opens a session only to a device whose certificate verifies. A new account key changes the ASPK and the certificates but not the DSK or the DXK, so open sessions go on, and a new handshake uses the new certificates, verified through the chain of rotation statements.
+**Who may open whom.** A host takes a session from a device of its own account whose certificate verifies against the ASPK the host trusts, which the device list the host last read still shows, which no removal statement the host holds names, and which the host has not removed itself. For purpose 1 the host must also let itself be opened, which is the person's choice on the machine; every device takes purpose 2. A host learns of a removal from the change feed, which a nudge prompts, and closes that device's sessions at once. A client opens a session, of either purpose, only to a device whose certificate verifies, which the device list it last read still shows, which no removal statement it holds names, and which it has not removed itself, so that what a person types never goes to a removed machine. A new account key changes the ASPK and the certificates but not the DSK or the DXK, so open sessions go on, and a new handshake uses the new certificates, verified through the chain of rotation statements.
 
 ### Sealing
 
@@ -789,7 +791,7 @@ A `data` frame's body is the sealed plaintext, and a sealed `close` the same. Th
 lp("chord relay data v1") || lp(account id) || lp(from device) || lp(to device) || the frame's header (26 bytes)
 ```
 
-The body is the ciphertext followed by the 16-byte tag. Under one key a counter is never used twice: a session ends when a direction reaches 2^32 frames or when it is a day old, and the client opens another. A frame whose tag does not verify is dropped without a word, and its counter is not taken.
+The body is the ciphertext followed by the 16-byte tag. Under one key a counter is never used twice: a session ends when a direction reaches 2^32 frames or when it is a day old, and the client opens another. A receiver opens a frame before it holds, delivers or counts it. A frame whose tag does not verify is dropped without a word, and its counter is not taken, so a frame someone else sent cannot keep out the one it imitates.
 
 The plaintext of a `data` frame is a byte saying how the rest is written, then the records:
 
@@ -797,7 +799,7 @@ The plaintext of a `data` frame is a byte saying how the rest is written, then t
 compression (u8: 0 none, 1 zstd) || records, or one zstd frame of them
 ```
 
-The records of one frame are at most 1 MiB before compression, and a receiver that decompresses more than that closes the session. A sender compresses the records with zstd at level 3 when they are more than 512 bytes, and sends the compressed form when it makes the sealed frame fewer 5,120-byte units than the plain form would; otherwise it sends them plain. Compression comes before sealing, since sealed bytes do not compress. A frame's size still shows roughly how much it holds.
+The records of one frame are at most 1 MiB before compression, and a receiver that decompresses more than that closes the session. A sender compresses the records with zstd at level 3 when they are more than 512 bytes, and sends the compressed form when it makes the sealed frame fewer 5,120-byte units than the plain form would; otherwise it sends them plain. Compression comes before sealing, since sealed bytes do not compress. A frame whose plain form is one unit cannot be made fewer, so the frames of typing and of most streamed output go plain, and compression applies to bulk: file reads, diffs and a terminal printing fast. Each frame's records are compressed on their own, never with another frame's. A compressed frame's exact size shows how well its records compressed; see [The server](#the-server).
 
 Each record is `type (u8) || length (u32) || bytes`:
 
@@ -808,7 +810,7 @@ Each record is `type (u8) || length (u32) || bytes`:
 | 3 | a part of a record too large for one frame; the next part follows |
 | 4 | the last part of such a record |
 
-A record too large for the frame it would go in is written whole, type and length included, and cut into parts, each sent as a type 3 record but the last, which is type 4, in consecutive frames and with nothing between them. The receiver joins the parts and reads the result as one record. A record is at most 16 MiB, and a receiver closes the session on a larger one. A receiver skips a record of a type it does not know.
+A record too large for the frame it would go in is written whole, type and length included, and cut into parts, each sent as a type 3 record but the last, which is type 4, in consecutive frames and with nothing between them. The receiver joins the parts and reads the result as one record. A record is at most 16 MiB, and a receiver closes the session on a larger one. A receiver skips a record of a type it does not know. It closes the session with reason 9 when an opened frame does not read: a compression byte other than 0 or 1, a zstd frame that does not decode, a record whose length runs past the end of the records, or a part followed by anything other than the next part.
 
 The plaintext of a sealed `close` is its reason, one byte.
 
@@ -833,7 +835,7 @@ A session closed this way is a dropped connection as far as Chord's protocol is 
 
 ### Closing a session
 
-A `close` ends a session in its direction and both sides drop the session's keys. Sealed, with a counter in the direction's sequence, it carries one of these reasons; a reason a device does not know reads as 1:
+A `close` ends the session, and both sides drop its keys. Sealed, with a counter in the direction's sequence, it carries one of these reasons; a reason a device does not know reads as 1:
 
 | Reason | Means |
 |---|---|
@@ -845,8 +847,9 @@ A `close` ends a session in its direction and both sides drop the session's keys
 | 6 | the session reached its frames or its day |
 | 7 | the host's Chord is quitting |
 | 8 | the device was removed |
+| 9 | a frame's records could not be read |
 
-Before the keys exist a host refuses an `open` with a `close` whose counter is 0 and whose body is the reason in clear, 2 or 3. It is not authenticated, since a server that can drop the `accept` can stop a handshake anyway, so a client reads it as advice and shows it without acting on it beyond giving the session up.
+Before the keys exist a host refuses an `open` with a `close` whose counter is 0 and whose body is the reason in clear, 2 or 3. It is not authenticated, since a server that can drop the `accept` can stop a handshake anyway, so a client reads it as advice and shows it without acting on it beyond giving the session up. A device that holds the session's keys drops a `close` whose counter is 0.
 
 ### Removal
 
@@ -875,7 +878,7 @@ with at most 100 records. The other machine answers with one type 1 record:
 {"check": 1, "records": [{"kind": "agent", "id": "4f2c...", "version": 7, "deleted": false}]}
 ```
 
-where `version` is the version of the copy it last applied, 0 when it syncs the kind and holds no such record, and absent when it does not sync the kind; then it closes the session with reason 1. Where the other machine holds a higher version, the asking machine reads the record again, and when it is given the older version still, it says that the server is serving an older version than another machine holds, and does not offer to approve it. When no device answers in ten seconds, or none is connected, it shows the approval with a line saying that it could not check the version against another machine. A session record is checked the same way before resuming a session the machine has never held, since its transcript head is only as fresh as the record.
+where `version` is the highest version of the record the machine has read from the account, applied or waiting for approval, 0 when it syncs the kind and holds no such record, and absent when it does not sync the kind; then it closes the session with reason 1. Where the other machine holds a higher version, the asking machine reads the record again, and when it is given the older version still, it says that the server is serving an older version than another machine holds, and does not offer to approve it. When no device answers in ten seconds, or none is connected, it shows the approval with a line saying that it could not check the version against another machine. A session record is checked the same way before resuming a session the machine has never held, since its transcript head is only as fresh as the record.
 
 ### Limits and cost
 
@@ -901,7 +904,7 @@ The authorizer reserves a concurrency of 10 when the deployment reserves concurr
 
 ### Versions
 
-- **Frames.** The version byte is 1. Kinds, record types, flags and reasons are added without changing it, since a device drops a kind, skips a record type, ignores a flag and reads a reason it does not know as 1. A change that an older Chord would misread gets a new frame version, which an older Chord drops; the device that sends it learns from the other's `here` whether it reads it.
+- **Frames.** The version byte is 1. Kinds, record types, flags and reasons are added without changing it, since a device drops a kind, skips a record type, ignores a flag and reads a reason it does not know as 1. A change that an older Chord would misread gets a new frame version, which an older Chord drops; the device that sends it learns from the frames range in the other's `here` whether it reads it, and sends `here`, `gone` and `feed` as version 1 frames for as long as a version 1 reader may be connected.
 - **Labels.** Every signed and sealed byte string begins with a versioned label, `chord relay open v1` and its kin, and a changed form gets a new label, as elsewhere in this design.
 - **Topics.** The topics are under `chord/v1/`. A change an older Chord cannot follow goes under `chord/v2/`, and the authorizer's policy grants both while both are in use, as the API keeps `/v1` beside a `/v2`.
 - **The relay's minimum Chord version** is configuration of its own, so the relay can refuse a Chord too old for it without refusing that Chord sync. `GET /v1/relay` returns it.
@@ -1253,7 +1256,9 @@ Nothing is deployed from a laptop. The Deploy workflow builds the API and the is
 
 ### The server
 
-Whoever runs the server, or reaches its AWS account, sees: account ids, the GitHub hash and the key that makes it, so they can tell whether a given GitHub account has an account; when each device registered and was last seen, with its platform and Chord version; the kinds, ids, versions, sizes and write times of records; the size, segment count and upload times of each session's transcript; pairing times; the removal log, which names which device removed which and when; through the relay, which devices are connected and when, which device sends frames to which, whether a session is of Chord's protocol or a check, and the size and time of every frame; and the IP addresses of requests and relay connections as they pass, which no table or log keeps. Frame sizes and times show the rhythm of use, and in a terminal the rhythm of typing, since a keystroke goes at once; batching blurs streamed output and not keystrokes.
+Whoever runs the server, or reaches its AWS account, sees: account ids, the GitHub hash and the key that makes it, so they can tell whether a given GitHub account has an account; when each device registered and was last seen, with its platform and Chord version; the kinds, ids, versions, sizes and write times of records; the size, segment count and upload times of each session's transcript; pairing times; the removal log, which names which device removed which and when; through the relay, which devices are connected and when, which of them let themselves be opened and which versions each speaks, which device sends frames to which, whether a session is of Chord's protocol or a check, and the size and time of every frame; and the IP addresses of requests and relay connections as they pass, which no table or log keeps. Frame sizes and times show the rhythm of use, and in a terminal the rhythm of typing, since a keystroke goes at once; batching blurs streamed output and not keystrokes. Anyone on the network between a device and the relay sees the same sizes and times, since TLS does not hide them.
+
+A compressed frame's size also says how well its records compressed. Someone who sees sizes and can put text of their choosing into the same frame as a secret, such as lines in a log a terminal prints beside a token, can in principle learn the secret a little at a time from how the size changes over many such frames, as attacks on compression before encryption in TLS did. The exposure is held to frames of more than one unit, the bulk that [Sealing](#sealing) describes, and to records within one frame. See the open questions.
 
 They cannot read any record, label, transcript, asset or relay frame, cannot derive the account key, and cannot forge a record or a frame, because the envelopes and frames are authenticated and bound to their place. A relay session's keys come from an exchange signed by both devices' DSKs and from an ephemeral key that is thrown away, so a server that records frames cannot open them later even with a device's keys.
 
@@ -1279,7 +1284,7 @@ Opening a machine is running commands on it, by design. Who may do it rests on c
 
 ### Someone with a stolen access token
 
-An access token lets them connect to the relay as its device until it expires, within 15 minutes, and not refresh it. They can receive the frames sent to that device, which they cannot open, and the account's `here` frames, which say what the device list says. They cannot open or answer a session, which needs the device's DSK, nor publish a `here` as the device. Their connection takes the client id over from the device's own, and the device takes it back when it reconnects, so for as long as the token lives they can keep the device off the relay.
+An access token lets them connect to the relay as its device until it expires, within 15 minutes, and not refresh it; a connection made in its last five minutes lasts up to five minutes past it, since the broker cuts a connection no sooner than that. They can receive the frames sent to that device, which they cannot open, and the account's `here` frames, which say little beyond what the device list says. They cannot open or answer a session, which needs the device's DSK, nor publish a `here` as the device. Their connection takes the client id over from the device's own, and the device takes it back when it reconnects, so for as long as the token lives they can keep the device off the relay.
 
 ### Someone signed in to the GitHub account
 
@@ -1332,4 +1337,5 @@ Each has the recommendation this design follows.
 23. **Large answers.** At 409,600 bytes a second a 4 MiB file takes about ten seconds to arrive, and an 8 MiB image about twenty. Recommendation: accept it, and if it proves common, send large answers through S3: the host uploads the sealed body with a presigned URL and the frame carries the reference. A record type for raw media bytes would also take off the quarter base64 adds.
 24. **A meter per account.** Nothing counts a single account's relay use, and the relay has no cap per account. An IoT rule that samples one publish in a hundred into an hourly counter per account would cost under a sixth of the messages it samples from. Recommendation: do not build it until the budget alarm fires; `relay_blocked` is the remedy meanwhile, and a cap comes with paid plans.
 25. **Networks without ALPN.** MQTT on port 443 needs the ALPN protocol `mqtt`, which a TLS-inspecting proxy strips; MQTT over WebSockets works there. A domain configuration of type `SECURE_MQTT` with custom authentication may take MQTT on 443 without ALPN, and was not tried. Recommendation: WebSockets as the fallback, as described.
-26. **Tokens checked through the issuer.** That the authorizer accepts a token the issuer signed, for a device registered in the account table, has not been shown; its checks have run with tokens signed by test keys, against test accounts, with the same three reads. Recommendation: the first deployment of the relay connects a signed-in Chord with a real token before the relay is turned on for any account.
+26. **Tokens checked through the issuer.** That the authorizer accepts a token the issuer signed, for a device registered in the account table, has not been shown; its checks have run with tokens signed by test keys, against test accounts, with the same three reads. Neither has whether the `disconnectAfterInSeconds` an authorizer answers at a refresh counts from the connect or from the refresh, which decides whether a refresh can cut a connection short before the device renews it. Recommendation: the first deployment of the relay connects a signed-in Chord with a real token and holds the connection through two renewals before the relay is turned on for any account.
+27. **Compression and frame sizes.** Compressing before sealing lets someone who sees frame sizes and can place text of their choosing beside a secret in one bulk frame learn about the secret over many frames; see [The server](#the-server). Leaving type 2 records, a terminal's output, uncompressed would remove the case most likely to mix a secret with text from elsewhere, at the cost of a terminal printing fast using about thirteen times the units. Recommendation: compress as described, since it needs both sight of sizes and control over text in the same frame many times over, and leave terminal output plain if a terminal's floods prove rare in the recorded use of question 21.
