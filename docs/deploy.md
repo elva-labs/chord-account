@@ -1,6 +1,6 @@
 # Deploying
 
-Production is deployed only by the Deploy workflow, and the [dev stage](#the-dev-stage) only by the Deploy dev workflow. The Deploy workflow runs when CI has passed on `main`, and when started by hand from the Actions tab. Until `AWS_DEPLOY_ROLE_ARN`, `AWS_ACCOUNT_ID` and `ACCOUNT_DOMAIN` are set, every job in it is skipped and the run succeeds without touching AWS. A run that deploys also needs `GH_APP_CLIENT_ID`.
+Production is deployed only by the Deploy workflow, and the [dev stage](#the-dev-stage), which has an AWS account of its own, only by the Deploy dev workflow. The Deploy workflow runs when CI has passed on `main`, and when started by hand from the Actions tab. Until `AWS_DEPLOY_ROLE_ARN`, `AWS_ACCOUNT_ID` and `ACCOUNT_DOMAIN` are set, every job in it is skipped and the run succeeds without touching AWS. A run that deploys also needs `GH_APP_CLIENT_ID`.
 
 A run builds the sync API as a static musl binary and the issuer with Native AOT, both on an arm64 runner, then deploys the edge stack and the main stack with the CDK. The design's deployment section says what each stack holds.
 
@@ -14,7 +14,7 @@ A run builds the sync API as a static musl binary and the issuer with Native AOT
 
 ### The deploy role
 
-Its trust policy lets only this repository's `prod` and `dev` environments assume it:
+Its trust policy lets only one environment of this repository assume it, `prod` in production's account and `dev` in the dev stage's:
 
 ```json
 {
@@ -27,10 +27,7 @@ Its trust policy lets only this repository's `prod` and `dev` environments assum
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": [
-            "repo:elva-labs@<owner id>/chord-account@<repository id>:environment:prod",
-            "repo:elva-labs@<owner id>/chord-account@<repository id>:environment:dev"
-          ]
+          "token.actions.githubusercontent.com:sub": "repo:elva-labs@<owner id>/chord-account@<repository id>:environment:prod"
         }
       }
     }
@@ -38,7 +35,7 @@ Its trust policy lets only this repository's `prod` and `dev` environments assum
 }
 ```
 
-The subject carries the owner's and the repository's numeric ids, because GitHub issues tokens with an immutable subject for a repository created after 15 July 2026; a policy that names them without ids matches nothing, and the role cannot be assumed. `gh api repos/elva-labs/chord-account/actions/oidc/customization/sub` gives the prefix as GitHub sends it, to which `:environment:prod` and `:environment:dev` are added.
+The subject carries the owner's and the repository's numeric ids, because GitHub issues tokens with an immutable subject for a repository created after 15 July 2026; a policy that names them without ids matches nothing, and the role cannot be assumed. `gh api repos/elva-labs/chord-account/actions/oidc/customization/sub` gives the prefix as GitHub sends it, to which `:environment:prod`, or `:environment:dev` in the dev stage's account, is added.
 
 To deploy, it needs only to assume the roles the CDK bootstrap creates, and to store the GitHub App's client secret:
 
@@ -135,30 +132,41 @@ aws secretsmanager delete-secret --region eu-north-1 --secret-id chord-account/g
 
 ## The dev stage
 
-The dev stage is a second, separate deployment of the whole service, for trying changes before they reach production. It has its own tables, keys, bucket, functions, distribution and certificate, so an account made on it exists only there. It runs at `dev.<ACCOUNT_DOMAIN>`, and the Deploy dev workflow deploys it from whichever branch it is started on, only when started by hand.
+The dev stage is a second, separate deployment of the whole service, for trying changes before they reach production. It has its own AWS account, tables, keys, bucket, functions, distribution and certificate, so an account made on it exists only there. The Deploy dev workflow deploys it from whichever branch it is started on, only when started by hand.
 
-The CDK app takes the stage from the `stage` context value, which is `prod` when not given. Production's names do not depend on it. Any other stage adds its name to the stack names (`ChordAccount-dev`, `ChordAccountEdge-dev`), to the client secret's name (`chord-account/github-app-client-secret-dev`) and to the web ACL's metric names. Everything else in the stacks has a name CloudFormation generates from the stack's.
+The CDK app takes the stage from the `stage` context value, which is `prod` when not given. Production's names do not depend on it. Any other stage adds its name to the stack names (`ChordAccount-dev`, `ChordAccountEdge-dev`), to the client secret's name (`chord-account/github-app-client-secret-dev`) and to the web ACL's metric names, so two stages can stand in one account. Everything else in the stacks has a name CloudFormation generates from the stack's.
 
-It stands in production's AWS account and shares with production:
+It has, of its own:
 
-- the deploy role, whose permissions already cover the dev stage's client secret, and the CDK bootstrap;
-- the hosted zone, in which the main stack adds the dev domain's records and the edge stack validates its certificate;
-- the GitHub App, which has a callback URL for each domain, since the issuer sends its own in every request to GitHub;
-- the account's quotas and limits in each region: Lambda's concurrency, and the account-wide limits of CloudFront, WAF, API Gateway, DynamoDB, KMS and anything added later.
+- the AWS account, in the same organisation as production's, with its quotas and limits;
+- the GitHub OIDC provider, the deploy role, which only the `dev` environment can assume, and the CDK bootstrap;
+- a public hosted zone, whose name is the stage's domain, delegated from the parent domain's zone;
+- the `dev` environment of the repository, with the variables and the secret below.
 
-The dev stage's functions reserve no concurrency. With `RESERVE_CONCURRENCY` set to `true`, production's functions hold their reservations, and a load on the dev stage can use up only the unreserved part of the account's limit.
+It shares only the GitHub App, which has a callback URL for each domain, since the issuer sends its own in every request to GitHub. The stage has its own client secret of the App, so that either can be revoked alone.
 
-Because the role is shared, anyone who can start the Deploy dev workflow on a branch can change any stack in the account, production's included, by changing the workflow on that branch.
+The `dev` environment has no deployment branch rule. It holds these variables, which take the place of the repository's of the same name, and the secret `GH_APP_CLIENT_SECRET`:
 
-What it needs, beyond what production has:
+| Variable | Value |
+| --- | --- |
+| `AWS_ACCOUNT_ID` | The dev account's id. |
+| `AWS_DEPLOY_ROLE_ARN` | The dev account's deploy role. |
+| `ACCOUNT_DOMAIN` | The stage's domain, such as `chord-dev.example.com`. It is also the hosted zone's name. |
 
-1. The deploy role's trust policy names the `dev` environment, as above.
-2. The GitHub App has the callback URL `https://dev.<ACCOUNT_DOMAIN>/auth/github/callback` beside production's, and a second client secret for the dev stage, so that either can be revoked alone.
-3. The repository has an environment named `dev`, with no deployment branch rule, and on it the secret `GH_APP_CLIENT_SECRET` holding that second client secret.
+`GH_APP_CLIENT_ID` comes from the repository's variables, as the App is the same. The stage reserves no concurrency.
 
-It reads production's repository variables and needs none of its own. Its idle cost is about that of production's [fixed costs](costs.md#fixed-costs). Deleting its stacks leaves what [outlives a stack](#what-outlives-the-stack), under the dev stage's own names.
+### Setting it up
 
-A debug build of Chord signs in to it with `CHORD_ACCOUNT_ISSUER=https://dev.<ACCOUNT_DOMAIN>/`.
+1. Create the AWS account in the organisation.
+2. In it, create the GitHub OIDC provider and the deploy role, as [above](#the-deploy-role), with the trust policy naming the `dev` environment and the same permissions policy.
+3. Bootstrap `eu-north-1` and `us-east-1` with the CDK's `bootstrap` command, using an administrator of the account.
+4. Create the public hosted zone for the stage's domain, and delegate it: add NS records for the domain to the parent domain's zone, in the repository that manages that zone, with the four name servers the new zone lists.
+5. Add the callback URL `https://<domain>/auth/github/callback` to the GitHub App, and generate a second client secret for it.
+6. Create the `dev` environment and set its variables and `GH_APP_CLIENT_SECRET`.
+
+Its idle cost is about that of production's [fixed costs](costs.md#fixed-costs). Deleting its stacks leaves what [outlives a stack](#what-outlives-the-stack), under the dev stage's own names.
+
+A debug build of Chord signs in to it with `CHORD_ACCOUNT_ISSUER=https://<domain>/`.
 
 ## Idle cost
 
