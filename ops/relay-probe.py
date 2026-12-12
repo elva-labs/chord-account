@@ -170,6 +170,18 @@ class Probe:
             c2.publish(f"chord/v1/{ACCOUNT}/{d1}/{d1}", b"forged") == "Not authorized",
         )
         self.check(
+            "publishing as the API refused",
+            c2.publish(f"chord/v1/{ACCOUNT}/all/server", b"nudge") == "Not authorized",
+        )
+        self.check(
+            "subscribing to another device's topics refused",
+            c2.subscribe(f"chord/v1/{ACCOUNT}/{d1}/+") == "Not authorized",
+        )
+        self.check(
+            "subscribing to the whole account refused",
+            c2.subscribe(f"chord/v1/{ACCOUNT}/#") == "Not authorized",
+        )
+        self.check(
             "publishing to another account refused",
             c2.publish(f"chord/v1/{OFF_ACCOUNT}/{off}/{d2}", b"elsewhere") == "Not authorized",
         )
