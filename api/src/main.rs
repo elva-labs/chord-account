@@ -1,4 +1,4 @@
-use chord_account_api::{App, Clock, Config, Relay, Storage, handle};
+use chord_account_api::{App, Clock, Config, Keys, Relay, Storage, handle};
 use lambda_runtime::{Error, LambdaEvent, service_fn};
 use serde_json::Value;
 
@@ -39,9 +39,16 @@ async fn serve() -> Result<(), Error> {
                 .build(),
         )),
     };
+    let keys = config
+        .relay
+        .issuer
+        .as_deref()
+        .map(Keys::of_issuer)
+        .unwrap_or_default();
     let app = App {
         db: aws_sdk_dynamodb::Client::new(&aws),
         relay,
+        keys,
         storage: Storage::S3 {
             client: aws_sdk_s3::Client::new(&aws),
             bucket: config.bucket.clone(),

@@ -361,6 +361,30 @@ pub struct Meta {
     pub relay_blocked: bool,
 }
 
+/// Whether `META`'s `relay_blocked` cuts the account off from the relay. It
+/// is absent or 0 for an account that is not, and 1 for one that is. Any
+/// other value is logged and counts as a block, so that a block written
+/// wrongly still holds, and the account's other requests are not refused for
+/// it.
+pub fn relay_blocked(item: &Item) -> bool {
+    match item.get("relay_blocked") {
+        None => false,
+        Some(AttributeValue::N(value)) => match value.parse::<u64>() {
+            Ok(0) => false,
+            Ok(1) => true,
+            _ => malformed_block(),
+        },
+        Some(_) => malformed_block(),
+    }
+}
+
+fn malformed_block() -> bool {
+    tracing::error!(
+        "an account's relay_blocked is neither 0 nor 1, so the relay counts as blocked for it"
+    );
+    true
+}
+
 impl Meta {
     pub fn from_item(item: &Item) -> Result<Self> {
         let mut schemas = HashMap::new();
@@ -408,7 +432,7 @@ impl Meta {
             },
             settings,
             orphans_after: item.opt_str("orphans_after")?.map(str::to_owned),
-            relay_blocked: item.opt_num("relay_blocked")? == Some(1),
+            relay_blocked: relay_blocked(item),
         })
     }
 
@@ -1713,5 +1737,29 @@ mod tests {
         let cursor = encode_cursor("REC#note#a");
         assert_eq!(decode_cursor(&cursor).unwrap(), "REC#note#a");
         assert!(decode_cursor("!!").is_err());
+    }
+
+    #[test]
+    fn a_malformed_relay_block_counts_as_a_block() {
+        let meta = |value: Option<AttributeValue>| {
+            let mut item = key("ACCOUNT#a", META);
+            item.insert("signed_out_at".into(), n(0));
+            if let Some(value) = value {
+                item.insert("relay_blocked".into(), value);
+            }
+            Meta::from_item(&item).expect("META reads whatever relay_blocked holds")
+        };
+        assert!(!meta(None).relay_blocked);
+        assert!(!meta(Some(n(0))).relay_blocked);
+        assert!(meta(Some(n(1))).relay_blocked);
+        for malformed in [
+            AttributeValue::N("2".into()),
+            AttributeValue::N("1.5".into()),
+            AttributeValue::N("yes".into()),
+            AttributeValue::S("1".into()),
+            AttributeValue::Bool(true),
+        ] {
+            assert!(meta(Some(malformed.clone())).relay_blocked, "{malformed:?}");
+        }
     }
 }

@@ -9,7 +9,9 @@ using HttpMethod = Amazon.CDK.AWS.Apigatewayv2.HttpMethod;
 
 namespace Chord.Account.Infra;
 
-/// <summary>The issuer, the sync API, their storage, the pages and what puts them under one domain.</summary>
+/// <summary>
+/// The issuer, the sync API, their storage, the pages, the relay, and what puts them under one domain.
+/// </summary>
 internal sealed class MainStack : Stack
 {
     public const string OriginSecretHeader = "x-chord-origin-secret";
@@ -45,9 +47,13 @@ internal sealed class MainStack : Stack
         // Resolved by CloudFormation, so the value is in no template.
         var originSecret = storage.OriginSecret.SecretValue.UnsafeUnwrap();
 
+        var zone = settings.Zone(this);
+
         var issuer = Issuer(settings, storage, issuerUrl, originSecret);
-        var syncEnvironment = SyncEnvironment(settings, storage, originSecret);
+        var relay = new Relay(this, "Relay", settings, storage, issuerUrl, zone, CodePath(settings, "api"));
+        var syncEnvironment = SyncEnvironment(settings, storage, originSecret, relay);
         var api = SyncApi(settings, storage, syncEnvironment);
+        Relay.AllowEndingConnections(api);
         var sweeper = Sweeper(settings, storage, syncEnvironment);
 
         var issuerHttp = NewHttpApi("IssuerHttpApi", "Chord account: the issuer");
@@ -88,7 +94,7 @@ internal sealed class MainStack : Stack
         });
 
         var web = new Web(this, "Web", new WebProps(
-            settings.Domain, settings.Zone(this), edge, issuerHttp, syncHttp, originSecret));
+            settings.Domain, zone, edge, issuerHttp, syncHttp, originSecret));
 
         // API Gateway reads the issuer's discovery document and key set at the domain when it creates or updates the
         // authorizer, and refuses the authorizer when they do not answer. The authorizer waits for the check that
@@ -98,6 +104,14 @@ internal sealed class MainStack : Stack
         foreach (var authorizer in syncHttp.Node.FindAll().OfType<CfnAuthorizer>())
         {
             authorizer.Node.AddDependency(ready.Check);
+        }
+
+        // What the relay's workflows read to find the table and the endpoint they work on.
+        _ = new CfnOutput(this, "AccountTable", new CfnOutputProps { Value = storage.AccountTable.TableName });
+        _ = new CfnOutput(this, "RelayDataEndpoint", new CfnOutputProps { Value = relay.DataEndpoint });
+        if (settings.RelayProbe)
+        {
+            _ = new CfnOutput(this, "SigningKey", new CfnOutputProps { Value = storage.SigningKey.KeyArn });
         }
     }
 
@@ -176,14 +190,15 @@ internal sealed class MainStack : Stack
 
     /// <summary>The sync API and the sweep are one program, and both are given the same.</summary>
     private static Dictionary<string, string> SyncEnvironment(
-        Settings settings, Storage storage, string originSecret)
+        Settings settings, Storage storage, string originSecret, Relay relay)
     {
-        var environment = new Dictionary<string, string>
+        var environment = new Dictionary<string, string>(relay.Environment)
         {
             ["CHORD_ORIGIN_SECRET"] = originSecret,
             ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
             ["CHORD_BUCKET"] = storage.Bucket.BucketName,
             ["CHORD_MIN_VERSION"] = settings.MinChordVersion,
+            ["CHORD_RELAY_DATA_ENDPOINT"] = relay.DataEndpoint,
         };
         foreach (var (name, value) in Limits)
         {

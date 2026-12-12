@@ -16,9 +16,10 @@ use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, BillingMode, GlobalSecondaryIndex, KeySchemaElement,
     KeyType, Projection, ProjectionType, ScalarAttributeType,
 };
+use base64::Engine as _;
 use chord_account_api::relay::Connections;
 use chord_account_api::storage::{Memory, Object};
-use chord_account_api::{App, Budget, Clock, Config, Relay, Storage, handle, signing, sweep};
+use chord_account_api::{App, Budget, Clock, Config, Keys, Relay, Storage, handle, signing, sweep};
 use chord_account_wire::{
     AccountKeys, AccountSettings, AnswerPairing, Asset, AssetList, BeginAsset, BeginSegment, Bytes,
     Change, Changes, CommitResult, CreateKeys, DeclinePairing, DeviceCertificate, DeviceList,
@@ -132,6 +133,7 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
             db,
             storage: Storage::Memory(bucket.clone()),
             relay: Relay::Memory(relay.clone()),
+            keys: Keys::fixed(include_str!("vectors/relay/jwks.json")),
             config,
             clock: Clock::fixed(NOW),
         },
@@ -1282,6 +1284,460 @@ async fn every_removal_with_the_relay_failing() {
         .error(401, ErrorCode::Unauthorized);
 
     assert!(account.relay.ended().is_empty());
+}
+
+const ISSUER: &str = "https://account.example.com/";
+const IOT_ARN: &str = "arn:aws:iot:eu-north-1:123456789012";
+
+/// An access token for `device` of `account`, signed with the tests' key,
+/// with `change` applied to its claims.
+fn access_token(account: Id, device: Id, change: impl FnOnce(&mut Value)) -> String {
+    let mut claims = json!({
+        "iss": ISSUER,
+        "aud": "chord-account-api",
+        "sub": account.to_string(),
+        "did": device.to_string(),
+        "scope": "openid offline_access chord.sync",
+        "iat": NOW - 60,
+        "exp": NOW + 840,
+        "auth_time": NOW - 3600,
+        "client_id": "chord",
+    });
+    change(&mut claims);
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("test-key".into());
+    header.typ = Some("at+jwt".into());
+    let key = jsonwebtoken::EncodingKey::from_rsa_der(include_bytes!("vectors/relay/key.der"));
+    jsonwebtoken::encode(&header, &claims, &key).expect("the token is signed")
+}
+
+/// IoT's call to the authorizer for a connect with `client_id`,
+/// `username` and `token`.
+fn connect(client_id: &str, username: &str, token: &str) -> Value {
+    json!({
+        "token": null,
+        "signatureVerified": false,
+        "protocols": ["tls", "mqtt"],
+        "protocolData": {
+            "tls": { "serverName": "relay.account.example.com" },
+            "mqtt": {
+                "username": username,
+                "password": base64::engine::general_purpose::STANDARD.encode(token),
+                "clientId": client_id,
+            },
+        },
+        "connectionMetadata": { "id": "e5a2c3f1-0000-4000-8000-000000000000" },
+    })
+}
+
+/// The relay set up for the tests' account, and anything in `more`.
+async fn relay_account(more: &[(&str, &str)]) -> Option<Account> {
+    let listed = Id::from([0xA0; 16]).to_string();
+    let mut env = vec![
+        ("CHORD_RELAY_HOST", "relay.account.example.com"),
+        ("CHORD_RELAY_ACCOUNTS", listed.as_str()),
+        ("CHORD_RELAY_MIN_VERSION", "1.3.0"),
+        ("CHORD_ISSUER", ISSUER),
+        ("CHORD_RELAY_IOT_ARN", IOT_ARN),
+    ];
+    env.retain(|(name, _)| !more.iter().any(|(other, _)| other == name));
+    env.extend_from_slice(more);
+    account(&env).await
+}
+
+#[tokio::test]
+async fn the_relay_authorizer_allows_a_registered_device() {
+    let Some(account) = relay_account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+
+    let token = access_token(account.id, a, |_| {});
+    let answer = handle(&account.app, connect(&a.to_string(), "?v=1.4.0", &token)).await;
+    let hex = |id: Id| -> String { id.as_bytes().iter().map(|b| format!("{b:02x}")).collect() };
+    assert_eq!(answer["isAuthenticated"], true, "{answer}");
+    assert_eq!(
+        answer["principalId"],
+        format!("{}{}", hex(account.id), hex(a))
+    );
+    assert_eq!(answer["refreshAfterInSeconds"], 300);
+    assert_eq!(answer["disconnectAfterInSeconds"], 840);
+    let policies = answer["policyDocuments"]
+        .as_array()
+        .expect("a list of policies");
+    assert_eq!(policies.len(), 1);
+    let policy: Value =
+        serde_json::from_str(policies[0].as_str().expect("a policy is a string")).unwrap();
+    let (acc, dev) = (account.id, a);
+    assert_eq!(
+        policy,
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                { "Effect": "Allow", "Action": "iot:Connect", "Resource": format!("{IOT_ARN}:client/{dev}") },
+                { "Effect": "Allow", "Action": "iot:Publish", "Resource": format!("{IOT_ARN}:topic/chord/v1/{acc}/*/{dev}") },
+                { "Effect": "Allow", "Action": "iot:Subscribe", "Resource": [
+                    format!("{IOT_ARN}:topicfilter/chord/v1/{acc}/{dev}/+"),
+                    format!("{IOT_ARN}:topicfilter/chord/v1/{acc}/all/+"),
+                ] },
+                { "Effect": "Allow", "Action": "iot:Receive", "Resource": [
+                    format!("{IOT_ARN}:topic/chord/v1/{acc}/{dev}/*"),
+                    format!("{IOT_ARN}:topic/chord/v1/{acc}/all/*"),
+                ] },
+            ],
+        })
+    );
+
+    // A token about to expire still gets IoT's least disconnect time, and
+    // a refresh brings the same token as the connect did.
+    let late = access_token(account.id, a, |claims| claims["exp"] = json!(NOW + 30));
+    let answer = handle(&account.app, connect(&a.to_string(), "?v=1.4.0&x=y", &late)).await;
+    assert_eq!(answer["isAuthenticated"], true, "{answer}");
+    assert_eq!(answer["disconnectAfterInSeconds"], 300);
+
+    // A scope given as a list, and on for every account.
+    let Some(every) = relay_account(&[("CHORD_RELAY_ACCOUNTS", "*")]).await else {
+        return;
+    };
+    every.first_machine(a).await;
+    let listed = access_token(every.id, a, |claims| {
+        claims["scope"] = json!(["chord.sync", "offline_access"]);
+    });
+    let answer = handle(&every.app, connect(&a.to_string(), "?v=1.3.0", &listed)).await;
+    assert_eq!(answer["isAuthenticated"], true, "{answer}");
+}
+
+#[tokio::test]
+async fn the_relay_authorizer_refuses() {
+    let Some(account) = relay_account(&[]).await else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+    let refused = |answer: Value, what: &str| {
+        assert_eq!(answer, json!({ "isAuthenticated": false }), "{what}");
+    };
+    let good = access_token(account.id, a, |_| {});
+    let id = a.to_string();
+    let ask = |client: String, username: &str, token: String| {
+        let event = connect(&client, username, &token);
+        let app = account.app.clone();
+        async move { handle(&app, event).await }
+    };
+    assert_eq!(
+        ask(id.clone(), "?v=1.4.0", good.clone()).await["isAuthenticated"],
+        true
+    );
+
+    refused(ask(id.clone(), "?v=1.4.0", String::new()).await, "no token");
+    refused(
+        ask(id.clone(), "?v=1.4.0", "not.a.token".into()).await,
+        "not a token",
+    );
+    let mut forged = good.clone();
+    forged.truncate(forged.len() - 4);
+    forged.push_str("AAAA");
+    refused(
+        ask(id.clone(), "?v=1.4.0", forged).await,
+        "a broken signature",
+    );
+    for (what, change) in [
+        (
+            "another issuer",
+            ("iss", json!("https://elsewhere.example.com/")),
+        ),
+        ("another audience", ("aud", json!("someone-else"))),
+        ("expired", ("exp", json!(NOW))),
+        ("no scope", ("scope", json!("openid offline_access"))),
+        ("sub not an id", ("sub", json!("account"))),
+        ("did not an id", ("did", json!("device"))),
+        ("no did", ("did", Value::Null)),
+        ("no auth_time", ("auth_time", Value::Null)),
+    ] {
+        let token = access_token(account.id, a, |claims| {
+            if change.1.is_null() {
+                claims.as_object_mut().unwrap().remove(change.0);
+            } else {
+                claims[change.0] = change.1.clone();
+            }
+        });
+        refused(ask(id.clone(), "?v=1.4.0", token).await, what);
+    }
+
+    // Another device's client id, and the version.
+    refused(
+        ask(b.to_string(), "?v=1.4.0", good.clone()).await,
+        "another client id",
+    );
+    refused(ask(id.clone(), "", good.clone()).await, "no version");
+    refused(
+        ask(id.clone(), "?v=", good.clone()).await,
+        "an empty version",
+    );
+    refused(
+        ask(id.clone(), "?v=soon", good.clone()).await,
+        "not a version",
+    );
+    refused(ask(id.clone(), "?v=1.2.9", good.clone()).await, "too old");
+
+    // A device that has not registered, and one that was removed.
+    refused(
+        ask(
+            c.to_string(),
+            "?v=1.4.0",
+            access_token(account.id, c, |_| {}),
+        )
+        .await,
+        "not registered",
+    );
+    let b_token = access_token(account.id, b, |_| {});
+    assert_eq!(
+        ask(b.to_string(), "?v=1.4.0", b_token.clone()).await["isAuthenticated"],
+        true
+    );
+    let removed = account
+        .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    refused(ask(b.to_string(), "?v=1.4.0", b_token).await, "removed");
+
+    // A sign-out everywhere after the sign-in.
+    let earlier = access_token(account.id, a, |claims| {
+        claims["auth_time"] = json!(NOW - 7200)
+    });
+    account
+        .app
+        .db
+        .update_item()
+        .table_name(&account.app.config.table)
+        .key("pk", AttributeValue::S(account.pk()))
+        .key("sk", AttributeValue::S("META".into()))
+        .update_expression("SET signed_out_at = :t")
+        .expression_attribute_values(":t", AttributeValue::N((NOW - 5000).to_string()))
+        .send()
+        .await
+        .expect("signed_out_at is written");
+    refused(ask(id.clone(), "?v=1.4.0", earlier).await, "signed out");
+    assert_eq!(
+        ask(id.clone(), "?v=1.4.0", good.clone()).await["isAuthenticated"],
+        true
+    );
+
+    // An account the relay is not on for, or that does not exist.
+    let other = Id::from([0xB0; 16]);
+    refused(
+        ask(id.clone(), "?v=1.4.0", access_token(other, a, |_| {})).await,
+        "not listed",
+    );
+    let Some(unlisted) = relay_account(&[("CHORD_RELAY_ACCOUNTS", "")]).await else {
+        return;
+    };
+    unlisted.first_machine(a).await;
+    refused(
+        handle(
+            &unlisted.app,
+            connect(&id, "?v=1.4.0", &access_token(unlisted.id, a, |_| {})),
+        )
+        .await,
+        "the relay off",
+    );
+    let Some(missing) = relay_account(&[("CHORD_RELAY_ACCOUNTS", "*")]).await else {
+        return;
+    };
+    refused(
+        handle(
+            &missing.app,
+            connect(&id, "?v=1.4.0", &access_token(other, a, |_| {})),
+        )
+        .await,
+        "no such account",
+    );
+
+    // Without the issuer or the ARN, nothing is allowed.
+    for unset in ["CHORD_ISSUER", "CHORD_RELAY_IOT_ARN"] {
+        let Some(unconfigured) = relay_account(&[(unset, "")]).await else {
+            return;
+        };
+        unconfigured.first_machine(a).await;
+        refused(
+            handle(
+                &unconfigured.app,
+                connect(&id, "?v=1.4.0", &access_token(unconfigured.id, a, |_| {})),
+            )
+            .await,
+            unset,
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_relay_block_refuses_the_relay_and_nothing_else() {
+    let Some(account) = relay_account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let token = access_token(account.id, a, |_| {});
+    let block = |value: AttributeValue| {
+        account
+            .app
+            .db
+            .update_item()
+            .table_name(&account.app.config.table)
+            .key("pk", AttributeValue::S(account.pk()))
+            .key("sk", AttributeValue::S("META".into()))
+            .update_expression("SET relay_blocked = :v")
+            .expression_attribute_values(":v", value)
+            .send()
+    };
+    let allowed = || async {
+        handle(&account.app, connect(&a.to_string(), "?v=1.4.0", &token)).await["isAuthenticated"]
+            == true
+    };
+    assert!(allowed().await);
+
+    for (value, blocked) in [
+        (AttributeValue::N("1".into()), true),
+        (AttributeValue::N("0".into()), false),
+        (AttributeValue::N("2".into()), true),
+        (AttributeValue::S("1".into()), true),
+        (AttributeValue::S("no".into()), true),
+        (AttributeValue::Bool(false), true),
+    ] {
+        block(value.clone())
+            .await
+            .expect("relay_blocked is written");
+        assert_eq!(!allowed().await, blocked, "{value:?}");
+        let config: RelayConfig = relay(&account, a, VERSION).await.ok(200);
+        let state = if blocked {
+            RelayState::Blocked
+        } else {
+            RelayState::On
+        };
+        assert_eq!(config.state, state, "{value:?}");
+        // The account's other requests go on.
+        let devices = account.get(a, "/v1/devices").await;
+        assert_eq!(devices.status, 200, "{value:?}: {}", devices.body);
+    }
+}
+
+#[tokio::test]
+async fn the_relay_authorizer_fails_closed() {
+    let Some(account) = relay_account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let id = a.to_string();
+    let token = access_token(account.id, a, |_| {});
+    let allowed = |app: App, token: String| {
+        let event = connect(&id, "?v=1.4.0", &token);
+        async move { handle(&app, event).await["isAuthenticated"] == true }
+    };
+    assert!(allowed(account.app.clone(), token.clone()).await);
+
+    // A token signed another way, or with a key the issuer does not publish.
+    let claims: Value = {
+        let payload = token.split('.').nth(1).expect("a payload");
+        serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .expect("base64url"),
+        )
+        .expect("JSON")
+    };
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+    header.kid = Some("test-key".into());
+    let hmac = jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(include_bytes!("vectors/relay/jwks.json"))
+            .expect("an HMAC key"),
+    )
+    .expect("the token is signed");
+    assert!(!allowed(account.app.clone(), hmac).await, "HS256");
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("another-key".into());
+    let unknown = jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_rsa_der(include_bytes!("vectors/relay/key.der")),
+    )
+    .expect("the token is signed");
+    assert!(
+        !allowed(account.app.clone(), unknown).await,
+        "an unknown kid"
+    );
+
+    // A table that cannot be read.
+    let mut unreadable = account.app.clone();
+    unreadable.config.table = "chord-account-missing".into();
+    assert!(!allowed(unreadable, token.clone()).await, "no table");
+
+    let put = |sk: String, attribute: Option<(&str, AttributeValue)>| {
+        let mut request = account
+            .app
+            .db
+            .put_item()
+            .table_name(&account.app.config.table)
+            .item("pk", AttributeValue::S(account.pk()))
+            .item("sk", AttributeValue::S(sk));
+        if let Some((name, value)) = attribute {
+            request = request.item(name, value);
+        }
+        request.send()
+    };
+
+    // A REVOKED item whose ttl has passed no longer counts, and one whose
+    // ttl does not read counts as a removal.
+    let revoked = format!("REVOKED#{a}");
+    for (ttl, removed) in [
+        (Some(AttributeValue::N((NOW - 1).to_string())), false),
+        (Some(AttributeValue::N(NOW.to_string())), false),
+        (Some(AttributeValue::N((NOW + 1).to_string())), true),
+        (None, true),
+        (Some(AttributeValue::S("later".into())), true),
+    ] {
+        put(revoked.clone(), ttl.clone().map(|ttl| ("ttl", ttl)))
+            .await
+            .expect("REVOKED is written");
+        assert_eq!(
+            !allowed(account.app.clone(), token.clone()).await,
+            removed,
+            "{ttl:?}"
+        );
+    }
+    account
+        .app
+        .db
+        .delete_item()
+        .table_name(&account.app.config.table)
+        .key("pk", AttributeValue::S(account.pk()))
+        .key("sk", AttributeValue::S(revoked))
+        .send()
+        .await
+        .expect("REVOKED is deleted");
+    assert!(allowed(account.app.clone(), token.clone()).await);
+
+    // A signed_out_at that does not read.
+    account
+        .app
+        .db
+        .update_item()
+        .table_name(&account.app.config.table)
+        .key("pk", AttributeValue::S(account.pk()))
+        .key("sk", AttributeValue::S("META".into()))
+        .update_expression("SET signed_out_at = :t")
+        .expression_attribute_values(":t", AttributeValue::S("0".into()))
+        .send()
+        .await
+        .expect("signed_out_at is written");
+    assert!(
+        !allowed(account.app.clone(), token).await,
+        "a malformed signed_out_at"
+    );
 }
 
 /// `GET /v1/relay` from `device`, with `version` as its `Chord-Version`.
