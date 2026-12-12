@@ -1623,6 +1623,123 @@ async fn a_relay_block_refuses_the_relay_and_nothing_else() {
     }
 }
 
+#[tokio::test]
+async fn the_relay_authorizer_fails_closed() {
+    let Some(account) = relay_account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let id = a.to_string();
+    let token = access_token(account.id, a, |_| {});
+    let allowed = |app: App, token: String| {
+        let event = connect(&id, "?v=1.4.0", &token);
+        async move { handle(&app, event).await["isAuthenticated"] == true }
+    };
+    assert!(allowed(account.app.clone(), token.clone()).await);
+
+    // A token signed another way, or with a key the issuer does not publish.
+    let claims: Value = {
+        let payload = token.split('.').nth(1).expect("a payload");
+        serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .expect("base64url"),
+        )
+        .expect("JSON")
+    };
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+    header.kid = Some("test-key".into());
+    let hmac = jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(include_bytes!("vectors/relay/jwks.json"))
+            .expect("an HMAC key"),
+    )
+    .expect("the token is signed");
+    assert!(!allowed(account.app.clone(), hmac).await, "HS256");
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("another-key".into());
+    let unknown = jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_rsa_der(include_bytes!("vectors/relay/key.der")),
+    )
+    .expect("the token is signed");
+    assert!(
+        !allowed(account.app.clone(), unknown).await,
+        "an unknown kid"
+    );
+
+    // A table that cannot be read.
+    let mut unreadable = account.app.clone();
+    unreadable.config.table = "chord-account-missing".into();
+    assert!(!allowed(unreadable, token.clone()).await, "no table");
+
+    let put = |sk: String, attribute: Option<(&str, AttributeValue)>| {
+        let mut request = account
+            .app
+            .db
+            .put_item()
+            .table_name(&account.app.config.table)
+            .item("pk", AttributeValue::S(account.pk()))
+            .item("sk", AttributeValue::S(sk));
+        if let Some((name, value)) = attribute {
+            request = request.item(name, value);
+        }
+        request.send()
+    };
+
+    // A REVOKED item whose ttl has passed no longer counts, and one whose
+    // ttl does not read counts as a removal.
+    let revoked = format!("REVOKED#{a}");
+    for (ttl, removed) in [
+        (Some(AttributeValue::N((NOW - 1).to_string())), false),
+        (Some(AttributeValue::N(NOW.to_string())), false),
+        (Some(AttributeValue::N((NOW + 1).to_string())), true),
+        (None, true),
+        (Some(AttributeValue::S("later".into())), true),
+    ] {
+        put(revoked.clone(), ttl.clone().map(|ttl| ("ttl", ttl)))
+            .await
+            .expect("REVOKED is written");
+        assert_eq!(
+            !allowed(account.app.clone(), token.clone()).await,
+            removed,
+            "{ttl:?}"
+        );
+    }
+    account
+        .app
+        .db
+        .delete_item()
+        .table_name(&account.app.config.table)
+        .key("pk", AttributeValue::S(account.pk()))
+        .key("sk", AttributeValue::S(revoked))
+        .send()
+        .await
+        .expect("REVOKED is deleted");
+    assert!(allowed(account.app.clone(), token.clone()).await);
+
+    // A signed_out_at that does not read.
+    account
+        .app
+        .db
+        .update_item()
+        .table_name(&account.app.config.table)
+        .key("pk", AttributeValue::S(account.pk()))
+        .key("sk", AttributeValue::S("META".into()))
+        .update_expression("SET signed_out_at = :t")
+        .expression_attribute_values(":t", AttributeValue::S("0".into()))
+        .send()
+        .await
+        .expect("signed_out_at is written");
+    assert!(
+        !allowed(account.app.clone(), token).await,
+        "a malformed signed_out_at"
+    );
+}
+
 /// `GET /v1/relay` from `device`, with `version` as its `Chord-Version`.
 async fn relay(account: &Account, device: Id, version: &str) -> Answer {
     let mut event = account.event(device, "GET", "/v1/relay", None);
