@@ -12,7 +12,8 @@ namespace Chord.Account.Infra;
 /// ACL's metrics, so that it can stand in the same AWS account without touching production.
 /// Without a <c>domain</c> context value the app synthesises for a name that cannot be deployed, with stand-ins
 /// for the functions, so that synthesis needs nothing but the repository. The functions reserve concurrency only
-/// when the <c>reserveConcurrency</c> context value is <c>true</c>.
+/// when the <c>reserveConcurrency</c> context value is <c>true</c>. The relay is on only for the accounts the
+/// <c>relayAccounts</c> context value lists, and for none when it is not given.
 /// </remarks>
 internal sealed partial record Settings(
     string Stage,
@@ -22,7 +23,13 @@ internal sealed partial record Settings(
     string GitHubClientId,
     string MinChordVersion,
     bool ReserveConcurrency,
-    bool IsPlaceholder)
+    bool IsPlaceholder,
+    string MinRelayChordVersion,
+    string RelayAccounts,
+    int RelayBudget,
+    string? AlarmEmail,
+    string GitHubSubject,
+    bool RelayProbe)
 {
     public const string EdgeRegion = "us-east-1";
     public const string MainRegion = "eu-north-1";
@@ -46,16 +53,70 @@ internal sealed partial record Settings(
             throw new InvalidOperationException("A domain needs the githubClientId context value: sign-in is by GitHub.");
         }
 
+        var minChordVersion = Version(app, "minChordVersion");
+        var minRelayChordVersion = Version(app, "minRelayChordVersion");
+
+        var relayProbe = Flag(app, "relayProbe");
+        if (relayProbe && stage == Production)
+        {
+            throw new InvalidOperationException("The relay probe is for a stage other than production.");
+        }
+
+        var relayAccounts = Context(app, "relayAccounts")?.Trim() ?? "";
+        var listed = relayAccounts.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (relayAccounts != "*" && !listed.All(AccountId().IsMatch))
+        {
+            throw new InvalidOperationException(
+                $"The relayAccounts context value is * or account ids separated by commas, not '{relayAccounts}'.");
+        }
+
+        if (relayProbe && relayAccounts != "*")
+        {
+            listed = listed.Append(RelayProbeAccount).Distinct().ToArray();
+        }
+
+        var budget = Context(app, "relayBudget") ?? "0";
+        if (!int.TryParse(budget, System.Globalization.NumberStyles.None, null, out var relayBudget) || relayBudget < 1)
+        {
+            throw new InvalidOperationException($"The relayBudget context value is a whole number of US dollars, not '{budget}'.");
+        }
+
+        var gitHubSubject = Context(app, "githubSubject")
+            ?? throw new InvalidOperationException("The githubSubject context value names the repository GitHub's tokens come from.");
+
         return new Settings(
             stage,
             domain,
             Context(app, "hostedZone") ?? domain,
             Environment("CDK_DEFAULT_ACCOUNT"),
             gitHubClientId ?? "",
-            Context(app, "minChordVersion") ?? "0.0.0",
+            minChordVersion,
             Flag(app, "reserveConcurrency"),
-            isPlaceholder);
+            isPlaceholder,
+            minRelayChordVersion,
+            relayAccounts == "*" ? "*" : string.Join(',', listed),
+            relayBudget,
+            Context(app, "alarmEmail"),
+            gitHubSubject,
+            relayProbe);
     }
+
+    /// <summary>
+    /// The account the relay probe signs in as, which the relay is on for wherever the probe is. The probe's other
+    /// account, which the relay is not on for, is <see cref="RelayProbeOffAccount"/>. Neither is an account anyone
+    /// signed in to: both are made by the probe.
+    /// </summary>
+    public const string RelayProbeAccount = "cHJvYmUtcmVsYXktb24hIQ";
+
+    public const string RelayProbeOffAccount = "cHJvYmUtcmVsYXktb2ZmIQ";
+
+    public string RelayDomain => $"relay.{Domain}";
+
+    /// <summary>The custom authorizer's name and the domain configuration's, which IoT keys by name.</summary>
+    public string RelayName => Staged("chord-relay");
+
+    /// <summary>The GitHub environment a stage deploys from, and that its roles for workflows trust.</summary>
+    public string GitHubEnvironment => IsProduction ? "prod" : Stage;
 
     public bool IsProduction => Stage == Production;
 
@@ -87,6 +148,21 @@ internal sealed partial record Settings(
 
     [GeneratedRegex("^[a-z][a-z0-9]{0,15}$")]
     private static partial Regex StageName();
+
+    [GeneratedRegex("^[A-Za-z0-9_-]{22}$")]
+    private static partial Regex AccountId();
+
+    /// <summary>A version as the API reads one: up to three numbers, a pre-release and build metadata.</summary>
+    [GeneratedRegex(@"^[0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")]
+    private static partial Regex VersionText();
+
+    private static string Version(App app, string name)
+    {
+        var version = Context(app, name) ?? "0.0.0";
+        return VersionText().IsMatch(version)
+            ? version
+            : throw new InvalidOperationException($"The {name} context value is a version, not '{version}'.");
+    }
 
     private static bool Flag(App app, string name) =>
         Context(app, name)?.ToLowerInvariant() switch

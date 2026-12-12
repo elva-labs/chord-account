@@ -28,7 +28,15 @@ internal static partial class Checks
             + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTableV2"),
         ("dynamodb:Query", "StorageAccountTableV2/index/sweep"),
         ("s3:GetObject s3:PutObject", "StorageBucketV2/a/*"),
-        ("s3:GetObject s3:PutObject", "StorageBucketV2/t/*"));
+        ("s3:GetObject s3:PutObject", "StorageBucketV2/t/*"),
+        ("iot:DeleteConnection", IotClients));
+
+    /// <summary>Every client of IoT in the stack's account and region, as <see cref="Render"/> writes it.</summary>
+    private const string IotClients = "arn:AWS::Partition:iot:AWS::Region:AWS::AccountId:client/*";
+
+    private static readonly string[] AuthorizerGrants = Grants(
+        ("logs:CreateLogStream logs:PutLogEvents", "RelayAuthorizerLogs"),
+        ("dynamodb:GetItem", "StorageAccountTableV2"));
 
     private static readonly string[] SweeperGrants = Grants(
         ("logs:CreateLogStream logs:PutLogEvents", "SweeperLogs"),
@@ -56,7 +64,7 @@ internal static partial class Checks
         var edge = Read(settings.EdgeStackName);
         var main = Read(settings.MainStackName);
 
-        Edge(edge);
+        Edge(edge, settings);
         Require(!main.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");
         Tables(main);
         Buckets(main);
@@ -64,10 +72,11 @@ internal static partial class Checks
         Functions(main, settings);
         Apis(main, $"https://{settings.Domain}/");
         Distribution(main);
-        Records(main, $"{settings.Domain}.");
+        Records(main, settings);
+        RelayParts(main, settings);
     }
 
-    private static void Edge(Template edge)
+    private static void Edge(Template edge, Settings settings)
     {
         var acl = edge.Single("AWS::WAFv2::WebACL");
         Require(Text(acl["Scope"]) == "CLOUDFRONT", "the web ACL is for CloudFront");
@@ -85,6 +94,20 @@ internal static partial class Checks
             "no request is sampled");
         Require(!edge.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");
         Require(edge.OfType("AWS::CertificateManager::Certificate").Count() == 1, "there is one certificate");
+
+        var budget = edge.Single("AWS::Budgets::Budget");
+        var notifications = budget["NotificationsWithSubscribers"]!.AsArray()
+            .Select(notification => $"{Text(notification!["Notification"]!["NotificationType"])} "
+                + $"{Text(notification["Notification"]!["Threshold"])} "
+                + Render(notification["Subscribers"]!.AsArray().Single()!["Address"]))
+            .Order();
+        Require(
+            Text(budget["Budget"]!["BudgetType"]) == "COST"
+                && Text(budget["Budget"]!["TimeUnit"]) == "MONTHLY"
+                && Text(budget["Budget"]!["BudgetLimit"]!["Amount"]) == settings.RelayBudget.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                && budget["Budget"]!["CostFilters"]!.ToJsonString() == """{"Service":["AWS IoT"]}"""
+                && notifications.SequenceEqual(new[] { "ACTUAL 80 BudgetTopic", "FORECASTED 100 BudgetTopic" }),
+            $"the budget of ${settings.RelayBudget} a month for IoT notifies at 80% spent and at all of it forecast");
     }
 
     private static void Tables(Template main)
@@ -204,9 +227,10 @@ internal static partial class Checks
         var expected = new[]
         {
             ("Issuer", IssuerGrants, 29, 20), ("Api", ApiGrants, 29, 50), ("Sweeper", SweeperGrants, 300, 1),
+            ("RelayAuthorizer", AuthorizerGrants, 5, 10),
         };
         Require(main.Resources.Count(resource => Short(resource.Key).EndsWith("Function", StringComparison.Ordinal)
-            && Text(resource.Value!["Type"]) == "AWS::Lambda::Function") == expected.Length, "there are three functions");
+            && Text(resource.Value!["Type"]) == "AWS::Lambda::Function") == expected.Length, "there are four functions");
         foreach (var (name, grants, timeout, reserved) in expected)
         {
             var function = main.Named($"{name}Function")["Properties"]!;
@@ -257,11 +281,45 @@ internal static partial class Checks
                 Require(Condition("s3:ListBucket", "StorageBucketV2") == """{"StringLike":{"s3:prefix":["a/*","t/*"]}}""",
                     "listing is held to the account prefixes");
             }
+            else if (name == "RelayAuthorizer")
+            {
+                Require(
+                    Condition("dynamodb:GetItem", "StorageAccountTableV2")
+                        == Quoted("{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['ACCOUNT#*']},"
+                            + "'ForAllValues:StringEquals':{'dynamodb:Attributes':['pk','sk','relay_blocked','signed_out_at','ttl']},"
+                            + "'Null':{'dynamodb:LeadingKeys':'false','dynamodb:Attributes':'false'}}"),
+                    "the authorizer reads only the account partitions, and of them only what it checks");
+            }
         }
 
         string Environment(string name) =>
             main.Named($"{name}Function")["Properties"]!["Environment"]!.ToJsonString();
         Require(Environment("Api") == Environment("Sweeper"), "the sweep is given what the API is given");
+
+        // The authorizer applies the relay's settings as GET /v1/relay does.
+        JsonObject Variables(string name) =>
+            main.Named($"{name}Function")["Properties"]!["Environment"]!["Variables"]!.AsObject();
+        var api = Variables("Api");
+        var authorizer = Variables("RelayAuthorizer");
+        var relayAccounts = settings.RelayAccounts.Length > 0 ? settings.RelayAccounts : null;
+        Require(Text(api["CHORD_RELAY_HOST"]) == settings.RelayDomain
+                && Text(api["CHORD_RELAY_MIN_VERSION"]) == settings.MinRelayChordVersion
+                && api["CHORD_RELAY_ACCOUNTS"]?.ToString() == relayAccounts
+                && api["CHORD_RELAY_AUTHORIZER"] is null
+                && Render(api["CHORD_RELAY_DATA_ENDPOINT"]) == "RelayEndpoint",
+            $"the API names {settings.RelayDomain}, the relay's minimum, its accounts and the data endpoint");
+        Require(
+            new[] { "CHORD_RELAY_HOST", "CHORD_RELAY_MIN_VERSION", "CHORD_RELAY_ACCOUNTS", "CHORD_ACCOUNT_TABLE" }
+                .All(variable => api[variable]?.ToJsonString() == authorizer[variable]?.ToJsonString()),
+            "the authorizer is given the relay settings and the table the API is given");
+        Require(
+            authorizer.Select(variable => variable.Key).Order().SequenceEqual(new[]
+            {
+                "CHORD_ACCOUNT_TABLE", "CHORD_ISSUER", "CHORD_RELAY_HOST", "CHORD_RELAY_IOT_ARN",
+                "CHORD_RELAY_MIN_VERSION", "RUST_LOG",
+            }.Concat(relayAccounts is null ? Array.Empty<string>() : new[] { "CHORD_RELAY_ACCOUNTS" }).Order())
+                && Text(authorizer["CHORD_ISSUER"]) == $"https://{settings.Domain}/",
+            "the authorizer is given what it checks with and nothing else");
 
         var rule = main.Single("AWS::Events::Rule");
         var target = rule["Targets"]!.AsArray().Single()!;
@@ -384,15 +442,134 @@ internal static partial class Checks
             "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
     }
 
-    private static void Records(Template main, string name)
+    private static void Records(Template main, Settings settings)
     {
         var records = main.OfType("AWS::Route53::RecordSet").Select(record => record.Resource["Properties"]!).ToList();
+        var web = records.Where(record => Text(record["Type"]) != "CNAME").ToList();
         Require(
-            records.Select(record => Text(record["Type"])).Order().SequenceEqual(new[] { "A", "AAAA" })
-                && records.All(record =>
-                    Text(record["Name"]) == name
+            web.Select(record => Text(record["Type"])).Order().SequenceEqual(new[] { "A", "AAAA" })
+                && web.All(record =>
+                    Text(record["Name"]) == $"{settings.Domain}."
                     && Render(record["AliasTarget"]?["DNSName"]) == "WebDistribution"),
             "the domain has an A and an AAAA record for the distribution");
+        var relay = records.Single(record => Text(record["Type"]) == "CNAME");
+        Require(
+            Text(relay["Name"]) == $"{settings.RelayDomain}."
+                && Render(relay["ResourceRecords"]!.AsArray().Single()) == "RelayEndpoint",
+            $"{settings.RelayDomain} is a CNAME for the AWS account's IoT data endpoint");
+    }
+
+    private static void RelayParts(Template main, Settings settings)
+    {
+        // IoT's logging setting is one for the AWS account and region, and its logs carry client addresses.
+        var iot = main.Resources.Select(resource => Text(resource.Value!["Type"]))
+            .Where(type => type.StartsWith("AWS::IoT::", StringComparison.Ordinal));
+        Require(iot.Order().SequenceEqual(new[] { "AWS::IoT::Authorizer", "AWS::IoT::DomainConfiguration" }),
+            "the relay is an authorizer and a domain configuration, and IoT's logging is not set");
+
+        var authorizer = main.Single("AWS::IoT::Authorizer");
+        Require(
+            Text(authorizer["AuthorizerName"]) == settings.RelayName
+                && authorizer["SigningDisabled"]!.GetValue<bool>()
+                && Text(authorizer["Status"]) == "ACTIVE"
+                && Render(authorizer["AuthorizerFunctionArn"]) == "RelayAuthorizerFunction",
+            "IoT's authorizer calls the relay's function, which verifies the token itself");
+        var permissions = main.OfType("AWS::Lambda::Permission")
+            .Select(permission => permission.Resource["Properties"]!)
+            .Where(permission => Render(permission["FunctionName"]) == "RelayAuthorizerFunction")
+            .ToList();
+        Require(
+            permissions.Count == 1
+                && Text(permissions[0]["Principal"]) == "iot.amazonaws.com"
+                && Render(permissions[0]["SourceArn"]) == "RelayIotAuthorizer",
+            "only the relay's authorizer may invoke its function");
+
+        var domain = main.Single("AWS::IoT::DomainConfiguration");
+        Require(
+            Text(domain["DomainName"]) == settings.RelayDomain
+                && Text(domain["ServiceType"]) == "DATA"
+                && Text(domain["AuthorizerConfig"]!["DefaultAuthorizerName"]) == settings.RelayName
+                && !domain["AuthorizerConfig"]!["AllowAuthorizerOverride"]!.GetValue<bool>()
+                && Text(domain["TlsConfig"]!["SecurityPolicy"]) == "IoTSecurityPolicy_TLS13_1_3_2022_10"
+                && Render(domain["ServerCertificateArns"]!.AsArray().Single()) == "RelayCertificate",
+            $"{settings.RelayDomain} takes TLS 1.3 and the relay's authorizer, which a device cannot override");
+        Require(
+            Text(main.Named("RelayCertificate")["Properties"]!["DomainName"]) == settings.RelayDomain,
+            $"the relay's certificate is for {settings.RelayDomain}");
+
+        var alarms = main.OfType("AWS::CloudWatch::Alarm").Select(alarm => alarm.Resource["Properties"]!)
+            .Select(alarm => $"{Text(alarm["Threshold"])} {Text(alarm["ComparisonOperator"])} "
+                + string.Join(' ', Many(alarm["AlarmActions"]).Select(Render)))
+            .Order();
+        Require(
+            alarms.SequenceEqual(new[]
+            {
+                $"{Infra.Relay.ConnectQuota * 30} GreaterThanThreshold RelayAlarms",
+                $"{Infra.Relay.PublishQuota * 30} GreaterThanThreshold RelayAlarms",
+                $"{Infra.Relay.PublishQuota * 30} GreaterThanThreshold RelayAlarms",
+            }.Order()),
+            "three alarms, at half of each quota, notify the operators");
+
+        // The roles GitHub's workflows assume: the block's always, the probe's only where it is asked for.
+        var subject = $"{settings.GitHubSubject}:environment:{settings.GitHubEnvironment}";
+        string[] RoleGrants(string role) => main.OfType("AWS::IAM::Policy")
+            .Where(policy => policy.Resource["Properties"]!["Roles"]!.AsArray()
+                .Any(attached => Render(attached) == role))
+            .SelectMany(policy => Statements(policy.Resource["Properties"]!))
+            .SelectMany(statement =>
+                from action in Many(statement["Action"])
+                from resource in Many(statement["Resource"])
+                select $"{Render(action)} {Render(resource)} {statement["Condition"]?.ToJsonString() ?? ""}".TrimEnd())
+            .Order()
+            .ToArray();
+        void GitHubRole(string role, string name, string[] grants)
+        {
+            var properties = main.Named(role)["Properties"]!;
+            var trust = properties["AssumeRolePolicyDocument"]!["Statement"]!.AsArray().Single()!;
+            Require(
+                Text(properties["RoleName"]) == name
+                    && Text(trust["Action"]) == "sts:AssumeRoleWithWebIdentity"
+                    && Flatten(trust["Principal"]!["Federated"])
+                        == "arn:{AWS::Partition}:iam::{AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+                    && trust["Condition"]!.ToJsonString()
+                        == Quoted("{'StringEquals':{'token.actions.githubusercontent.com:aud':'sts.amazonaws.com',"
+                            + $"'token.actions.githubusercontent.com:sub':'{subject}'}}}}")
+                    && properties["ManagedPolicyArns"] is null && properties["Policies"] is null,
+                $"{name} is for the {settings.GitHubEnvironment} environment's workflows alone");
+            Require(RoleGrants(role).SequenceEqual(grants.Order()),
+                $"{name} has exactly its grants, and has: {string.Join(", ", RoleGrants(role))}");
+        }
+
+        var stack = $"arn:AWS::Partition:cloudformation:AWS::Region:AWS::AccountId:stack/{settings.MainStackName}/*";
+        string Attributes(string attributes) => Quoted(
+            "{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['ACCOUNT#*']},"
+            + $"'ForAllValues:StringEquals':{{'dynamodb:Attributes':[{attributes}]}},"
+            + "'Null':{'dynamodb:LeadingKeys':'false','dynamodb:Attributes':'false'}}");
+        GitHubRole("RelayBlockRole", settings.Staged("chord-account-relay-block"), new[]
+        {
+            $"cloudformation:DescribeStacks {stack}",
+            $"dynamodb:UpdateItem StorageAccountTableV2 {Attributes("'pk','sk','relay_blocked'")}",
+            $"dynamodb:Query StorageAccountTableV2 {Attributes("'pk','sk'")}",
+            $"iot:DeleteConnection {IotClients}",
+        });
+
+        var probe = main.Resources.Any(resource => Short(resource.Key) == "RelayProbeRole");
+        Require(probe == settings.RelayProbe && !(probe && settings.IsProduction),
+            "the probe's role is there only where the probe is asked for, and never in production");
+        if (probe)
+        {
+            var probeKeys = Quoted("{'ForAllValues:StringEquals':{'dynamodb:LeadingKeys':"
+                + $"['ACCOUNT#{Settings.RelayProbeAccount}','ACCOUNT#{Settings.RelayProbeOffAccount}']}},"
+                + "'Null':{'dynamodb:LeadingKeys':'false'}}");
+            GitHubRole("RelayProbeRole", settings.Staged("chord-account-relay-probe"), new[]
+            {
+                $"cloudformation:DescribeStacks {stack}",
+                "kms:Sign StorageSigningKey " + Quoted("{'StringEquals':{'kms:SigningAlgorithm':'RSASSA_PKCS1_V1_5_SHA_256'}}"),
+                $"dynamodb:DeleteItem StorageAccountTableV2 {probeKeys}",
+                $"dynamodb:PutItem StorageAccountTableV2 {probeKeys}",
+                $"dynamodb:UpdateItem StorageAccountTableV2 {probeKeys}",
+            });
+        }
     }
 
     private static void Require(bool holds, string what)
@@ -407,6 +584,9 @@ internal static partial class Checks
         grants.SelectMany(grant => grant.Actions.Split(' ').Select(action => $"{action} {grant.Resource}")).ToArray();
 
     private static string Text(JsonNode? node) => node?.ToString() ?? "";
+
+    /// <summary>JSON written with single quotes, as the template writes it with double ones.</summary>
+    private static string Quoted(string json) => json.Replace('\'', '"');
 
     /// <summary>A value with each reference replaced by the logical ID it names, without CDK's hash.</summary>
     private static string Render(JsonNode? node) => node switch
