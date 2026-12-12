@@ -1,6 +1,6 @@
 # Deploying
 
-Production is deployed only by the Deploy workflow, and the [dev stage](#the-dev-stage) only by the Deploy dev workflow. It runs when CI has passed on `main`, and when started by hand from the Actions tab. Until `AWS_DEPLOY_ROLE_ARN`, `AWS_ACCOUNT_ID` and `ACCOUNT_DOMAIN` are set, every job in it is skipped and the run succeeds without touching AWS. A run that deploys also needs `GH_APP_CLIENT_ID`.
+Production is deployed only by the Deploy workflow, and the [dev stage](#the-dev-stage) only by the Deploy dev workflow. The Deploy workflow runs when CI has passed on `main`, and when started by hand from the Actions tab. Until `AWS_DEPLOY_ROLE_ARN`, `AWS_ACCOUNT_ID` and `ACCOUNT_DOMAIN` are set, every job in it is skipped and the run succeeds without touching AWS. A run that deploys also needs `GH_APP_CLIENT_ID`.
 
 A run builds the sync API as a static musl binary and the issuer with Native AOT, both on an arm64 runner, then deploys the edge stack and the main stack with the CDK. The design's deployment section says what each stack holds.
 
@@ -148,7 +148,7 @@ It stands in production's AWS account and shares with production:
 
 The dev stage's functions reserve no concurrency. With `RESERVE_CONCURRENCY` set to `true`, production's functions hold their reservations, and a load on the dev stage can use up only the unreserved part of the account's limit.
 
-Because the role is shared, anyone who can start the Deploy dev workflow on a branch can change any stack in the account, production's included, by changing the workflow on that branch. A required reviewer on the `dev` environment puts one person between every dev deploy and the account.
+Because the role is shared, anyone who can start the Deploy dev workflow on a branch can change any stack in the account, production's included, by changing the workflow on that branch.
 
 What it needs, beyond what production has:
 
