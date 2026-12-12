@@ -120,12 +120,16 @@ internal sealed class Machine(IssuerFactory factory) : IDisposable
     }
 }
 
-/// <summary>A clock that stands still until a test moves it.</summary>
+/// <summary>
+/// A clock that stands still until a test moves it. It starts on a whole second, as OpenIddict keeps a token's
+/// expiry in whole seconds and an <c>expires_in</c> counted from a fraction of one would differ by a second.
+/// </summary>
 internal sealed class TestClock(DateTimeOffset start) : TimeProvider
 {
+    private readonly DateTimeOffset _start = DateTimeOffset.FromUnixTimeSeconds(start.ToUnixTimeSeconds());
     private long _offsetTicks;
 
     public void Advance(TimeSpan by) => Interlocked.Add(ref _offsetTicks, by.Ticks);
 
-    public override DateTimeOffset GetUtcNow() => start.AddTicks(Interlocked.Read(ref _offsetTicks));
+    public override DateTimeOffset GetUtcNow() => _start.AddTicks(Interlocked.Read(ref _offsetTicks));
 }
