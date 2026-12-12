@@ -112,7 +112,11 @@ jobs:
             "hosted-zone:account=$CDK_DEFAULT_ACCOUNT:domainName=example.com:region=us-east-1":
               {"Id": "/hostedzone/Z0000000000000EXAMPLE", "Name": "example.com."},
             "hosted-zone:account=$CDK_DEFAULT_ACCOUNT:domainName=example.com:region=eu-north-1":
-              {"Id": "/hostedzone/Z0000000000000EXAMPLE", "Name": "example.com."}
+              {"Id": "/hostedzone/Z0000000000000EXAMPLE", "Name": "example.com."},
+            "hosted-zone:account=$CDK_DEFAULT_ACCOUNT:domainName=chord-dev.example.com:region=us-east-1":
+              {"Id": "/hostedzone/Z0000000000000DEVEXA", "Name": "chord-dev.example.com."},
+            "hosted-zone:account=$CDK_DEFAULT_ACCOUNT:domainName=chord-dev.example.com:region=eu-north-1":
+              {"Id": "/hostedzone/Z0000000000000DEVEXA", "Name": "chord-dev.example.com."}
           }
           EOF
           for reserve in false true; do
@@ -121,6 +125,5 @@ jobs:
           done
           ! grep -rq DUMMY cdk.out
           # The dev stage, as the Deploy dev workflow synthesises it.
-          npx cdk synth --ci -c stage=dev -c domain=dev.account.example.com -c hostedZone=example.com \
-            -c githubClientId=Iv1.example
+          npx cdk synth --ci -c stage=dev -c domain=chord-dev.example.com -c githubClientId=Iv1.example
           ! grep -rq DUMMY cdk.out

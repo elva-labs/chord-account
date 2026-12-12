@@ -1,7 +1,7 @@
 name: Deploy dev
 
-# Deploys the branch it is started from to the dev stage, in production's AWS account under its own stack names, at
-# dev.<ACCOUNT_DOMAIN>. It is only ever started by hand. docs/deploy.md says what the stage shares with production.
+# Deploys the branch it is started from to the dev stage, which has an AWS account of its own, at the domain the dev
+# environment names. It is only ever started by hand. docs/deploy.md says what the stage has of its own.
 
 on:
   workflow_dispatch:
@@ -54,22 +54,22 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Production's account, role, hosted zone and GitHub App. The functions reserve no concurrency: production's
-    # reservations take its share out of the account's pool, so the dev stage's functions cannot use it.
+    # The dev environment's account, deploy role and domain, which is also the name of the stage's hosted zone. The
+    # GitHub App's client id is the repository's, as the App is shared with production. The functions reserve no
+    # concurrency.
     env:
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
-      ACCOUNT_DOMAIN: dev.${{ vars.ACCOUNT_DOMAIN }}
-      ACCOUNT_HOSTED_ZONE: ${{ vars.ACCOUNT_HOSTED_ZONE || vars.ACCOUNT_DOMAIN }}
+      ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
       GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
     defaults:
       run:
         working-directory: infra
     steps:
-      - name: Require production's variables
+      - name: Require the variables
         run: |
-          for name in AWS_ACCOUNT_ID ACCOUNT_HOSTED_ZONE GH_APP_CLIENT_ID; do
+          for name in AWS_ACCOUNT_ID ACCOUNT_DOMAIN GH_APP_CLIENT_ID; do
             if [ -z "${!name}" ]; then
-              echo "::error::The repository variable $name is not set; the dev stage uses production's."
+              echo "::error::The variable $name is set neither on the dev environment nor on the repository."
               exit 1
             fi
           done
@@ -99,12 +99,11 @@ jobs:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: eu-north-1
           allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
-      # Naming the stacks keeps a deploy from reaching production's even if the stage were misread.
+      # Naming the stacks keeps a deploy to the stage's own.
       - name: Deploy both stacks
         run: >-
           npx cdk deploy "ChordAccountEdge-$STAGE" "ChordAccount-$STAGE" --ci --require-approval never
-          -c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "hostedZone=$ACCOUNT_HOSTED_ZONE"
-          -c "githubClientId=$GH_APP_CLIENT_ID"
+          -c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "githubClientId=$GH_APP_CLIENT_ID"
       - name: Store the GitHub App client secret
         env:
           CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
