@@ -121,6 +121,12 @@ impl Endpoint {
             _ => Needs::Device,
         }
     }
+
+    /// Whether the endpoint takes a token issued to `chord-remote`, which
+    /// neither resets nor deletes the account, nor makes its keys.
+    fn takes_remote(self) -> bool {
+        !matches!(self, Self::Reset | Self::DeleteAccount | Self::PutKeys)
+    }
 }
 
 /// The endpoint for a method and the path's segments after `/v1/`.
@@ -207,6 +213,9 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
     let endpoint = route(&request.method, &segments)
         .ok_or_else(|| ApiError::not_found("There is no such endpoint."))?;
     let caller = auth::authenticate(app, request.claims()?).await?;
+    if caller.claims.remote && !endpoint.takes_remote() {
+        return Err(ApiError::client_not_allowed());
+    }
     if endpoint.needs() == Needs::Device {
         caller.device()?;
     }

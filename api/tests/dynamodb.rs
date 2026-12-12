@@ -230,6 +230,20 @@ impl Account {
         self.answer(event).await
     }
 
+    /// A request from `device` with a token issued to `client`.
+    async fn call_as(
+        &self,
+        client: &str,
+        device: Id,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Answer {
+        let mut event = self.event(device, method, path, body);
+        event["requestContext"]["authorizer"]["jwt"]["claims"]["client_id"] = json!(client);
+        self.answer(event).await
+    }
+
     async fn answer(&self, event: Value) -> Answer {
         let response = handle(&self.app, event).await;
         let status = response["statusCode"].as_u64().expect("a status") as u16;
@@ -2125,6 +2139,71 @@ async fn signed_out_everywhere() {
         .await
         .ok(200);
     assert_eq!(keys.keyring.latest, 1);
+}
+
+#[tokio::test]
+async fn what_chord_remote_may_not_do() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let remote = device(1);
+    let keys = serde_json::to_value(CreateKeys {
+        aspk: account.aspk.public(),
+        keyring: keyring(1),
+        device: account.registration(remote),
+    })
+    .unwrap();
+
+    // An account without keys: chord-remote may not make them.
+    account
+        .call_as(
+            "chord-remote",
+            remote,
+            "PUT",
+            "/v1/account/keys",
+            Some(keys),
+        )
+        .await
+        .error(403, ErrorCode::ClientNotAllowed);
+    account
+        .call_as("chord-remote", remote, "GET", "/v1/account/keys", None)
+        .await
+        .error(404, ErrorCode::NoKeys);
+
+    // Once the account has keys and the machine has registered, it syncs,
+    // and still neither resets nor deletes the account.
+    let desktop = device(2);
+    account.first_machine(desktop).await;
+    let registered = account
+        .call_as(
+            "chord-remote",
+            remote,
+            "POST",
+            "/v1/devices",
+            Some(serde_json::to_value(account.registration(remote)).unwrap()),
+        )
+        .await;
+    assert_eq!(registered.status, 201, "{}", registered.body);
+    account
+        .call_as("chord-remote", remote, "GET", "/v1/devices", None)
+        .await
+        .ok::<Value>(200);
+    account
+        .call_as("chord-remote", remote, "POST", "/v1/account/reset", None)
+        .await
+        .error(403, ErrorCode::ClientNotAllowed);
+    account
+        .call_as("chord-remote", remote, "DELETE", "/v1/account", None)
+        .await
+        .error(403, ErrorCode::ClientNotAllowed);
+    assert!(account.registered(desktop).await);
+    assert!(account.item(&account.pk(), "META").await.is_some());
+
+    // The same requests as chord-desktop pass the client check.
+    account
+        .call_as("chord-desktop", desktop, "DELETE", "/v1/account", None)
+        .await
+        .ok::<Value>(204);
 }
 
 #[tokio::test]
