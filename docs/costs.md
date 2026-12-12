@@ -1,6 +1,6 @@
 # Hosting costs
 
-What one user and an unused service cost in AWS per month. Prices are for eu-north-1 (Stockholm), CloudFront in Europe, in US dollars before tax, looked up on 2026-11-29, without the free tier. Transcripts, assets and the sweep are costed as [the design](design.md) describes them; they are not built yet.
+What one user and an unused service cost in AWS per month. Prices are for eu-north-1 (Stockholm), CloudFront in Europe, in US dollars before tax, looked up on 2026-11-29 and for the relay on 2026-12-12, without the free tier. Transcripts, assets, the sweep and the relay are costed as [the design](design.md) describes them; they are not built yet.
 
 ## Short answer
 
@@ -13,6 +13,8 @@ What one user and an unused service cost in AWS per month. Prices are for eu-nor
 | Fixed, zero users, from 2027-02-01 | $10.51 | $10.51 |
 
 Per-user figures come on top of the fixed cost and include storage as it stands after twelve months. DynamoDB is the largest part, about 60% for the Power User and the Developer with sync on. All usage is assumed.
+
+The relay comes on top of these: $2.32, $0.58 and $0.08 a month for a Power User, a Developer and a Hobbyist who drive another machine through it 60, 15 and 2 hours a month, and a few cents or less for one who stays connected without driving. See [The relay](#the-relay).
 
 ## Usage
 
@@ -180,6 +182,75 @@ The mix is 10% Power Users, 60% Developers and 30% Hobbyists, which averages abo
 
 At 10,000 users the volumes stay within the first price tiers used above.
 
+## The relay
+
+What the [relay](design.md#the-relay) adds, on top of everything above, for the same personas. IoT Core charges for connection time and for messages, which it meters in 5 KB units and counts once as a device publishes and once for each device it is delivered to: $0.096 per million connection minutes and $1.20 per million messages, for the first billion messages a month. The authorizer's runs are not charged by IoT; the Lambda requests, duration and DynamoDB reads they cause are.
+
+### What is measured and what is assumed
+
+Measured against a test deployment in eu-north-1 on 2026-12-12, with traffic of the shapes Chord sends and stand-in content:
+
+- Nearly every frame of live use is one unit, so the cost is the number of frames, and size and compression change it little. Compression matters for bulk: a 4 MiB file read is 212 units compressed against 880 plain, about $0.0005 each way.
+- A reply streaming at 30 deltas a second is 7.7 frames a second with 100 ms batching, and 17.7 with 25 ms. A build log printing 20 times a second is 10 frames a second at 100 ms.
+- The authorizer at 256 MB takes 3.4 ms at the median and 20 ms at the 95th percentile warm, and starts in about 120 ms.
+
+Assumed:
+
+| Input | Power User | Developer | Hobbyist |
+|---|---:|---:|---:|
+| Hours a month driving another machine `r` | 60 | 15 | 2 |
+| Machines `m`, and machine hours `H`, as above | 2.5, 1,200 | 2, 396 | 2, 120 |
+
+- **The mix of an hour of driving**: 30% a reply streaming, 5% a build printing, 10% typing at about three frames a key (the keystroke, its answer and its echo), and 55% idle at 0.2 frames a second. With 100 ms batching that is 4.4 frames a second while driving, each one unit, counted in and out. This mix is the weakest number here: nothing was recorded from real use.
+- A desktop is connected to the relay whenever Chord is open, `H` hours a month. It connects again with a fresh token four times an hour, and each connection's authorizer runs about three times, at the connect and at two refreshes: 12 runs a connected hour, at 256 MB and 5 ms, with two read units each.
+- Each connect publishes the device's `here` and, for the connection it replaces, its `gone`, each delivered to the account's other devices: `2m` units a connect.
+- A session to another machine is opened twice an hour of driving, at three units for its `open` and `accept`, counted in and out.
+
+### Per user
+
+| Per month | Power User | Developer | Hobbyist |
+|---|---:|---:|---:|
+| Frames while driving, `r` × 3,600 × 4.4 | 950,400 | 237,600 | 31,680 |
+| Live messages, twice that in units | $2.281 | $0.570 | $0.076 |
+| Presence and handshakes, units | 24,720: $0.030 | 6,516: $0.008 | 1,944: $0.002 |
+| Connection minutes, `H` × 60 | 72,000: $0.007 | 23,760: $0.002 | 7,200: $0.001 |
+| Authorizer runs, `H` × 12 | 14,400: $0.007 | 4,752: $0.002 | 1,440: $0.001 |
+| **Total, driving another machine** | **$2.32** | **$0.58** | **$0.08** |
+| Connected, never driving | $0.043 | $0.012 | $0.004 |
+| A machine that only hosts, connected all month | +$0.02 | +$0.02 | +$0.02 |
+
+An authorizer run is $0.20 per million Lambda requests, 0.00125 GB-s at $0.0000133334 per GB-s, and two read units at $0.1345 per million: about $0.49 per million runs. A machine that only hosts is 720 connected hours: $0.004 of connection time, $0.004 of authorizer runs, and $0.014 of its presence, taken as delivered to one other device.
+
+On the mix of 10% Power Users, 60% Developers and 30% Hobbyists used above, a user who drives another machine averages about $0.60 a month, and one who stays connected without driving about $0.01. If every user drove another machine:
+
+| Users | Relay, per month |
+|---:|---:|
+| 100 | $60 |
+| 1,000 | $604 |
+| 10,000 | $5,100 |
+
+At 10,000 users the messages pass a billion units a month, past which they cost $0.96 per million, and $0.84 past five billion; at the first tier's price alone it would be $6,040.
+
+### What dominates
+
+Live messages are 98% of a Power User's relay cost, and they follow the number of frames a second while driving, which batching sets.
+
+| Change, Power User driving another machine | Per month | Difference |
+|---|---:|---:|
+| Streamed output batched every 25 ms, 7.9 frames a second | $4.14 | +$1.81 |
+| Batched every 200 ms, 3.3 frames a second | $1.75 | -$0.57 |
+| 2 frames a second | $1.08 | -$1.24 |
+| 5.7 frames a second | $3.00 | +$0.67 |
+| Driving 30 hours a month | $1.18 | -$1.14 |
+| Driving 120 hours a month | $4.61 | +$2.28 |
+| Authorizer refreshing every hour instead of 5 minutes | $2.32 | -$0.005 |
+
+The relay has no cap per account. Chord keeps a connection to 409,600 bytes a second, and IoT holds any connection to 512 KB a second. A connection publishing 409,600 bytes a second in full frames for an hour, each delivered once, is 288,000 units in and as many out, about $0.69; two devices doing it at each other, about $1.38 an hour. The budget alarm and blocking the account are what stand against an account that does that for long.
+
+### Fixed
+
+Three CloudWatch alarms on IoT's publish and connect rates are $0.10 each, $0.30 a month, from when the relay is deployed; the fixed totals above do not include them. The budget in AWS Budgets has no actions and costs nothing. The IoT domain configuration's price was not looked up.
+
 ## Free tier
 
 | Service | Free each month | What it covers |
@@ -200,12 +271,13 @@ At 100 users this takes about $10 off the $56. None of it lowers the fixed cost.
 - All usage is assumed: the personas' sessions, turns, segments, transcript volume and compression, the number of machines, hours open, focus reads, notes, record sizes and resumes.
 - Request counts follow from the design, and the Lambda durations, log volume, cold starts, sign-in table traffic and storage class split are estimates.
 - Left out: uploading old sessions the first time, eviction at the cap, the sweep's work per user, pairing, sign-ins and assets.
+- For the relay, the hours spent driving another machine and the mix of an hour of driving are assumed; the frames each kind of traffic makes, the authorizer's duration and the price per frame were measured. Not counted: the API's nudges and `DeleteConnection` calls, checks of a record against another machine, large reads and images, and the IoT domain configuration.
 - Whether the hourly scheduled rule is free was not confirmed. Its price is negligible either way.
 - The WAF web ACL covers CloudFront only, so requests sent straight to the API Gateway addresses are billed without passing it.
 
 ## Price sources
 
-All read on 2026-11-29. Price list files are at `https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/<code>/current/eu-north-1/index.json`; for CloudFront and WAF the region part is left out.
+All read on 2026-11-29 unless the table says otherwise. Price list files are at `https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/<code>/current/eu-north-1/index.json`; for CloudFront, WAF and AWS Budgets the region part is left out.
 
 | Service | Source | Published |
 |---|---|---|
@@ -220,5 +292,8 @@ All read on 2026-11-29. Price list files are at `https://pricing.us-east-1.amazo
 | DNS | `AmazonRoute53` | 2026-11-18 |
 | CloudFront | `AmazonCloudFront` | 2026-10-19 |
 | WAF | `awswaf` | 2026-11-23 |
+| IoT Core, read 2026-12-12 | `AWSIoT` | 2026-10-03 |
+| CloudWatch alarms, read 2026-12-12 | `AmazonCloudWatch` | 2026-12-11 |
+| AWS Budgets, read 2026-12-12 | `AWSBudgets` | 2026-09-11 |
 
 Pages: [WAF pricing and the February 2027 change](https://aws.amazon.com/waf/pricing/), [CloudFront plans](https://aws.amazon.com/cloudfront/pricing/), [CloudFront free tier](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/), [Lambda](https://aws.amazon.com/lambda/pricing/), [DynamoDB](https://aws.amazon.com/dynamodb/pricing/on-demand/), [KMS](https://aws.amazon.com/kms/pricing/), [CloudWatch](https://aws.amazon.com/cloudwatch/pricing/) (read in part), [S3](https://aws.amazon.com/s3/pricing/), [API Gateway](https://aws.amazon.com/api-gateway/pricing/), [Secrets Manager](https://aws.amazon.com/secrets-manager/pricing/), [AWS free tier](https://aws.amazon.com/free/).
