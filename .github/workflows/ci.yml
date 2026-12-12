@@ -120,3 +120,7 @@ jobs:
               -c reserveConcurrency=$reserve
           done
           ! grep -rq DUMMY cdk.out
+          # The dev stage, as the Deploy dev workflow synthesises it.
+          npx cdk synth --ci -c stage=dev -c domain=dev.account.example.com -c hostedZone=example.com \
+            -c githubClientId=Iv1.example
+          ! grep -rq DUMMY cdk.out

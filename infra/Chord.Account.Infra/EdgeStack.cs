@@ -22,11 +22,11 @@ internal sealed class EdgeStack : Stack
             Scope = "CLOUDFRONT",
             DefaultAction = new CfnWebACL.DefaultActionProperty { Allow = new CfnWebACL.AllowActionProperty() },
             // Sampled requests hold the caller's IP address, which nothing here keeps.
-            VisibilityConfig = Visibility("chord-account"),
+            VisibilityConfig = Visibility(settings.Staged("chord-account")),
             Rules = new object[]
             {
-                RateLimit("sign-in", priority: 0, limit: 100, "/connect/", "/auth/"),
-                RateLimit("api", priority: 1, limit: 1500, "/v1/"),
+                RateLimit(settings, "sign-in", priority: 0, limit: 100, "/connect/", "/auth/"),
+                RateLimit(settings, "api", priority: 1, limit: 1500, "/v1/"),
             },
         });
         WebAclArn = acl.AttrArn;
@@ -44,7 +44,7 @@ internal sealed class EdgeStack : Stack
     };
 
     /// <summary>A limit per IP address in five minutes on the paths that start with one of the prefixes.</summary>
-    private static CfnWebACL.RuleProperty RateLimit(string name, int priority, int limit, params string[] prefixes)
+    private static CfnWebACL.RuleProperty RateLimit(Settings settings, string name, int priority, int limit, params string[] prefixes)
     {
         var matches = prefixes.Select(StartsWith).ToArray();
 
@@ -74,7 +74,7 @@ internal sealed class EdgeStack : Stack
                     CustomResponse = new CfnWebACL.CustomResponseProperty { ResponseCode = 429 },
                 },
             },
-            VisibilityConfig = Visibility($"chord-account-{name}"),
+            VisibilityConfig = Visibility($"{settings.Staged("chord-account")}-{name}"),
         };
     }
 

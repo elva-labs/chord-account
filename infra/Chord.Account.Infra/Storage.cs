@@ -14,9 +14,7 @@ namespace Chord.Account.Infra;
 /// </summary>
 internal sealed class Storage : Construct
 {
-    public const string GitHubClientSecretName = "chord-account/github-app-client-secret";
-
-    public Storage(Construct scope, string id)
+    public Storage(Construct scope, string id, Settings settings)
         : base(scope, id)
     {
         // The account table and the bucket are the second of each. The first, which holds accounts in the
@@ -101,7 +99,7 @@ internal sealed class Storage : Construct
         // Created without a value: the Deploy workflow writes it.
         GitHubClientSecret = new CfnSecret(this, "GitHubClientSecret", new CfnSecretProps
         {
-            Name = GitHubClientSecretName,
+            Name = settings.GitHubClientSecretName,
             Description = "Chord account: the GitHub App's client secret",
         });
         GitHubClientSecret.ApplyRemovalPolicy(RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE);

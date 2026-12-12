@@ -46,12 +46,15 @@ internal static partial class Checks
         var artifacts = Json("manifest.json")["artifacts"]!;
         bool In(string stack, string region) =>
             Text(artifacts[stack]!["environment"]).EndsWith($"/{region}", StringComparison.Ordinal);
-        Require(In("ChordAccountEdge", "us-east-1"), "the edge stack is in us-east-1");
-        Require(In("ChordAccount", "eu-north-1"), "the main stack is in eu-north-1");
+        Require(
+            stacks.Keys.Order().SequenceEqual(new[] { settings.MainStackName, settings.EdgeStackName }.Order()),
+            $"the stacks are {settings.MainStackName} and {settings.EdgeStackName}");
+        Require(In(settings.EdgeStackName, "us-east-1"), "the edge stack is in us-east-1");
+        Require(In(settings.MainStackName, "eu-north-1"), "the main stack is in eu-north-1");
 
         Template Read(string name) => new(Json(stacks[name].TemplateFile)["Resources"]!.AsObject());
-        var edge = Read("ChordAccountEdge");
-        var main = Read("ChordAccount");
+        var edge = Read(settings.EdgeStackName);
+        var main = Read(settings.MainStackName);
 
         Edge(edge);
         Require(!main.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");
@@ -175,6 +178,10 @@ internal static partial class Checks
         Require(
             Text(client["DeletionPolicy"]) == "RetainExceptOnCreate" && Text(client["UpdateReplacePolicy"]) == "Retain",
             "the GitHub App's client secret is retained once the stack that made it stands");
+        // The Deploy workflow writes the value into the secret by this name.
+        Require(
+            Text(client["Properties"]!["Name"]) == settings.GitHubClientSecretName,
+            $"the GitHub App's client secret is named {settings.GitHubClientSecretName}");
         Require(
             Text(main.Named("StorageSigningKey")["Properties"]!["KeySpec"]) == "RSA_2048"
                 && Text(main.Named("StorageSigningKey")["Properties"]!["KeyUsage"]) == "SIGN_VERIFY",
