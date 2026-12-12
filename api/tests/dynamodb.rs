@@ -3827,3 +3827,41 @@ async fn a_reset_empties_the_removal_log() {
     assert_eq!(page.removals[0].removed, c);
     assert_eq!(account.head(a).await, head_after(&account, &removal));
 }
+
+#[tokio::test]
+async fn a_registration_a_declined_pairing_overtakes() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    for n in 0..10 {
+        let (joiner, pairing) = (device(10 + n), device(100 + n));
+        account
+            .start_pairing(joiner, pairing)
+            .await
+            .ok::<Pairing>(201);
+        let removal = account.removal(a, joiner, &account.head(a).await);
+        let decline = DeclinePairing {
+            removal: Some(removal.clone()),
+        };
+        let path = format!("/v1/pairings/{pairing}/decline");
+        let (declined, registered) = tokio::join!(
+            account.send(a, "POST", &path, decline),
+            account.send(joiner, "POST", "/v1/devices", account.registration(joiner))
+        );
+        assert_eq!(declined.status, 200, "{}", declined.body);
+        // Whichever order they ran in, the joining device ends removed.
+        match registered.status {
+            201 => {}
+            401 => {
+                registered.error(401, ErrorCode::DeviceRevoked);
+            }
+            status => panic!("the registration answered {status}: {}", registered.body),
+        }
+        assert!(!account.registered(joiner).await, "{n}");
+        assert_eq!(account.head(a).await, head_after(&account, &removal));
+    }
+    let devices: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+    assert_eq!(devices.devices.len(), 1);
+}

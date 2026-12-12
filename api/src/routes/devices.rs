@@ -8,6 +8,7 @@ use chord_account_wire::{
 
 use super::keys::{check_registration, device_limit};
 use super::{Context, LABEL_BYTES, VERSION_BYTES, check_size};
+use crate::auth;
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
@@ -110,8 +111,14 @@ pub async fn register(ctx: &Context<'_>) -> Result<Response> {
         .await?
         .map(|item| StoredDevice::from_item(&item))
         .transpose()?;
+        // A removal or a sign-out everywhere that commits while the request
+        // is under way wins over it.
+        if ctx.caller.claims.auth_time < meta.signed_out_at {
+            return Err(auth::signed_out());
+        }
         let mut registered = device.clone();
         let mut write = Write::new(());
+        write.not_revoked(ctx.app, &account, &device.id, ctx.now())?;
         match &existing {
             Some(existing) => {
                 registered.sealed = existing.sealed.clone();

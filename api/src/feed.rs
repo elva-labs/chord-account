@@ -204,6 +204,28 @@ impl<T> Write<T> {
         self.guard(device_exists(app, account, device)?, device_removed());
         Ok(())
     }
+
+    /// Makes the write depend on the device not being marked removed, so a
+    /// registration that a removal overtook registers nothing.
+    pub fn not_revoked(&mut self, app: &App, account: &Id, device: &Id, now: u64) -> Result<()> {
+        self.guard(not_revoked(app, account, device, now)?, device_removed());
+        Ok(())
+    }
+}
+
+/// A check that the device has no mark of its removal that is still in
+/// force.
+pub fn not_revoked(app: &App, account: &Id, device: &Id, now: u64) -> Result<TransactWriteItem> {
+    let mut expr = Expr::default();
+    let pk = expr.name("pk");
+    let ttl = expr.name("ttl");
+    let now = expr.value(store::n(now));
+    check_if(
+        app,
+        store::key(store::pk(account), store::revoked_sk(device)),
+        format!("attribute_not_exists({pk}) OR {ttl} <= {now}"),
+        expr,
+    )
 }
 
 /// The answer to a device that was removed from the account.
