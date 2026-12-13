@@ -37,6 +37,13 @@ impl ApiError {
         )
     }
 
+    pub fn client_not_allowed() -> Self {
+        Self::new(
+            ErrorCode::ClientNotAllowed,
+            "This request takes no token issued to this client.",
+        )
+    }
+
     pub fn device_required() -> Self {
         Self::new(
             ErrorCode::DeviceRequired,

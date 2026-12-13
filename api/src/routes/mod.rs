@@ -9,6 +9,7 @@ mod history;
 mod keys;
 mod pairings;
 mod records;
+mod relay;
 pub(crate) mod transcripts;
 
 use chord_account_wire::{CHORD_VERSION_HEADER, Id};
@@ -74,6 +75,7 @@ enum Endpoint {
     RotateKeys,
     SealedKey,
     ListDevices,
+    ListRemovals,
     RegisterDevice,
     UpdateDevice,
     RemoveMe,
@@ -102,6 +104,7 @@ enum Endpoint {
     CommitAsset,
     GetAsset,
     DeleteAsset,
+    GetRelay,
 }
 
 impl Endpoint {
@@ -118,6 +121,12 @@ impl Endpoint {
             _ => Needs::Device,
         }
     }
+
+    /// Whether the endpoint takes a token issued to `chord-remote`, which
+    /// neither resets nor deletes the account, nor makes its keys.
+    fn takes_remote(self) -> bool {
+        !matches!(self, Self::Reset | Self::DeleteAccount | Self::PutKeys)
+    }
 }
 
 /// The endpoint for a method and the path's segments after `/v1/`.
@@ -133,6 +142,7 @@ fn route(method: &str, segments: &[&str]) -> Option<Endpoint> {
         ("PUT", ["account", "keys"]) => PutKeys,
         ("POST", ["account", "keys", "rotate"]) => RotateKeys,
         ("GET", ["devices"]) => ListDevices,
+        ("GET", ["devices", "removals"]) => ListRemovals,
         ("POST", ["devices"]) => RegisterDevice,
         ("PATCH", ["devices", "me"]) => UpdateDevice,
         ("DELETE", ["devices", "me"]) => RemoveMe,
@@ -162,6 +172,7 @@ fn route(method: &str, segments: &[&str]) -> Option<Endpoint> {
         ("POST", ["assets", _, "commit"]) => CommitAsset,
         ("GET", ["assets", _]) => GetAsset,
         ("DELETE", ["assets", _]) => DeleteAsset,
+        ("GET", ["relay"]) => GetRelay,
         _ => return None,
     })
 }
@@ -202,6 +213,9 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
     let endpoint = route(&request.method, &segments)
         .ok_or_else(|| ApiError::not_found("There is no such endpoint."))?;
     let caller = auth::authenticate(app, request.claims()?).await?;
+    if caller.claims.remote && !endpoint.takes_remote() {
+        return Err(ApiError::client_not_allowed());
+    }
     if endpoint.needs() == Needs::Device {
         caller.device()?;
     }
@@ -224,6 +238,7 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         RotateKeys => keys::rotate(&context).await,
         SealedKey => keys::sealed_key(&context),
         ListDevices => devices::list(&context).await,
+        ListRemovals => devices::list_removals(&context).await,
         RegisterDevice => devices::register(&context).await,
         UpdateDevice => devices::update_me(&context).await,
         RemoveMe => devices::remove(&context, context.caller.device_id()).await,
@@ -256,6 +271,7 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         CommitAsset => assets::commit(&context, parse_id(path[1])?).await,
         GetAsset => assets::get(&context, parse_id(path[1])?).await,
         DeleteAsset => assets::delete(&context, parse_id(path[1])?).await,
+        GetRelay => relay::get(&context),
     }
 }
 
@@ -308,6 +324,11 @@ mod tests {
             route("POST", &["assets", "a", "commit"]),
             Some(Endpoint::CommitAsset)
         );
+        assert_eq!(
+            route("GET", &["devices", "removals"]),
+            Some(Endpoint::ListRemovals)
+        );
+        assert_eq!(route("GET", &["relay"]), Some(Endpoint::GetRelay));
         assert_eq!(route("PUT", &["assets", "a"]), None);
         assert_eq!(route("PATCH", &["account"]), None);
         assert_eq!(route("GET", &["records", "note"]), None);
@@ -331,6 +352,7 @@ mod tests {
         for endpoint in [
             Endpoint::DeleteAccount,
             Endpoint::RotateKeys,
+            Endpoint::ListRemovals,
             Endpoint::ListRecords,
             Endpoint::Changes,
             Endpoint::AnswerPairing,
@@ -340,6 +362,7 @@ mod tests {
             Endpoint::EvictTranscripts,
             Endpoint::BeginAsset,
             Endpoint::DeleteAsset,
+            Endpoint::GetRelay,
         ] {
             assert_eq!(endpoint.needs(), Needs::Device, "{endpoint:?}");
         }

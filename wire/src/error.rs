@@ -42,6 +42,7 @@ pub enum ErrorCode {
     DeviceRevoked,
     DeviceRequired,
     SignInRequired,
+    ClientNotAllowed,
     NotFound,
     NoKeys,
     VersionConflict,
@@ -65,7 +66,7 @@ impl ErrorCode {
         match self {
             Self::BadRequest => 400,
             Self::Unauthorized | Self::SignedOut | Self::DeviceRevoked => 401,
-            Self::DeviceRequired | Self::SignInRequired => 403,
+            Self::DeviceRequired | Self::SignInRequired | Self::ClientNotAllowed => 403,
             Self::NotFound | Self::NoKeys => 404,
             Self::VersionConflict
             | Self::KeysExist

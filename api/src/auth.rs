@@ -59,10 +59,7 @@ pub async fn authenticate(app: &App, claims: Claims) -> Result<Caller> {
         .transpose()?
         .ok_or_else(ApiError::unauthorized)?;
     if claims.auth_time < meta.signed_out_at {
-        return Err(ApiError::new(
-            ErrorCode::SignedOut,
-            "The account was signed out everywhere after this sign-in.",
-        ));
+        return Err(signed_out());
     }
     if let Some(revoked) = find(&store::revoked_sk(&claims.did))
         && !revoked.expired(now)?
@@ -83,6 +80,15 @@ pub async fn authenticate(app: &App, claims: Claims) -> Result<Caller> {
         meta,
         device,
     })
+}
+
+/// The answer to a token from a sign-in that a sign-out everywhere came
+/// after.
+pub fn signed_out() -> ApiError {
+    ApiError::new(
+        ErrorCode::SignedOut,
+        "The account was signed out everywhere after this sign-in.",
+    )
 }
 
 /// Writes the device's last seen. A failure is logged and the request goes

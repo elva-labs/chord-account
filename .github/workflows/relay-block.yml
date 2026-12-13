@@ -1,0 +1,54 @@
+name: Relay block
+
+# Blocks an account from the relay, or clears its block, without a deploy. Started by hand with the stage and the
+# account id. A block sets relay_blocked in the account's META and ends each of its devices' relay connections; the
+# authorizer refuses them from then on, and GET /v1/relay answers blocked. It runs as the stage's
+# chord-account-relay-block role, which only this repository's workflows in the stage's environment can assume.
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: The deployment
+        type: choice
+        options: [prod, dev]
+      account:
+        description: The account id, 22 characters of base64url
+        type: string
+        required: true
+      action:
+        description: Block the account, or clear its block
+        type: choice
+        options: [block, clear]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-block-${{ inputs.stage }}
+  cancel-in-progress: false
+
+jobs:
+  block:
+    name: ${{ inputs.action }} ${{ inputs.account }} on ${{ inputs.stage }}
+    runs-on: ubuntu-26.04
+    environment: ${{ inputs.stage }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # The main stack's name, as the CDK app gives it for the stage.
+      STACK: ${{ inputs.stage == 'prod' && 'ChordAccount' || format('ChordAccount-{0}', inputs.stage) }}
+      ROLE: ${{ inputs.stage == 'prod' && 'chord-account-relay-block' || format('chord-account-relay-block-{0}', inputs.stage) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/${{ env.ROLE }}
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+      - name: ${{ inputs.action }}
+        env:
+          ACCOUNT: ${{ inputs.account }}
+          ACTION: ${{ inputs.action }}
+        run: ops/relay-block.sh "$STACK" "$ACCOUNT" "$ACTION"

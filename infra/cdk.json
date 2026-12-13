@@ -3,6 +3,9 @@
   "output": "cdk.out",
   "context": {
     "minChordVersion": "1.0.0-beta.20",
+    "minRelayChordVersion": "0.0.0",
+    "relayBudget": "20",
+    "githubSubject": "repo:elva-labs@104144722/chord-account@1476021588",
     "@aws-cdk/core:newStyleStackSynthesis": true,
     "@aws-cdk/aws-signer:signingProfileNamePassedToCfn": true,
     "@aws-cdk/core:stackRelativeExports": true,

@@ -1,9 +1,12 @@
-//! The signatures the API checks: a device certificate against the ASPK, and
-//! a rotation statement against the ASPK it replaces. Each carries an Ed25519
+//! The signatures the API checks: a device certificate against the ASPK, a
+//! rotation statement against the ASPK it replaces, and a removal statement
+//! against the DSK of the device that made it. Each carries an Ed25519
 //! and an ML-DSA-65 signature over the same bytes, and verifies only when
 //! both do.
 
-use chord_account_wire::{DeviceCertificate, HybridSignature, RotationStatement, SigningPublicKey};
+use chord_account_wire::{
+    DeviceCertificate, HybridSignature, Id, RemovalStatement, RotationStatement, SigningPublicKey,
+};
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65};
 
 /// Whether both halves of `signature` verify `message` under the matching
@@ -71,4 +74,14 @@ pub fn certificate_verifies(certificate: &DeviceCertificate, aspk: &SigningPubli
 /// `aspk`, the one it replaces.
 pub fn statement_verifies(statement: &RotationStatement, aspk: &SigningPublicKey) -> bool {
     verifies(aspk, &statement.signing_bytes(), &statement.signature)
+}
+
+/// Whether the removal statement is signed by the device signing key `dsk`,
+/// for the account `account`.
+pub fn removal_verifies(
+    statement: &RemovalStatement,
+    account: &Id,
+    dsk: &SigningPublicKey,
+) -> bool {
+    verifies(dsk, &statement.signing_bytes(account), &statement.signature)
 }

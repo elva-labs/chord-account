@@ -1,6 +1,6 @@
 # Deploying
 
-Production is deployed only by the Deploy workflow, and the [dev stage](#the-dev-stage) only by the Deploy dev workflow. The Deploy workflow runs when CI has passed on `main`, and when started by hand from the Actions tab. Until `AWS_DEPLOY_ROLE_ARN`, `AWS_ACCOUNT_ID` and `ACCOUNT_DOMAIN` are set, every job in it is skipped and the run succeeds without touching AWS. A run that deploys also needs `GH_APP_CLIENT_ID`.
+Production is deployed only by the Deploy workflow, and the [dev stage](#the-dev-stage), which has an AWS account of its own, only by the Deploy dev workflow. The Deploy workflow runs when CI has passed on `main`, and when started by hand from the Actions tab. Until `AWS_DEPLOY_ROLE_ARN`, `AWS_ACCOUNT_ID` and `ACCOUNT_DOMAIN` are set, every job in it is skipped and the run succeeds without touching AWS. A run that deploys also needs `GH_APP_CLIENT_ID`.
 
 A run builds the sync API as a static musl binary and the issuer with Native AOT, both on an arm64 runner, then deploys the edge stack and the main stack with the CDK. The design's deployment section says what each stack holds.
 
@@ -10,11 +10,11 @@ A run builds the sync API as a static musl binary and the issuer with Native AOT
 - **The GitHub OIDC provider**, `token.actions.githubusercontent.com`, with the audience `sts.amazonaws.com`.
 - **A deploy role** that the provider can assume, described below.
 - **The CDK bootstrap**, in both `us-east-1` and `eu-north-1`. The workflow does this when started by hand with the bootstrap option ticked.
-- **A Lambda concurrency limit of at least 171** in `eu-north-1`, only when `RESERVE_CONCURRENCY` is `true`. The three functions then reserve 71, and AWS keeps 100 unreserved. A new account may have a lower limit, which is raised through Service Quotas. With the variable unset, the stack deploys under any limit, including the 10 of a new account.
+- **A Lambda concurrency limit of at least 181** in `eu-north-1`, only when `RESERVE_CONCURRENCY` is `true`. The four functions then reserve 81, and AWS keeps 100 unreserved. A new account may have a lower limit, which is raised through Service Quotas. With the variable unset, the stack deploys under any limit, including the 10 of a new account.
 
 ### The deploy role
 
-Its trust policy lets only this repository's `prod` and `dev` environments assume it:
+Its trust policy lets only one environment of this repository assume it, `prod` in production's account and `dev` in the dev stage's:
 
 ```json
 {
@@ -27,10 +27,7 @@ Its trust policy lets only this repository's `prod` and `dev` environments assum
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": [
-            "repo:elva-labs@<owner id>/chord-account@<repository id>:environment:prod",
-            "repo:elva-labs@<owner id>/chord-account@<repository id>:environment:dev"
-          ]
+          "token.actions.githubusercontent.com:sub": "repo:elva-labs@<owner id>/chord-account@<repository id>:environment:prod"
         }
       }
     }
@@ -38,7 +35,7 @@ Its trust policy lets only this repository's `prod` and `dev` environments assum
 }
 ```
 
-The subject carries the owner's and the repository's numeric ids, because GitHub issues tokens with an immutable subject for a repository created after 15 July 2026; a policy that names them without ids matches nothing, and the role cannot be assumed. `gh api repos/elva-labs/chord-account/actions/oidc/customization/sub` gives the prefix as GitHub sends it, to which `:environment:prod` and `:environment:dev` are added.
+The subject carries the owner's and the repository's numeric ids, because GitHub issues tokens with an immutable subject for a repository created after 15 July 2026; a policy that names them without ids matches nothing, and the role cannot be assumed. `gh api repos/elva-labs/chord-account/actions/oidc/customization/sub` gives the prefix as GitHub sends it, to which `:environment:prod`, or `:environment:dev` in the dev stage's account, is added.
 
 To deploy, it needs only to assume the roles the CDK bootstrap creates, and to store the GitHub App's client secret:
 
@@ -75,7 +72,9 @@ Repository variables, set under Settings, Secrets and variables, Actions, on the
 | `ACCOUNT_DOMAIN` | yes | The domain the service runs on, such as `account.example.com`. |
 | `ACCOUNT_HOSTED_ZONE` | no | The hosted zone's name, when it is a parent of the domain. It defaults to the domain. |
 | `GH_APP_CLIENT_ID` | yes | The GitHub App's client id. The CDK app refuses a domain without it. |
-| `RESERVE_CONCURRENCY` | no | `true` makes the three functions reserve concurrency, which needs an account limit of at least 171 in `eu-north-1`. Unset, empty or `false`, they reserve none. |
+| `RESERVE_CONCURRENCY` | no | `true` makes the four functions reserve concurrency, which needs an account limit of at least 181 in `eu-north-1`. Unset, empty or `false`, they reserve none. |
+| `RELAY_ACCOUNTS` | no | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset or empty, none, and the relay is deployed but refuses every connection. |
+| `ALARM_EMAIL` | no | An address the relay's alarm and budget topics send to. It has to confirm the subscription AWS mails it. Unset, the topics have no subscriber. |
 
 One secret, on the `prod` environment:
 
@@ -83,11 +82,11 @@ One secret, on the `prod` environment:
 | --- | --- |
 | `GH_APP_CLIENT_SECRET` | A client secret of the GitHub App. |
 
-The CDK app receives the domain, the hosted zone and the client id as context values named `domain`, `hostedZone` and `githubClientId`. A fourth, `reserveConcurrency`, is `true` or `false` and is `false` when not given. A fifth, `minChordVersion`, sets the oldest Chord that may sync. `cdk.json` sets it to `1.0.0-beta.20`, the first Chord built with wire 0.2.1, and the workflow does not pass it; it is `0.0.0` when given nowhere. A sixth, `stage`, names the deployment and is `prod` when not given; [the dev stage](#the-dev-stage) says what it changes. Without `domain`, `npx cdk synth` uses a placeholder domain and stand-ins for the functions, so it needs nothing built. The client secret never passes through the CDK or CloudFormation. The main stack creates an empty Secrets Manager secret named `chord-account/github-app-client-secret`, and after each deploy the workflow writes the environment secret into it. When that secret does not exist yet, the step is skipped.
+The CDK app receives the domain, the hosted zone and the client id as context values named `domain`, `hostedZone` and `githubClientId`. A fourth, `reserveConcurrency`, is `true` or `false` and is `false` when not given. A fifth, `minChordVersion`, sets the oldest Chord that may sync. `cdk.json` sets it to `1.0.0-beta.20`, the first Chord built with wire 0.2.1, and the workflow does not pass it; it is `0.0.0` when given nowhere. A sixth, `stage`, names the deployment and is `prod` when not given; [the dev stage](#the-dev-stage) says what it changes. [The relay](#the-relay) has context values of its own. Without `domain`, `npx cdk synth` uses a placeholder domain and stand-ins for the functions, so it needs nothing built. The client secret never passes through the CDK or CloudFormation. The main stack creates an empty Secrets Manager secret named `chord-account/github-app-client-secret`, and after each deploy the workflow writes the environment secret into it. When that secret does not exist yet, the step is skipped.
 
 ### Reserved concurrency
 
-With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent executions, the sync API 50 and the sweep 1. A reservation is a ceiling for the function and is taken out of the account's pool for the others, so a flood on one function cannot starve the rest, and the cost of a flood is bounded. Without it the functions share the account's concurrency limit, and a flood on one can use it up and throttle the others. Turning the variable on or off changes the functions at the next deploy. To turn it on, the account's limit has to be at least 171, because AWS keeps 100 unreserved; a deploy with a lower limit fails when Lambda rejects the reservation.
+With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent executions, the sync API 50, the sweep 1 and the relay's authorizer 10. The device code prune reserves none. A reservation is a ceiling for the function and is taken out of the account's pool for the others, so a flood on one function cannot starve the rest, and the cost of a flood is bounded. Without it the functions share the account's concurrency limit, and a flood on one can use it up and throttle the others. Turning the variable on or off changes the functions at the next deploy. To turn it on, the account's limit has to be at least 181, because AWS keeps 100 unreserved; a deploy with a lower limit fails when Lambda rejects the reservation.
 
 ## The GitHub App
 
@@ -135,30 +134,69 @@ aws secretsmanager delete-secret --region eu-north-1 --secret-id chord-account/g
 
 ## The dev stage
 
-The dev stage is a second, separate deployment of the whole service, for trying changes before they reach production. It has its own tables, keys, bucket, functions, distribution and certificate, so an account made on it exists only there. It runs at `dev.<ACCOUNT_DOMAIN>`, and the Deploy dev workflow deploys it from whichever branch it is started on, only when started by hand.
+The dev stage is a second, separate deployment of the whole service, for trying changes before they reach production. It has its own AWS account, tables, keys, bucket, functions, distribution and certificate, so an account made on it exists only there. The Deploy dev workflow deploys it from whichever branch it is started on, only when started by hand.
 
-The CDK app takes the stage from the `stage` context value, which is `prod` when not given. Production's names do not depend on it. Any other stage adds its name to the stack names (`ChordAccount-dev`, `ChordAccountEdge-dev`), to the client secret's name (`chord-account/github-app-client-secret-dev`) and to the web ACL's metric names. Everything else in the stacks has a name CloudFormation generates from the stack's.
+The CDK app takes the stage from the `stage` context value, which is `prod` when not given. Production's names do not depend on it. Any other stage adds its name to the stack names (`ChordAccount-dev`, `ChordAccountEdge-dev`), to the client secret's name (`chord-account/github-app-client-secret-dev`) and to the web ACL's metric names, so two stages can stand in one account. Everything else in the stacks has a name CloudFormation generates from the stack's.
 
-It stands in production's AWS account and shares with production:
+It has, of its own:
 
-- the deploy role, whose permissions already cover the dev stage's client secret, and the CDK bootstrap;
-- the hosted zone, in which the main stack adds the dev domain's records and the edge stack validates its certificate;
-- the GitHub App, which has a callback URL for each domain, since the issuer sends its own in every request to GitHub;
-- the account's quotas and limits in each region: Lambda's concurrency, and the account-wide limits of CloudFront, WAF, API Gateway, DynamoDB, KMS and anything added later.
+- the AWS account, in the same organisation as production's, with its quotas and limits;
+- the GitHub OIDC provider, the deploy role, which only the `dev` environment can assume, and the CDK bootstrap;
+- a public hosted zone, whose name is the stage's domain, delegated from the parent domain's zone;
+- the `dev` environment of the repository, with the variables and the secret below.
 
-The dev stage's functions reserve no concurrency. With `RESERVE_CONCURRENCY` set to `true`, production's functions hold their reservations, and a load on the dev stage can use up only the unreserved part of the account's limit.
+It shares only the GitHub App, which has a callback URL for each domain, since the issuer sends its own in every request to GitHub. The stage has its own client secret of the App, so that either can be revoked alone.
 
-Because the role is shared, anyone who can start the Deploy dev workflow on a branch can change any stack in the account, production's included, by changing the workflow on that branch.
+The `dev` environment has no deployment branch rule. It holds these variables, which take the place of the repository's of the same name, and the secret `GH_APP_CLIENT_SECRET`:
 
-What it needs, beyond what production has:
+| Variable | Value |
+| --- | --- |
+| `AWS_ACCOUNT_ID` | The dev account's id. |
+| `AWS_DEPLOY_ROLE_ARN` | The dev account's deploy role. |
+| `ACCOUNT_DOMAIN` | The stage's domain, such as `chord-dev.example.com`. It is also the hosted zone's name. |
+| `RELAY_ACCOUNTS`, `ALARM_EMAIL` | As for production, and optional. The relay is always on for the probe's own account on this stage. |
 
-1. The deploy role's trust policy names the `dev` environment, as above.
-2. The GitHub App has the callback URL `https://dev.<ACCOUNT_DOMAIN>/auth/github/callback` beside production's, and a second client secret for the dev stage, so that either can be revoked alone.
-3. The repository has an environment named `dev`, with no deployment branch rule, and on it the secret `GH_APP_CLIENT_SECRET` holding that second client secret.
+`GH_APP_CLIENT_ID` comes from the repository's variables, as the App is the same. The stage reserves no concurrency.
 
-It reads production's repository variables and needs none of its own. Its idle cost is about that of production's [fixed costs](costs.md#fixed-costs). Deleting its stacks leaves what [outlives a stack](#what-outlives-the-stack), under the dev stage's own names.
+### Setting it up
 
-A debug build of Chord signs in to it with `CHORD_ACCOUNT_ISSUER=https://dev.<ACCOUNT_DOMAIN>/`.
+1. Create the AWS account in the organisation.
+2. In it, create the GitHub OIDC provider and the deploy role, as [above](#the-deploy-role), with the trust policy naming the `dev` environment and the same permissions policy.
+3. Bootstrap `eu-north-1` and `us-east-1` with the CDK's `bootstrap` command, using an administrator of the account.
+4. Create the public hosted zone for the stage's domain, and delegate it: add NS records for the domain to the parent domain's zone, in the repository that manages that zone, with the four name servers the new zone lists.
+5. Add the callback URL `https://<domain>/auth/github/callback` to the GitHub App, and generate a second client secret for it.
+6. Create the `dev` environment and set its variables and `GH_APP_CLIENT_SECRET`.
+
+Its idle cost is about that of production's [fixed costs](costs.md#fixed-costs). Deleting its stacks leaves what [outlives a stack](#what-outlives-the-stack), under the dev stage's own names.
+
+A debug build of Chord signs in to it with `CHORD_ACCOUNT_ISSUER=https://<domain>/`.
+
+## The relay
+
+The relay is IoT Core at `relay.<domain>`, which the main stack sets up as the design's deployment section lists. The CDK app takes these context values for it:
+
+| Context value | Value |
+| --- | --- |
+| `relayAccounts` | From `RELAY_ACCOUNTS`. `*`, or account ids separated by commas; synthesis fails on anything else. Not given, the relay is off for every account. |
+| `minRelayChordVersion` | The oldest Chord the relay accepts. `cdk.json` sets it to `0.0.0`. |
+| `relayBudget` | The monthly budget on the AWS account's IoT cost, in whole US dollars. `cdk.json` sets it to `20`. |
+| `alarmEmail` | From `ALARM_EMAIL`. |
+| `githubSubject` | The OIDC subject prefix of this repository, as [the deploy role](#the-deploy-role) describes it, which the block and probe roles trust with `:environment:<environment>` added. `cdk.json` sets it. |
+| `relayProbe` | `true` adds the relay probe's role. Deploy dev passes it; synthesis refuses it for production. |
+
+IoT's logging setting is one for the AWS account and region, and the stacks do not create it. It must stay off, since its logs carry client addresses: `aws iot get-v2-logging-options --region eu-north-1` answers that none is set, or `defaultLogLevel` `DISABLED`.
+
+### Blocking an account
+
+The Relay block workflow, started by hand with the stage, an account id and `block` or `clear`, sets or removes `relay_blocked` in the account's `META`. A block also ends the connection of each of the account's registered devices, so the account is cut off at once, and the authorizer refuses it from then on. It runs in the stage's environment as the stack's `chord-account-relay-block` role, `chord-account-relay-block-dev` on the dev stage, and refuses an account that does not exist. Nothing else writes the attribute, and it is never set by hand in the console.
+
+### The relay probe
+
+The Relay probe workflow, which Deploy dev runs once the stacks are deployed and which can also be started by hand, checks the dev stage's relay from outside. As the probe's role it makes two accounts of its own, signs tokens for their devices with the stage's signing key, connects to `relay.<domain>`, and checks that the authorizer accepts a registered device of an account the relay is on for and refuses a missing, broken, expired or foreign token, another device's token, a missing or unreadable Chord version, an unregistered, removed or signed-out device, an account that does not exist, one the relay is off for, a blocked one and one whose `relay_blocked` is malformed, that a device is held to its own topics, and that the block script ends a connection. It removes what it wrote when it ends. The role exists on the dev stage alone.
+
+### The authorizer
+
+It is given `CHORD_ACCOUNT_TABLE`, the relay's settings as the sync API is given them, `CHORD_ISSUER`, the issuer's URL, whose key set it reads, and `CHORD_RELAY_IOT_ARN`, the `arn:aws:iot:<region>:<account>` prefix its policies are written for. Its role allows `dynamodb:GetItem` on the account table, for keys under `ACCOUNT#` and the attributes the design names, and its own log group. It has 256 MB, five seconds and, when `RESERVE_CONCURRENCY` is on, a reserved concurrency of 10. It logs the reason for each refusal at info.
 
 ## Idle cost
 
@@ -187,7 +225,8 @@ Its role allows:
 
 | Actions | On |
 | --- | --- |
-| `dynamodb:GetItem`, `PutItem`, `UpdateItem` | The account table: every item in the partitions whose `pk` begins `ACCOUNT#` or `GITHUB#`, whatever its sort key. |
+| `dynamodb:GetItem`, `PutItem`, `UpdateItem` | The account table: every item in the partitions whose `pk` begins `ACCOUNT#`, `GITHUB#` or `POLL#`, or is `DEVICECODE`, whatever its sort key. |
+| `dynamodb:DeleteItem` | The account table: the `DEVICECODE` partition alone. |
 | `dynamodb:BatchGetItem`, `BatchWriteItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The OpenIddict table. |
 | `dynamodb:Query` | The OpenIddict table's two indexes. |
 | `dynamodb:PutItem`, `Scan` | The key ring's table. |
@@ -196,7 +235,11 @@ Its role allows:
 | `secretsmanager:GetSecretValue` | The hash key and the client secret. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
 
-It has 1,024 MB, a 29 second timeout and, when `RESERVE_CONCURRENCY` is on, a reserved concurrency of 20.
+It has 1,024 MB, a 29 second timeout and, when `RESERVE_CONCURRENCY` is on, a reserved concurrency of 20. A metric filter on its log counts the lines `chord_unknown_user_code`, one for each machine sign-in code entered that the issuer does not know, and an alarm notifies the `IssuerAlarms` topic, which `ALARM_EMAIL` subscribes to, when there are more than 1,000 in an hour.
+
+### The device code prune
+
+The issuer's binary, run as a function of its own with `CHORD_ISSUER_TASK` set to `prune-device-codes`, serves no request. Every five minutes EventBridge invokes it, and it deletes the OpenIddict entries of approved device codes whose ten minutes have passed and that no machine redeemed, with the `DEVICECODE` items that record them. It is given `CHORD_ISSUER_TASK`, `CHORD_ISSUER`, `CHORD_ACCOUNT_TABLE` and `CHORD_OPENIDDICT_TABLE`. Its role allows `dynamodb:Query` and `DeleteItem` on the account table under the `DEVICECODE` partition alone, `dynamodb:DeleteItem`, `GetItem`, `Query` and `UpdateItem` on the OpenIddict table, and its own log group. It has 512 MB and a one minute timeout, and reserves no concurrency: the schedule is its only caller, and a run ends long before the next one starts.
 
 ### The sync API and the sweep
 
@@ -216,13 +259,18 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_LIMIT_ASSETS` | Assets an account may hold: 32. |
 | `CHORD_LIMIT_ASSET_BYTES` | An asset, in bytes: 8388608. |
 | `CHORD_LIMIT_TOTAL_ASSET_BYTES` | All assets, in bytes: 268435456. |
-| `CHORD_LIMIT_DEVICES` | Registered devices: 20. At most 32. |
+| `CHORD_LIMIT_DEVICES` | Registered devices: 20. At most 24. |
 | `CHORD_LIMIT_WRITES_PER_HOUR` | Record writes and deletes an hour: 1200. |
 | `CHORD_LIMIT_SEGMENTS_PER_HOUR` | Segments begun an hour: 240. |
 | `CHORD_LIMIT_PAIRINGS_PER_HOUR` | Pairings started an hour: 5. |
 | `CHORD_LIMIT_ROTATIONS_PER_HOUR` | Rotations of the account key an hour: 5. |
 | `CHORD_LIMIT_RESETS_PER_HOUR` | Resets an hour: 2. |
 | `CHORD_LIMIT_DELETIONS_PER_HOUR` | Account deletions an hour by one GitHub user: 2. |
+| `CHORD_RELAY_HOST` | `relay.<domain>`, which `GET /v1/relay` names. Unset, the relay is off for every account. |
+| `CHORD_RELAY_ACCOUNTS` | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset, none. A value that is neither also means none, and the function logs an error when it starts. |
+| `CHORD_RELAY_MIN_VERSION` | The oldest Chord version the relay accepts: `0.0.0` when unset. |
+| `CHORD_RELAY_AUTHORIZER` | The authorizer a device names when it connects. Unset when the host's default authorizer applies. |
+| `CHORD_RELAY_DATA_ENDPOINT` | The AWS account's IoT data endpoint, a host name with no scheme, which the API sends `DeleteConnection` to, signed for the function's own region, so the endpoint is the one of the region the function runs in. Unset or not a host name, no connection is ended. |
 
 The sync API's role allows:
 
@@ -231,6 +279,7 @@ The sync API's role allows:
 | `dynamodb:BatchGetItem`, `BatchWriteItem`, `ConditionCheckItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
 | `dynamodb:Query` | The `sweep` index. |
 | `s3:GetObject`, `PutObject` | Objects under `t/` and `a/`. |
+| `iot:DeleteConnection` | Any client of the AWS account's IoT in its region. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
 
 The API queries the `sweep` index only under the `HELD#<account id>#<generation>` partitions, to find the transcripts the limit removes, but the grant covers the whole index. AWS's documentation defines `dynamodb:LeadingKeys` as the table's partition key and does not say whether a query on a global secondary index is checked against the index's partition key, so the grant carries no condition that would rely on it. The role can therefore also query the `SWEEP` partition, where every account's `META` item is, and list every account id and when each account's sweep is next due. The index projects the keys only, so that is all it exposes: the `pk` and `sk` of each item in it, and its `sweep_pk` and `sweep_due`. The role has no `Scan`.

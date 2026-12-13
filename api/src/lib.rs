@@ -2,10 +2,12 @@
 //! described in the design; each request and response is a type from the
 //! wire crate.
 
+pub mod authorizer;
 pub mod clock;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod relay;
 pub mod signing;
 pub mod storage;
 pub mod version;
@@ -13,14 +15,17 @@ pub mod version;
 mod auth;
 mod feed;
 mod rate;
+mod removals;
 mod routes;
 mod store;
 mod sweep;
 
 use serde_json::Value;
 
+pub use authorizer::Keys;
 pub use clock::Clock;
 pub use config::Config;
+pub use relay::Relay;
 pub use storage::Storage;
 pub use sweep::{Budget, run as sweep};
 
@@ -32,12 +37,20 @@ use crate::http::{Request, Response};
 pub struct App {
     pub db: aws_sdk_dynamodb::Client,
     pub storage: Storage,
+    pub relay: Relay,
+    /// The issuer's signing keys, which the relay's authorizer checks
+    /// tokens with.
+    pub keys: Keys,
     pub config: Config,
     pub clock: Clock,
 }
 
-/// Answers one invocation: the hourly sweep's event, or an HTTP API request.
+/// Answers one invocation: IoT's call to the relay's authorizer, the hourly
+/// sweep's event, or an HTTP API request.
 pub async fn handle(app: &App, event: Value) -> Value {
+    if authorizer::is_event(&event) {
+        return authorizer::authorize(app, &event).await;
+    }
     if event.get("source").and_then(Value::as_str) == Some("chord.sweep") {
         return sweep::run(app, sweep::Budget::default()).await;
     }

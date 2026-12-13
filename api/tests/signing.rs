@@ -1,5 +1,5 @@
-//! The API's signature checks against pinned hybrid certificates and a
-//! pinned rotation statement. The vectors in `vectors/hybrid.json` are made
+//! The API's signature checks against pinned hybrid certificates, a pinned
+//! rotation statement and a pinned removal log of two statements. The vectors in `vectors/hybrid.json` are made
 //! from the fixed seeds and `rnd` values below with `ed25519-dalek`,
 //! `ml-dsa` and `x-wing` at the versions the design pins, and Chord's own
 //! signing gives the same bytes from the same inputs.
@@ -9,8 +9,10 @@
 
 mod support;
 
-use chord_account_api::signing::{certificate_verifies, statement_verifies};
-use chord_account_wire::{DeviceCertificate, Fixed, Id, RotationStatement, SigningPublicKey};
+use chord_account_api::signing::{certificate_verifies, removal_verifies, statement_verifies};
+use chord_account_wire::{
+    DeviceCertificate, Fixed, Id, RemovalStatement, RotationStatement, SigningPublicKey,
+};
 use serde_json::{Value, json};
 use support::{HybridKey, device_keys, hex};
 
@@ -21,6 +23,31 @@ const ASK: ([u8; 32], [u8; 32]) = ([0x11; 32], [0x12; 32]);
 const NEW_ASK: ([u8; 32], [u8; 32]) = ([0x21; 32], [0x22; 32]);
 const ROTATION_CREATED: u64 = 1_800_000_100;
 const ROTATION_RND: [u8; 32] = [0x51; 32];
+
+/// A removal's inputs: which of `DEVICES` makes it, the device it removes,
+/// its time, and ML-DSA's `rnd` for its signature. Each follows the one
+/// before it in the log.
+struct RemovalInputs {
+    by: usize,
+    removed: [u8; 16],
+    created: u64,
+    rnd: [u8; 32],
+}
+
+const REMOVALS: [RemovalInputs; 2] = [
+    RemovalInputs {
+        by: 0,
+        removed: [0x51; 16],
+        created: 1_800_000_200,
+        rnd: [0x61; 32],
+    },
+    RemovalInputs {
+        by: 1,
+        removed: [0x31; 16],
+        created: 1_800_000_300,
+        rnd: [0x62; 32],
+    },
+];
 
 /// A device's inputs: its id, the seeds of its DSK's two halves and of its
 /// DXK, the certificate's time, and ML-DSA's `rnd` for its signature.
@@ -87,6 +114,32 @@ fn generate() -> Value {
         })
         .collect();
     let statement = support::statement(&ask, &new_ask, account, 1, ROTATION_CREATED, ROTATION_RND);
+    let mut previous = [0; 32];
+    let removals: Vec<Value> = REMOVALS
+        .iter()
+        .zip(1..)
+        .map(|(removal, seq)| {
+            let by = &DEVICES[removal.by];
+            let statement = support::removal(
+                &HybridKey::from_seeds(by.dsk_ed25519, by.dsk_ml_dsa),
+                account,
+                seq,
+                previous,
+                Id::from(removal.removed),
+                Id::from(by.id),
+                removal.created,
+                removal.rnd,
+            );
+            previous = support::removal_hash(account, &statement);
+            json!({
+                "by_certificate": removal.by,
+                "ml_dsa_rnd": hex(&removal.rnd),
+                "signing_bytes": hex(&statement.signing_bytes(&account)),
+                "sha256": hex(&previous),
+                "statement": statement,
+            })
+        })
+        .collect();
     json!({
         "account_id": hex(&ACCOUNT),
         "ask": key_vector(ASK),
@@ -97,6 +150,7 @@ fn generate() -> Value {
             "signing_bytes": hex(&statement.signing_bytes()),
             "statement": statement,
         },
+        "removals": removals,
     })
 }
 
@@ -105,6 +159,7 @@ struct Vectors {
     new_aspk: SigningPublicKey,
     certificates: Vec<DeviceCertificate>,
     statement: RotationStatement,
+    removals: Vec<RemovalStatement>,
 }
 
 fn vectors() -> Vectors {
@@ -123,6 +178,12 @@ fn vectors() -> Vectors {
             .map(|entry| read(&entry["certificate"]))
             .collect(),
         statement: read(&file["rotation"]["statement"]),
+        removals: file["removals"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|entry| read(&entry["statement"]))
+            .collect(),
     }
 }
 
@@ -147,6 +208,10 @@ fn the_vectors_have_the_lengths_the_design_gives() {
         assert_eq!(bytes(&entry["signing_bytes"]), 3_267);
     }
     assert_eq!(bytes(&file["rotation"]["signing_bytes"]), 2_039);
+    for entry in file["removals"].as_array().expect("a list") {
+        assert_eq!(bytes(&entry["signing_bytes"]), 123);
+        assert_eq!(bytes(&entry["sha256"]), 32);
+    }
 }
 
 #[test]
@@ -321,4 +386,79 @@ fn a_statement_with_one_bad_half_is_refused() {
     let mut other_key = good.clone();
     other_key.aspk.ml_dsa_65 = v.aspk.ml_dsa_65;
     assert!(!statement_verifies(&other_key, &v.aspk));
+}
+
+#[test]
+fn a_pinned_removal_log_verifies_and_chains() {
+    let v = vectors();
+    let account = Id::from(ACCOUNT);
+    let mut previous = [0; 32];
+    for (seq, (statement, inputs)) in (1..).zip(v.removals.iter().zip(&REMOVALS)) {
+        let by = &v.certificates[inputs.by];
+        let other = &v.certificates[1 - inputs.by];
+        assert_eq!(statement.seq, seq);
+        assert_eq!(statement.by, by.device_id);
+        assert_eq!(statement.previous.as_bytes(), &previous);
+        assert!(removal_verifies(statement, &account, &by.dsk));
+        assert!(!removal_verifies(statement, &account, &other.dsk));
+        assert!(!removal_verifies(statement, &account, &v.aspk));
+        assert!(!removal_verifies(statement, &Id::from([0x0b; 16]), &by.dsk));
+        previous = support::removal_hash(account, statement);
+    }
+}
+
+#[test]
+fn a_removal_with_one_bad_half_or_changed_after_signing_is_refused() {
+    let v = vectors();
+    let account = Id::from(ACCOUNT);
+    let good = &v.removals[0];
+    let dsk = &v.certificates[REMOVALS[0].by].dsk;
+    let message = good.signing_bytes(&account);
+
+    let mut ml_dsa_corrupted = good.clone();
+    ml_dsa_corrupted.signature.ml_dsa_65.0[7] ^= 1;
+    assert!(ed25519_alone(
+        dsk,
+        &message,
+        &ml_dsa_corrupted.signature.ed25519
+    ));
+    assert!(!removal_verifies(&ml_dsa_corrupted, &account, dsk));
+
+    let mut ed25519_corrupted = good.clone();
+    ed25519_corrupted.signature.ed25519.0[7] ^= 1;
+    assert!(ml_dsa_alone(
+        dsk,
+        &message,
+        &ed25519_corrupted.signature.ml_dsa_65
+    ));
+    assert!(!removal_verifies(&ed25519_corrupted, &account, dsk));
+
+    let mut from_certificate = good.clone();
+    from_certificate.signature.ml_dsa_65 = v.certificates[0].signature.ml_dsa_65;
+    assert!(!removal_verifies(&from_certificate, &account, dsk));
+
+    for changed in [
+        RemovalStatement {
+            seq: 2,
+            ..good.clone()
+        },
+        RemovalStatement {
+            previous: Fixed::from([1; 32]),
+            ..good.clone()
+        },
+        RemovalStatement {
+            removed: Id::from([0x52; 16]),
+            ..good.clone()
+        },
+        RemovalStatement {
+            by: Id::from([0x41; 16]),
+            ..good.clone()
+        },
+        RemovalStatement {
+            created: good.created + 1,
+            ..good.clone()
+        },
+    ] {
+        assert!(!removal_verifies(&changed, &account, dsk));
+    }
 }

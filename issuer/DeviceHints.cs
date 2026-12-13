@@ -28,7 +28,7 @@ internal sealed class DeviceHints(IssuerSettings settings, IRsaSigner signer, Ac
             return null;
         }
 
-        return await accounts.MayRefreshAsync(subject, deviceId, claims.AuthTime, cancellationToken) ? deviceId : null;
+        return await accounts.MayRefreshAsync(subject, deviceId, claims.AuthTime, needsDevice: false, cancellationToken) ? deviceId : null;
     }
 
     private async Task<(string Subject, string? DeviceId, long AuthTime)?> ValidateAsync(string? token, bool validateLifetime)

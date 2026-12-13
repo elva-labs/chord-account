@@ -80,13 +80,14 @@ internal static class Authorization
     }
 
     /// <summary>
-    /// Exchanges a code or a refresh token. Both are refused while the account is missing, signed out everywhere
-    /// since the sign-in, or the device is removed.
+    /// Exchanges a code, an approved device code or a refresh token. Each is refused while the account is missing,
+    /// signed out everywhere since the sign-in, or the device is removed. A refresh for <c>chord-remote</c> is also
+    /// refused once its sign-in is an hour old while its device has not registered.
     /// </summary>
-    private static async Task<IResult> TokenAsync(HttpContext context, AccountStore accounts)
+    private static async Task<IResult> TokenAsync(HttpContext context, AccountStore accounts, TimeProvider time)
     {
         var request = context.GetOpenIddictServerRequest() ?? throw new InvalidOperationException("No token request.");
-        if (!request.IsAuthorizationCodeGrantType() && !request.IsRefreshTokenGrantType())
+        if (!request.IsAuthorizationCodeGrantType() && !request.IsDeviceCodeGrantType() && !request.IsRefreshTokenGrantType())
         {
             return Forbid(Errors.UnsupportedGrantType, "The grant type is not supported.");
         }
@@ -101,8 +102,15 @@ internal static class Authorization
         var deviceId = principal.GetClaim(Design.DeviceClaim);
         var authTime = principal.GetClaim(Claims.AuthenticationTime);
         if (subject is null || deviceId is null
-            || !long.TryParse(authTime, NumberStyles.Integer, CultureInfo.InvariantCulture, out var authTimeSeconds)
-            || !await accounts.MayRefreshAsync(subject, deviceId, authTimeSeconds, context.RequestAborted))
+            || !long.TryParse(authTime, NumberStyles.Integer, CultureInfo.InvariantCulture, out var authTimeSeconds))
+        {
+            return Forbid(Errors.InvalidGrant, "The grant is no longer valid.");
+        }
+
+        var needsDevice = request.IsRefreshTokenGrantType()
+            && principal.GetPresenters().Contains(Design.RemoteClientId, StringComparer.Ordinal)
+            && Ids.Seconds(time.GetUtcNow()) - authTimeSeconds > (long)Design.UnregisteredRemoteLifetime.TotalSeconds;
+        if (!await accounts.MayRefreshAsync(subject, deviceId, authTimeSeconds, needsDevice, context.RequestAborted))
         {
             return Forbid(Errors.InvalidGrant, "The grant is no longer valid.");
         }
@@ -111,7 +119,7 @@ internal static class Authorization
         return Results.SignIn(principal, properties: null, Scheme);
     }
 
-    private static void SetDestinations(ClaimsPrincipal principal) =>
+    public static void SetDestinations(ClaimsPrincipal principal) =>
         principal.SetDestinations(claim => claim.Type switch
         {
             Claims.Subject or Claims.AuthenticationTime => [Destinations.AccessToken, Destinations.IdentityToken],

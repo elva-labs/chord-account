@@ -12,8 +12,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chord_account_wire::{
     AccountSettings, Asset, Bytes, Device, DeviceCertificate, Encapsulated, ExchangeKey, Fixed,
     HistoryEntry, HistoryReason, HybridSignature, Id, Keyring, OlderKey, Pairing, PairingState,
-    Platform, Record, RegisterDevice, RotationStatement, SealedAccountKey, Segment,
-    SigningPublicKey, Transcript,
+    Platform, Record, RegisterDevice, RemovalHead, RemovalStatement, RotationStatement,
+    SealedAccountKey, Segment, SigningPublicKey, Transcript,
 };
 
 use crate::App;
@@ -40,11 +40,12 @@ pub const TOMBSTONE_AGE: u64 = 90 * DAY;
 
 /// The sort key prefixes of the items a reset leaves to the sweep. Each
 /// carries `gen`, the account's generation when it was written.
-pub const GENERATION_PREFIXES: [&str; 8] = [
+pub const GENERATION_PREFIXES: [&str; 9] = [
     "REC#",
     "HIST#",
     "FEED#",
     "ROTATION#",
+    "REMOVAL#",
     "PAIRING#",
     "TRANSCRIPT#",
     "SEG#",
@@ -82,6 +83,10 @@ pub fn feed_sk(position: u64) -> String {
 
 pub fn rotation_sk(to_epoch: u32) -> String {
     format!("ROTATION#{}", pad(u64::from(to_epoch)))
+}
+
+pub fn removal_sk(seq: u32) -> String {
+    format!("REMOVAL#{}", pad(u64::from(seq)))
 }
 
 pub fn pairing_sk(pairing: &Id) -> String {
@@ -345,10 +350,39 @@ pub struct Meta {
     pub assets: u32,
     pub asset_bytes: u64,
     pub devices: u32,
+    /// The head of the removal log.
+    pub removals: RemovalHead,
     pub settings: AccountSettings,
     /// The last object key the daily search for unnamed objects reached,
     /// absent when the next search starts from the first.
     pub orphans_after: Option<String>,
+    /// Whether the account is cut off from the relay, which only the
+    /// workflow that blocks an account writes.
+    pub relay_blocked: bool,
+}
+
+/// Whether `META`'s `relay_blocked` cuts the account off from the relay. It
+/// is absent or 0 for an account that is not, and 1 for one that is. Any
+/// other value is logged and counts as a block, so that a block written
+/// wrongly still holds, and the account's other requests are not refused for
+/// it.
+pub fn relay_blocked(item: &Item) -> bool {
+    match item.get("relay_blocked") {
+        None => false,
+        Some(AttributeValue::N(value)) => match value.parse::<u64>() {
+            Ok(0) => false,
+            Ok(1) => true,
+            _ => malformed_block(),
+        },
+        Some(_) => malformed_block(),
+    }
+}
+
+fn malformed_block() -> bool {
+    tracing::error!(
+        "an account's relay_blocked is neither 0 nor 1, so the relay counts as blocked for it"
+    );
+    true
 }
 
 impl Meta {
@@ -388,8 +422,17 @@ impl Meta {
             assets: item.small("assets")?,
             asset_bytes: item.num("asset_bytes")?,
             devices: item.small("devices")?,
+            removals: RemovalHead {
+                seq: item.opt_num("removals")?.map_or(Ok(0), |seq| {
+                    u32::try_from(seq).map_err(|_| malformed("removals"))
+                })?,
+                hash: item
+                    .opt_fixed("removals_head")?
+                    .unwrap_or(RemovalHead::EMPTY.hash),
+            },
             settings,
             orphans_after: item.opt_str("orphans_after")?.map(str::to_owned),
+            relay_blocked: relay_blocked(item),
         })
     }
 
@@ -609,6 +652,48 @@ pub fn rotation_from_item(account: Id, item: &Item) -> Result<RotationStatement>
         aspk: item.signing_key("aspk")?,
         created: item.num("created")?,
         signature: item.signature("signature")?,
+    })
+}
+
+/// A `REMOVAL` item: the statement, and the certificate of the device that
+/// made it as its `DEVICE` item held it, each attribute under its name with
+/// `by_` before it.
+pub fn removal_item(account: &Id, statement: &RemovalStatement, by: &StoredDevice) -> Item {
+    let mut item = key(pk(account), removal_sk(statement.seq));
+    item.insert("previous".into(), b(statement.previous.as_bytes().to_vec()));
+    item.insert("removed".into(), s(statement.removed.to_string()));
+    item.insert("by".into(), s(statement.by.to_string()));
+    item.insert("created".into(), n(statement.created));
+    item.extend(signature_attrs("signature", &statement.signature));
+    item.extend(signing_key_attrs("by_dsk", &by.dsk));
+    item.insert("by_dxk".into(), b(by.dxk.as_bytes().to_vec()));
+    item.insert("by_created".into(), n(by.created));
+    item.extend(signature_attrs("by_signature", &by.signature));
+    item
+}
+
+/// The statement a `REMOVAL` item holds, with its removing device's
+/// certificate.
+pub fn removal_from_item(account: Id, item: &Item) -> Result<RemovalStatement> {
+    let seq = sk_rest(item, "REMOVAL#")?
+        .parse::<u32>()
+        .map_err(|_| malformed("sk"))?;
+    let by = item.id("by")?;
+    Ok(RemovalStatement {
+        seq,
+        previous: item.fixed("previous")?,
+        removed: item.id("removed")?,
+        by,
+        created: item.num("created")?,
+        signature: item.signature("signature")?,
+        by_certificate: Some(DeviceCertificate {
+            account_id: account,
+            device_id: by,
+            dsk: item.signing_key("by_dsk")?,
+            dxk: item.fixed("by_dxk")?,
+            created: item.num("by_created")?,
+            signature: item.signature("by_signature")?,
+        }),
     })
 }
 
@@ -1652,5 +1737,29 @@ mod tests {
         let cursor = encode_cursor("REC#note#a");
         assert_eq!(decode_cursor(&cursor).unwrap(), "REC#note#a");
         assert!(decode_cursor("!!").is_err());
+    }
+
+    #[test]
+    fn a_malformed_relay_block_counts_as_a_block() {
+        let meta = |value: Option<AttributeValue>| {
+            let mut item = key("ACCOUNT#a", META);
+            item.insert("signed_out_at".into(), n(0));
+            if let Some(value) = value {
+                item.insert("relay_blocked".into(), value);
+            }
+            Meta::from_item(&item).expect("META reads whatever relay_blocked holds")
+        };
+        assert!(!meta(None).relay_blocked);
+        assert!(!meta(Some(n(0))).relay_blocked);
+        assert!(meta(Some(n(1))).relay_blocked);
+        for malformed in [
+            AttributeValue::N("2".into()),
+            AttributeValue::N("1.5".into()),
+            AttributeValue::N("yes".into()),
+            AttributeValue::S("1".into()),
+            AttributeValue::Bool(true),
+        ] {
+            assert!(meta(Some(malformed.clone())).relay_blocked, "{malformed:?}");
+        }
     }
 }

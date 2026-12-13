@@ -18,9 +18,13 @@ internal static class SignInEndpoints
         _ = app.MapGet(Issuer.GitHub.CallbackPath, GitHubCallbackAsync);
     }
 
-    /// <summary>Whether a path is one the issuer returns to: its own authorize endpoint, with any query.</summary>
-    public static bool IsAuthorizePath(string? path) =>
-        path is not null && (path == Design.AuthorizePath || path.StartsWith(Design.AuthorizePath + "?", StringComparison.Ordinal));
+    /// <summary>
+    /// Whether a path is one the issuer returns to: its own authorize endpoint, with any query, or its verification
+    /// endpoint with a code.
+    /// </summary>
+    public static bool IsReturnPath(string? path) =>
+        path is not null && (path == Design.AuthorizePath || path.StartsWith(Design.AuthorizePath + "?", StringComparison.Ordinal)
+            || MachineSignIn.IsReturnPath(path));
 
     /// <summary>
     /// "Accept and continue with GitHub". The post holds only the terms version; the return path comes from the
@@ -51,7 +55,7 @@ internal static class SignInEndpoints
         }
 
         Cookies.Clear(context, Cookies.Return);
-        if (!IsAuthorizePath(returned.ReturnPath))
+        if (!IsReturnPath(returned.ReturnPath))
         {
             return Results.Redirect(Design.ExpiredPage);
         }
@@ -78,7 +82,7 @@ internal static class SignInEndpoints
         }
 
         Cookies.Clear(context, Cookies.Return);
-        if (!IsAuthorizePath(returnPath))
+        if (!IsReturnPath(returnPath))
         {
             return Results.Redirect(Design.ExpiredPage);
         }
@@ -93,7 +97,7 @@ internal static class SignInEndpoints
         var browser = cookies.ReadGitHub(context);
         Cookies.Clear(context, Cookies.GitHub);
         var state = cookies.UnprotectState(query["state"]);
-        if (browser is null || state is null || !IsAuthorizePath(state.ReturnPath)
+        if (browser is null || state is null || !IsReturnPath(state.ReturnPath)
             || !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(browser.Nonce), Encoding.ASCII.GetBytes(state.Nonce)))
         {
             return Results.Redirect(Design.ExpiredPage);
@@ -121,7 +125,9 @@ internal static class SignInEndpoints
         }
 
         var hash = await github.HashAsync(user.Id, context.RequestAborted);
-        var accountId = await accounts.SignInAsync(hash, Design.TermsVersion, create: !state.NamesAccount, context.RequestAborted);
+        // A sign-in that names its account, or that answers a machine's code, never creates an account.
+        var create = !state.NamesAccount && !MachineSignIn.IsReturnPath(state.ReturnPath);
+        var accountId = await accounts.SignInAsync(hash, Design.TermsVersion, create, context.RequestAborted);
         if (accountId is null)
         {
             cookies.SetSignIn(context, new SignInPayload(state.ReturnPath, Denied: false, NoAccount: true));
@@ -136,7 +142,7 @@ internal static class SignInEndpoints
     /// The form came from one of the issuer's own pages: <c>Origin</c> is the issuer's origin, or, from a browser
     /// that sends no <c>Origin</c>, <c>Sec-Fetch-Site</c> is <c>same-origin</c>.
     /// </summary>
-    private static bool IsSameOrigin(HttpRequest request, IssuerSettings settings)
+    public static bool IsSameOrigin(HttpRequest request, IssuerSettings settings)
     {
         var origin = request.Headers.Origin;
         if (origin.Count > 0)

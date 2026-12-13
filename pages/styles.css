@@ -62,6 +62,15 @@ h1 { margin: 0 0 6px; font-size: 1.1875rem; font-weight: 600; line-height: 1.25;
 .state { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; margin: 0 0 14px; background: var(--accent-soft); color: var(--accent); }
 .state.warn { background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); }
 .state.quiet { background: var(--surface-2); color: var(--ink-3); }
+.caution { margin: 0 0 16px; padding: 10px 12px; border-radius: var(--radius); background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--ink); font-size: 0.75rem; }
+.field { display: block; margin: 0 0 6px; font-size: 0.75rem; font-weight: 500; color: var(--ink-2); }
+.code { width: 100%; min-height: 38px; margin: 0 0 12px; padding: 6px 10px; border: 0; border-radius: var(--radius); box-shadow: inset 0 0 0 1px var(--rule-strong); background: var(--surface); color: var(--ink); font: 600 1.0625rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.12em; text-transform: uppercase; }
+.code:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.facts { margin: 0 0 14px; padding: 0; list-style: none; }
+.facts li { margin: 0 0 8px; color: var(--ink-2); }
+.facts strong { color: var(--ink); font-weight: 600; }
+.shown { font: 600 1rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.08em; color: var(--ink); }
+.answers { display: grid; gap: 8px; }
 .small { margin: 10px 0 0; font-size: 0.75rem; color: var(--ink-3); text-align: center; }
 
 /* The terms and privacy pages: the same card, wide enough to read in. */

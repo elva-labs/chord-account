@@ -55,6 +55,9 @@ struct Jwt {
     claims: HashMap<String, Value>,
 }
 
+/// The client a machine without a browser signs in as.
+pub const REMOTE_CLIENT: &str = "chord-remote";
+
 /// The token's claims the API acts on, as the JWT authorizer passed them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Claims {
@@ -63,6 +66,8 @@ pub struct Claims {
     /// The device id.
     pub did: Id,
     pub auth_time: u64,
+    /// Whether the token was issued to `chord-remote`.
+    pub remote: bool,
 }
 
 #[derive(Debug)]
@@ -128,6 +133,7 @@ impl Request {
             sub: id("sub")?,
             did: id("did")?,
             auth_time,
+            remote: matches!(self.claims.get("client_id"), Some(Value::String(client)) if client == REMOTE_CLIENT),
         })
     }
 
@@ -135,6 +141,14 @@ impl Request {
     pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
         serde_json::from_slice(&self.body)
             .map_err(|error| ApiError::bad_request(format!("The body is not valid: {error}")))
+    }
+
+    /// The body as JSON, or the type's default when the request has none.
+    pub fn json_or_default<T: DeserializeOwned + Default>(&self) -> Result<T> {
+        if self.body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(T::default());
+        }
+        self.json()
     }
 
     pub fn query(&self, name: &str) -> Option<&str> {

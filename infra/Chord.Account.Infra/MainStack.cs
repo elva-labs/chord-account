@@ -1,15 +1,20 @@
 using Amazon.CDK;
 using Amazon.CDK.AWS.Apigatewayv2;
+using Amazon.CDK.AWS.CloudWatch;
+using Amazon.CDK.AWS.CloudWatch.Actions;
 using Amazon.CDK.AWS.Events;
 using Amazon.CDK.AWS.Events.Targets;
 using Amazon.CDK.AwsApigatewayv2Authorizers;
 using Amazon.CDK.AwsApigatewayv2Integrations;
+using Amazon.CDK.AWS.Logs;
 using Constructs;
 using HttpMethod = Amazon.CDK.AWS.Apigatewayv2.HttpMethod;
 
 namespace Chord.Account.Infra;
 
-/// <summary>The issuer, the sync API, their storage, the pages and what puts them under one domain.</summary>
+/// <summary>
+/// The issuer, the sync API, their storage, the pages, the relay, and what puts them under one domain.
+/// </summary>
 internal sealed class MainStack : Stack
 {
     public const string OriginSecretHeader = "x-chord-origin-secret";
@@ -45,10 +50,16 @@ internal sealed class MainStack : Stack
         // Resolved by CloudFormation, so the value is in no template.
         var originSecret = storage.OriginSecret.SecretValue.UnsafeUnwrap();
 
+        var zone = settings.Zone(this);
+
         var issuer = Issuer(settings, storage, issuerUrl, originSecret);
-        var syncEnvironment = SyncEnvironment(settings, storage, originSecret);
+        var relay = new Relay(this, "Relay", settings, storage, issuerUrl, zone, CodePath(settings, "api"));
+        var syncEnvironment = SyncEnvironment(settings, storage, originSecret, relay);
         var api = SyncApi(settings, storage, syncEnvironment);
+        Relay.AllowEndingConnections(api);
         var sweeper = Sweeper(settings, storage, syncEnvironment);
+        var prune = DeviceCodePrune(settings, storage, issuerUrl);
+        UnknownCodeAlarm(settings, issuer);
 
         var issuerHttp = NewHttpApi("IssuerHttpApi", "Chord account: the issuer");
         issuerHttp.AddRoutes(new AddRoutesOptions
@@ -87,8 +98,15 @@ internal sealed class MainStack : Stack
             },
         });
 
+        _ = new Rule(this, "PruneDeviceCodes", new RuleProps
+        {
+            Description = "Chord account: deletes approved device codes that were not redeemed in time",
+            Schedule = Schedule.Rate(Duration.Minutes(5)),
+            Targets = new IRuleTarget[] { new LambdaFunction(prune.Function) },
+        });
+
         var web = new Web(this, "Web", new WebProps(
-            settings.Domain, settings.Zone(this), edge, issuerHttp, syncHttp, originSecret));
+            settings.Domain, zone, edge, issuerHttp, syncHttp, originSecret));
 
         // API Gateway reads the issuer's discovery document and key set at the domain when it creates or updates the
         // authorizer, and refuses the authorizer when they do not answer. The authorizer waits for the check that
@@ -98,6 +116,14 @@ internal sealed class MainStack : Stack
         foreach (var authorizer in syncHttp.Node.FindAll().OfType<CfnAuthorizer>())
         {
             authorizer.Node.AddDependency(ready.Check);
+        }
+
+        // What the relay's workflows read to find the table and the endpoint they work on.
+        _ = new CfnOutput(this, "AccountTable", new CfnOutputProps { Value = storage.AccountTable.TableName });
+        _ = new CfnOutput(this, "RelayDataEndpoint", new CfnOutputProps { Value = relay.DataEndpoint });
+        if (settings.RelayProbe)
+        {
+            _ = new CfnOutput(this, "SigningKey", new CfnOutputProps { Value = storage.SigningKey.KeyArn });
         }
     }
 
@@ -123,7 +149,8 @@ internal sealed class MainStack : Stack
                 ["CHORD_GITHUB_HASH_KEY_ARN"] = storage.GitHubHashKey.SecretArn,
             }));
 
-        // Reads LINK, META and REVOKED, creates an account in a transaction of two puts, and updates META.
+        // Reads LINK, META, REVOKED and DEVICE, creates an account in a transaction of two puts, updates META,
+        // writes a device code's POLL item, and writes the record of an approved device code.
         issuer.Allow(
             new[] { "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem" },
             new[] { storage.AccountTable.TableArn },
@@ -131,9 +158,18 @@ internal sealed class MainStack : Stack
             {
                 ["ForAllValues:StringLike"] = new Dictionary<string, object>
                 {
-                    ["dynamodb:LeadingKeys"] = new[] { "ACCOUNT#*", "GITHUB#*" },
+                    ["dynamodb:LeadingKeys"] = new[] { "ACCOUNT#*", "GITHUB#*", "POLL#*", "DEVICECODE" },
                 },
                 // ForAllValues holds for a request that names no key at all.
+                ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
+            });
+        // Deletes the record of an approved device code once the code is redeemed or refused.
+        issuer.Allow(
+            new[] { "dynamodb:DeleteItem" },
+            new[] { storage.AccountTable.TableArn },
+            new Dictionary<string, object>
+            {
+                ["ForAllValues:StringEquals"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { "DEVICECODE" } },
                 ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
             });
         // What the OpenIddict stores call while serving requests. The issuer neither sets the table up nor prunes it,
@@ -174,16 +210,78 @@ internal sealed class MainStack : Stack
         return issuer;
     }
 
+    /// <summary>
+    /// The issuer's binary run as its scheduled task: it deletes the entries of approved device codes that were not
+    /// redeemed in time. The schedule is the only caller.
+    /// </summary>
+    private ServiceFunction DeviceCodePrune(Settings settings, Storage storage, string issuerUrl)
+    {
+        var prune = new ServiceFunction(this, "DeviceCodePrune", new ServiceFunctionProps(
+            "Chord account: deletes approved device codes that were not redeemed in time",
+            CodePath(settings, "issuer"),
+            MemorySize: 512,
+            Timeout: Duration.Minutes(1),
+            // A run ends long before the next one starts.
+            ReservedConcurrency: null,
+            new Dictionary<string, string>
+            {
+                ["CHORD_ISSUER_TASK"] = "prune-device-codes",
+                ["CHORD_ISSUER"] = issuerUrl,
+                ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
+                ["CHORD_OPENIDDICT_TABLE"] = storage.OpenIddictTable.TableName,
+            }));
+
+        prune.Allow(
+            new[] { "dynamodb:DeleteItem", "dynamodb:Query" },
+            new[] { storage.AccountTable.TableArn },
+            new Dictionary<string, object>
+            {
+                ["ForAllValues:StringEquals"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { "DEVICECODE" } },
+                ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
+            });
+        // Finds a token entry by its id and deletes it with its lookups, then lowers the store's count.
+        prune.Allow(
+            new[] { "dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:Query", "dynamodb:UpdateItem" },
+            new[] { storage.OpenIddictTable.TableArn });
+
+        return prune;
+    }
+
+    /// <summary>An alarm when more than 1,000 codes the issuer does not know are entered in an hour.</summary>
+    private void UnknownCodeAlarm(Settings settings, ServiceFunction issuer)
+    {
+        var filter = new MetricFilter(this, "UnknownUserCodes", new MetricFilterProps
+        {
+            LogGroup = issuer.Logs,
+            FilterPattern = FilterPattern.AllTerms("chord_unknown_user_code"),
+            MetricNamespace = settings.Staged("chord-account"),
+            MetricName = "UnknownUserCodes",
+            MetricValue = "1",
+        });
+        var alarm = new Alarm(this, "UnknownUserCodesAlarm", new AlarmProps
+        {
+            AlarmDescription = "Chord account: more than 1,000 machine sign-in codes the issuer does not know were "
+                + "entered in an hour, which can be someone guessing codes.",
+            Metric = filter.Metric(new MetricOptions { Statistic = "Sum", Period = Duration.Hours(1) }),
+            Threshold = 1000,
+            ComparisonOperator = ComparisonOperator.GREATER_THAN_THRESHOLD,
+            EvaluationPeriods = 1,
+            TreatMissingData = TreatMissingData.NOT_BREACHING,
+        });
+        alarm.AddAlarmAction(new SnsAction(Relay.AlarmTopic(this, "IssuerAlarms", settings, "Chord account: the issuer's alarms")));
+    }
+
     /// <summary>The sync API and the sweep are one program, and both are given the same.</summary>
     private static Dictionary<string, string> SyncEnvironment(
-        Settings settings, Storage storage, string originSecret)
+        Settings settings, Storage storage, string originSecret, Relay relay)
     {
-        var environment = new Dictionary<string, string>
+        var environment = new Dictionary<string, string>(relay.Environment)
         {
             ["CHORD_ORIGIN_SECRET"] = originSecret,
             ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
             ["CHORD_BUCKET"] = storage.Bucket.BucketName,
             ["CHORD_MIN_VERSION"] = settings.MinChordVersion,
+            ["CHORD_RELAY_DATA_ENDPOINT"] = relay.DataEndpoint,
         };
         foreach (var (name, value) in Limits)
         {

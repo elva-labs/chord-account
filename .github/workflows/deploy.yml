@@ -82,6 +82,8 @@ jobs:
       ACCOUNT_HOSTED_ZONE: ${{ vars.ACCOUNT_HOSTED_ZONE || vars.ACCOUNT_DOMAIN }}
       GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
       RESERVE_CONCURRENCY: ${{ vars.RESERVE_CONCURRENCY }}
+      RELAY_ACCOUNTS: ${{ vars.RELAY_ACCOUNTS }}
+      ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
     defaults:
       run:
         working-directory: infra
@@ -120,7 +122,7 @@ jobs:
         run: >-
           npx cdk deploy --all --ci --require-approval never
           -c "domain=$ACCOUNT_DOMAIN" -c "hostedZone=$ACCOUNT_HOSTED_ZONE" -c "githubClientId=$GH_APP_CLIENT_ID"
-          -c "reserveConcurrency=$RESERVE_CONCURRENCY"
+          -c "reserveConcurrency=$RESERVE_CONCURRENCY" -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL"
       - name: Store the GitHub App client secret
         env:
           CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}

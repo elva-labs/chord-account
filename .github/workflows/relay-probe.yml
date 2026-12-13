@@ -1,0 +1,54 @@
+name: Relay probe
+
+# Checks the dev stage's relay from outside, as a device would see it: connects to relay.<domain> as devices of two
+# accounts the probe makes for itself, and checks what the authorizer allows and refuses, that a device is held to its
+# own topics, and that the Relay block workflow's script ends a blocked account's connection. Deploy dev runs it after
+# each deploy, and it can be started by hand; the probe's role exists on the dev stage alone. It removes what it wrote
+# when it ends.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Probe the dev stage's relay
+    runs-on: ubuntu-26.04
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - run: pip install paho-mqtt==2.2.0 boto3==1.44.23
+      - name: Assume the block role
+        id: block
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/chord-account-relay-block-dev
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          output-credentials: true
+      - name: Assume the probe role
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/chord-account-relay-probe-dev
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+      - name: Probe
+        env:
+          ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
+          BLOCK_AWS_ACCESS_KEY_ID: ${{ steps.block.outputs.aws-access-key-id }}
+          BLOCK_AWS_SECRET_ACCESS_KEY: ${{ steps.block.outputs.aws-secret-access-key }}
+          BLOCK_AWS_SESSION_TOKEN: ${{ steps.block.outputs.aws-session-token }}
+        run: python3 ops/relay-probe.py "$ACCOUNT_DOMAIN" ChordAccount-dev

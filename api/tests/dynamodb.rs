@@ -16,15 +16,19 @@ use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, BillingMode, GlobalSecondaryIndex, KeySchemaElement,
     KeyType, Projection, ProjectionType, ScalarAttributeType,
 };
+use base64::Engine as _;
+use chord_account_api::relay::Connections;
 use chord_account_api::storage::{Memory, Object};
-use chord_account_api::{App, Budget, Clock, Config, Storage, handle, signing, sweep};
+use chord_account_api::{App, Budget, Clock, Config, Keys, Relay, Storage, handle, signing, sweep};
 use chord_account_wire::{
     AccountKeys, AccountSettings, AnswerPairing, Asset, AssetList, BeginAsset, BeginSegment, Bytes,
-    Change, Changes, CommitResult, CreateKeys, DeviceCertificate, DeviceList, Download, ErrorBody,
-    ErrorCode, EvictResult, EvictTranscripts, FinishPairing, Fixed, HistoryList, HistoryReason, Id,
-    Keyring, Pairing, PairingList, PairingOutcome, PairingState, Platform, PutRecord, Record,
-    RecordPage, RegisterDevice, RotateKeys, SealedAccountKey, SealedKeyFor, StartPairing,
-    Transcript, TranscriptPage, UpdateDevice, Upload, Usage, WriteResult,
+    Change, Changes, CommitResult, CreateKeys, DeclinePairing, DeviceCertificate, DeviceList,
+    Download, ErrorBody, ErrorCode, EvictResult, EvictTranscripts, FinishPairing, Fixed,
+    HistoryList, HistoryReason, Id, Keyring, Pairing, PairingList, PairingOutcome, PairingState,
+    Platform, PutRecord, Record, RecordPage, RegisterDevice, RelayConfig, RelayState, RemovalHead,
+    RemovalPage, RemovalStatement, RemoveDevice, RotateKeys, SealedAccountKey, SealedKeyFor,
+    SignOutEverywhere, StartPairing, Transcript, TranscriptPage, UpdateDevice, Upload, Usage,
+    WriteResult,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -41,6 +45,8 @@ struct Account {
     app: App,
     /// The bucket the app's storage stands for.
     bucket: Memory,
+    /// The relay connections the app ended.
+    relay: Connections,
     id: Id,
     aspk: HybridKey,
 }
@@ -121,14 +127,18 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
         .expect("the META item is written");
 
     let bucket = Memory::default();
+    let relay = Connections::default();
     Some(Account {
         app: App {
             db,
             storage: Storage::Memory(bucket.clone()),
+            relay: Relay::Memory(relay.clone()),
+            keys: Keys::fixed(include_str!("vectors/relay/jwks.json")),
             config,
             clock: Clock::fixed(NOW),
         },
         bucket,
+        relay,
         id,
         aspk: HybridKey::from_seeds([7; 32], [0x17; 32]),
     })
@@ -217,6 +227,20 @@ impl Account {
         let mut event = self.event(device, method, path, None);
         event["requestContext"]["authorizer"]["jwt"]["claims"]["auth_time"] =
             json!(auth_time.to_string());
+        self.answer(event).await
+    }
+
+    /// A request from `device` with a token issued to `client`.
+    async fn call_as(
+        &self,
+        client: &str,
+        device: Id,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Answer {
+        let mut event = self.event(device, method, path, body);
+        event["requestContext"]["authorizer"]["jwt"]["claims"]["client_id"] = json!(client);
         self.answer(event).await
     }
 
@@ -382,6 +406,16 @@ fn keyring(epoch: u32) -> Keyring {
         wrapped: Bytes::from(vec![epoch as u8; 48]),
         older: Vec::new(),
     }
+}
+
+/// The devices whose relay connections the app ended.
+fn ended(account: &Account) -> HashSet<Id> {
+    account
+        .relay
+        .ended()
+        .iter()
+        .map(|id| id.parse().expect("a device id"))
+        .collect()
 }
 
 fn device(n: u8) -> Id {
@@ -678,6 +712,7 @@ async fn a_removed_device() {
         .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
         .await;
     assert_eq!(removed.status, 204, "{}", removed.body);
+    assert_eq!(account.relay.ended(), [b.to_string()]);
 
     account
         .get(b, "/v1/account")
@@ -791,6 +826,7 @@ async fn a_pairing_through_every_state() {
         .get(joiner, "/v1/account")
         .await
         .error(401, ErrorCode::DeviceRevoked);
+    assert_eq!(account.relay.ended(), [joiner.to_string()]);
 
     // Declined before the joiner registered.
     let (joiner, pairing) = (device(5), device(105));
@@ -1057,6 +1093,7 @@ async fn a_rotation_with_a_stale_devices_version() {
         change,
         Change::Device { device_id, removed: true, .. } if *device_id == c
     )));
+    assert_eq!(account.relay.ended(), [c.to_string()]);
 }
 
 #[tokio::test]
@@ -1177,6 +1214,677 @@ async fn a_feed_page_cut_by_bytes() {
 }
 
 #[tokio::test]
+async fn a_removal_that_does_not_end_the_relay_connection() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.relay.fail(true);
+
+    let removed = account
+        .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    assert!(account.relay.ended().is_empty());
+    account
+        .get(b, "/v1/account")
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+}
+
+#[tokio::test]
+async fn every_removal_with_the_relay_failing() {
+    let Some(account) = account(&[
+        ("CHORD_RELAY_HOST", "relay.example.com"),
+        ("CHORD_RELAY_ACCOUNTS", "*"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.relay.fail(true);
+
+    // A declined pairing of a registered joiner.
+    let pairing = device(100);
+    account.start_pairing(c, pairing).await.ok::<Pairing>(201);
+    account.answer_pairing(a, pairing).await.ok::<Pairing>(200);
+    account.register(c).await;
+    let declined = account
+        .call(a, "POST", &format!("/v1/pairings/{pairing}/decline"), None)
+        .await;
+    assert_eq!(declined.status, 200, "{}", declined.body);
+    assert!(!account.registered(c).await);
+    relay(&account, c, VERSION)
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    // Signing out everywhere.
+    let signed_out = account
+        .call(a, "POST", "/v1/account/sign-out-everywhere", None)
+        .await;
+    assert_eq!(signed_out.status, 204, "{}", signed_out.body);
+    assert!(!account.registered(a).await);
+    assert!(!account.registered(b).await);
+    let mut event = account.event(b, "GET", "/v1/relay", None);
+    event["requestContext"]["authorizer"]["jwt"]["claims"]["auth_time"] =
+        json!((NOW - 1).to_string());
+    account.answer(event).await.error(401, ErrorCode::SignedOut);
+    relay(&account, b, VERSION)
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    // A reset, from a machine that signed in again in the same second and
+    // registered under the keys that stay.
+    let d = device(4);
+    account.register(d).await;
+    let reset = account.call(d, "POST", "/v1/account/reset", None).await;
+    assert_eq!(reset.status, 204, "{}", reset.body);
+    assert!(!account.registered(d).await);
+    relay(&account, d, VERSION)
+        .await
+        .error(403, ErrorCode::DeviceRequired);
+
+    // Deleting the account.
+    account.first_machine(d).await;
+    let deleted = account.call(d, "DELETE", "/v1/account", None).await;
+    assert_eq!(deleted.status, 204, "{}", deleted.body);
+    relay(&account, d, VERSION)
+        .await
+        .error(401, ErrorCode::Unauthorized);
+
+    assert!(account.relay.ended().is_empty());
+}
+
+const ISSUER: &str = "https://account.example.com/";
+const IOT_ARN: &str = "arn:aws:iot:eu-north-1:123456789012";
+
+/// An access token for `device` of `account`, signed with the tests' key,
+/// with `change` applied to its claims.
+fn access_token(account: Id, device: Id, change: impl FnOnce(&mut Value)) -> String {
+    let mut claims = json!({
+        "iss": ISSUER,
+        "aud": "chord-account-api",
+        "sub": account.to_string(),
+        "did": device.to_string(),
+        "scope": "openid offline_access chord.sync",
+        "iat": NOW - 60,
+        "exp": NOW + 840,
+        "auth_time": NOW - 3600,
+        "client_id": "chord",
+    });
+    change(&mut claims);
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("test-key".into());
+    header.typ = Some("at+jwt".into());
+    let key = jsonwebtoken::EncodingKey::from_rsa_der(include_bytes!("vectors/relay/key.der"));
+    jsonwebtoken::encode(&header, &claims, &key).expect("the token is signed")
+}
+
+/// IoT's call to the authorizer for a connect with `client_id`,
+/// `username` and `token`.
+fn connect(client_id: &str, username: &str, token: &str) -> Value {
+    json!({
+        "token": null,
+        "signatureVerified": false,
+        "protocols": ["tls", "mqtt"],
+        "protocolData": {
+            "tls": { "serverName": "relay.account.example.com" },
+            "mqtt": {
+                "username": username,
+                "password": base64::engine::general_purpose::STANDARD.encode(token),
+                "clientId": client_id,
+            },
+        },
+        "connectionMetadata": { "id": "e5a2c3f1-0000-4000-8000-000000000000" },
+    })
+}
+
+/// The relay set up for the tests' account, and anything in `more`.
+async fn relay_account(more: &[(&str, &str)]) -> Option<Account> {
+    let listed = Id::from([0xA0; 16]).to_string();
+    let mut env = vec![
+        ("CHORD_RELAY_HOST", "relay.account.example.com"),
+        ("CHORD_RELAY_ACCOUNTS", listed.as_str()),
+        ("CHORD_RELAY_MIN_VERSION", "1.3.0"),
+        ("CHORD_ISSUER", ISSUER),
+        ("CHORD_RELAY_IOT_ARN", IOT_ARN),
+    ];
+    env.retain(|(name, _)| !more.iter().any(|(other, _)| other == name));
+    env.extend_from_slice(more);
+    account(&env).await
+}
+
+#[tokio::test]
+async fn the_relay_authorizer_allows_a_registered_device() {
+    let Some(account) = relay_account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+
+    let token = access_token(account.id, a, |_| {});
+    let answer = handle(&account.app, connect(&a.to_string(), "?v=1.4.0", &token)).await;
+    let hex = |id: Id| -> String { id.as_bytes().iter().map(|b| format!("{b:02x}")).collect() };
+    assert_eq!(answer["isAuthenticated"], true, "{answer}");
+    assert_eq!(
+        answer["principalId"],
+        format!("{}{}", hex(account.id), hex(a))
+    );
+    assert_eq!(answer["refreshAfterInSeconds"], 300);
+    assert_eq!(answer["disconnectAfterInSeconds"], 840);
+    let policies = answer["policyDocuments"]
+        .as_array()
+        .expect("a list of policies");
+    assert_eq!(policies.len(), 1);
+    let policy: Value =
+        serde_json::from_str(policies[0].as_str().expect("a policy is a string")).unwrap();
+    let (acc, dev) = (account.id, a);
+    assert_eq!(
+        policy,
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                { "Effect": "Allow", "Action": "iot:Connect", "Resource": format!("{IOT_ARN}:client/{dev}") },
+                { "Effect": "Allow", "Action": "iot:Publish", "Resource": format!("{IOT_ARN}:topic/chord/v1/{acc}/*/{dev}") },
+                { "Effect": "Allow", "Action": "iot:Subscribe", "Resource": [
+                    format!("{IOT_ARN}:topicfilter/chord/v1/{acc}/{dev}/+"),
+                    format!("{IOT_ARN}:topicfilter/chord/v1/{acc}/all/+"),
+                ] },
+                { "Effect": "Allow", "Action": "iot:Receive", "Resource": [
+                    format!("{IOT_ARN}:topic/chord/v1/{acc}/{dev}/*"),
+                    format!("{IOT_ARN}:topic/chord/v1/{acc}/all/*"),
+                ] },
+            ],
+        })
+    );
+
+    // A token about to expire still gets IoT's least disconnect time, and
+    // a refresh brings the same token as the connect did.
+    let late = access_token(account.id, a, |claims| claims["exp"] = json!(NOW + 30));
+    let answer = handle(&account.app, connect(&a.to_string(), "?v=1.4.0&x=y", &late)).await;
+    assert_eq!(answer["isAuthenticated"], true, "{answer}");
+    assert_eq!(answer["disconnectAfterInSeconds"], 300);
+
+    // A scope given as a list, and on for every account.
+    let Some(every) = relay_account(&[("CHORD_RELAY_ACCOUNTS", "*")]).await else {
+        return;
+    };
+    every.first_machine(a).await;
+    let listed = access_token(every.id, a, |claims| {
+        claims["scope"] = json!(["chord.sync", "offline_access"]);
+    });
+    let answer = handle(&every.app, connect(&a.to_string(), "?v=1.3.0", &listed)).await;
+    assert_eq!(answer["isAuthenticated"], true, "{answer}");
+}
+
+#[tokio::test]
+async fn the_relay_authorizer_refuses() {
+    let Some(account) = relay_account(&[]).await else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+    let refused = |answer: Value, what: &str| {
+        assert_eq!(answer, json!({ "isAuthenticated": false }), "{what}");
+    };
+    let good = access_token(account.id, a, |_| {});
+    let id = a.to_string();
+    let ask = |client: String, username: &str, token: String| {
+        let event = connect(&client, username, &token);
+        let app = account.app.clone();
+        async move { handle(&app, event).await }
+    };
+    assert_eq!(
+        ask(id.clone(), "?v=1.4.0", good.clone()).await["isAuthenticated"],
+        true
+    );
+
+    refused(ask(id.clone(), "?v=1.4.0", String::new()).await, "no token");
+    refused(
+        ask(id.clone(), "?v=1.4.0", "not.a.token".into()).await,
+        "not a token",
+    );
+    let mut forged = good.clone();
+    forged.truncate(forged.len() - 4);
+    forged.push_str("AAAA");
+    refused(
+        ask(id.clone(), "?v=1.4.0", forged).await,
+        "a broken signature",
+    );
+    for (what, change) in [
+        (
+            "another issuer",
+            ("iss", json!("https://elsewhere.example.com/")),
+        ),
+        ("another audience", ("aud", json!("someone-else"))),
+        ("expired", ("exp", json!(NOW))),
+        ("no scope", ("scope", json!("openid offline_access"))),
+        ("sub not an id", ("sub", json!("account"))),
+        ("did not an id", ("did", json!("device"))),
+        ("no did", ("did", Value::Null)),
+        ("no auth_time", ("auth_time", Value::Null)),
+    ] {
+        let token = access_token(account.id, a, |claims| {
+            if change.1.is_null() {
+                claims.as_object_mut().unwrap().remove(change.0);
+            } else {
+                claims[change.0] = change.1.clone();
+            }
+        });
+        refused(ask(id.clone(), "?v=1.4.0", token).await, what);
+    }
+
+    // Another device's client id, and the version.
+    refused(
+        ask(b.to_string(), "?v=1.4.0", good.clone()).await,
+        "another client id",
+    );
+    refused(ask(id.clone(), "", good.clone()).await, "no version");
+    refused(
+        ask(id.clone(), "?v=", good.clone()).await,
+        "an empty version",
+    );
+    refused(
+        ask(id.clone(), "?v=soon", good.clone()).await,
+        "not a version",
+    );
+    refused(ask(id.clone(), "?v=1.2.9", good.clone()).await, "too old");
+
+    // A device that has not registered, and one that was removed.
+    refused(
+        ask(
+            c.to_string(),
+            "?v=1.4.0",
+            access_token(account.id, c, |_| {}),
+        )
+        .await,
+        "not registered",
+    );
+    let b_token = access_token(account.id, b, |_| {});
+    assert_eq!(
+        ask(b.to_string(), "?v=1.4.0", b_token.clone()).await["isAuthenticated"],
+        true
+    );
+    let removed = account
+        .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    refused(ask(b.to_string(), "?v=1.4.0", b_token).await, "removed");
+
+    // A sign-out everywhere after the sign-in.
+    let earlier = access_token(account.id, a, |claims| {
+        claims["auth_time"] = json!(NOW - 7200)
+    });
+    account
+        .app
+        .db
+        .update_item()
+        .table_name(&account.app.config.table)
+        .key("pk", AttributeValue::S(account.pk()))
+        .key("sk", AttributeValue::S("META".into()))
+        .update_expression("SET signed_out_at = :t")
+        .expression_attribute_values(":t", AttributeValue::N((NOW - 5000).to_string()))
+        .send()
+        .await
+        .expect("signed_out_at is written");
+    refused(ask(id.clone(), "?v=1.4.0", earlier).await, "signed out");
+    assert_eq!(
+        ask(id.clone(), "?v=1.4.0", good.clone()).await["isAuthenticated"],
+        true
+    );
+
+    // An account the relay is not on for, or that does not exist.
+    let other = Id::from([0xB0; 16]);
+    refused(
+        ask(id.clone(), "?v=1.4.0", access_token(other, a, |_| {})).await,
+        "not listed",
+    );
+    let Some(unlisted) = relay_account(&[("CHORD_RELAY_ACCOUNTS", "")]).await else {
+        return;
+    };
+    unlisted.first_machine(a).await;
+    refused(
+        handle(
+            &unlisted.app,
+            connect(&id, "?v=1.4.0", &access_token(unlisted.id, a, |_| {})),
+        )
+        .await,
+        "the relay off",
+    );
+    let Some(missing) = relay_account(&[("CHORD_RELAY_ACCOUNTS", "*")]).await else {
+        return;
+    };
+    refused(
+        handle(
+            &missing.app,
+            connect(&id, "?v=1.4.0", &access_token(other, a, |_| {})),
+        )
+        .await,
+        "no such account",
+    );
+
+    // Without the issuer or the ARN, nothing is allowed.
+    for unset in ["CHORD_ISSUER", "CHORD_RELAY_IOT_ARN"] {
+        let Some(unconfigured) = relay_account(&[(unset, "")]).await else {
+            return;
+        };
+        unconfigured.first_machine(a).await;
+        refused(
+            handle(
+                &unconfigured.app,
+                connect(&id, "?v=1.4.0", &access_token(unconfigured.id, a, |_| {})),
+            )
+            .await,
+            unset,
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_relay_block_refuses_the_relay_and_nothing_else() {
+    let Some(account) = relay_account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let token = access_token(account.id, a, |_| {});
+    let block = |value: AttributeValue| {
+        account
+            .app
+            .db
+            .update_item()
+            .table_name(&account.app.config.table)
+            .key("pk", AttributeValue::S(account.pk()))
+            .key("sk", AttributeValue::S("META".into()))
+            .update_expression("SET relay_blocked = :v")
+            .expression_attribute_values(":v", value)
+            .send()
+    };
+    let allowed = || async {
+        handle(&account.app, connect(&a.to_string(), "?v=1.4.0", &token)).await["isAuthenticated"]
+            == true
+    };
+    assert!(allowed().await);
+
+    for (value, blocked) in [
+        (AttributeValue::N("1".into()), true),
+        (AttributeValue::N("0".into()), false),
+        (AttributeValue::N("2".into()), true),
+        (AttributeValue::S("1".into()), true),
+        (AttributeValue::S("no".into()), true),
+        (AttributeValue::Bool(false), true),
+    ] {
+        block(value.clone())
+            .await
+            .expect("relay_blocked is written");
+        assert_eq!(!allowed().await, blocked, "{value:?}");
+        let config: RelayConfig = relay(&account, a, VERSION).await.ok(200);
+        let state = if blocked {
+            RelayState::Blocked
+        } else {
+            RelayState::On
+        };
+        assert_eq!(config.state, state, "{value:?}");
+        // The account's other requests go on.
+        let devices = account.get(a, "/v1/devices").await;
+        assert_eq!(devices.status, 200, "{value:?}: {}", devices.body);
+    }
+}
+
+#[tokio::test]
+async fn the_relay_authorizer_fails_closed() {
+    let Some(account) = relay_account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let id = a.to_string();
+    let token = access_token(account.id, a, |_| {});
+    let allowed = |app: App, token: String| {
+        let event = connect(&id, "?v=1.4.0", &token);
+        async move { handle(&app, event).await["isAuthenticated"] == true }
+    };
+    assert!(allowed(account.app.clone(), token.clone()).await);
+
+    // A token signed another way, or with a key the issuer does not publish.
+    let claims: Value = {
+        let payload = token.split('.').nth(1).expect("a payload");
+        serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .expect("base64url"),
+        )
+        .expect("JSON")
+    };
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+    header.kid = Some("test-key".into());
+    let hmac = jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(include_bytes!("vectors/relay/jwks.json"))
+            .expect("an HMAC key"),
+    )
+    .expect("the token is signed");
+    assert!(!allowed(account.app.clone(), hmac).await, "HS256");
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("another-key".into());
+    let unknown = jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_rsa_der(include_bytes!("vectors/relay/key.der")),
+    )
+    .expect("the token is signed");
+    assert!(
+        !allowed(account.app.clone(), unknown).await,
+        "an unknown kid"
+    );
+
+    // A table that cannot be read.
+    let mut unreadable = account.app.clone();
+    unreadable.config.table = "chord-account-missing".into();
+    assert!(!allowed(unreadable, token.clone()).await, "no table");
+
+    let put = |sk: String, attribute: Option<(&str, AttributeValue)>| {
+        let mut request = account
+            .app
+            .db
+            .put_item()
+            .table_name(&account.app.config.table)
+            .item("pk", AttributeValue::S(account.pk()))
+            .item("sk", AttributeValue::S(sk));
+        if let Some((name, value)) = attribute {
+            request = request.item(name, value);
+        }
+        request.send()
+    };
+
+    // A REVOKED item whose ttl has passed no longer counts, and one whose
+    // ttl does not read counts as a removal.
+    let revoked = format!("REVOKED#{a}");
+    for (ttl, removed) in [
+        (Some(AttributeValue::N((NOW - 1).to_string())), false),
+        (Some(AttributeValue::N(NOW.to_string())), false),
+        (Some(AttributeValue::N((NOW + 1).to_string())), true),
+        (None, true),
+        (Some(AttributeValue::S("later".into())), true),
+    ] {
+        put(revoked.clone(), ttl.clone().map(|ttl| ("ttl", ttl)))
+            .await
+            .expect("REVOKED is written");
+        assert_eq!(
+            !allowed(account.app.clone(), token.clone()).await,
+            removed,
+            "{ttl:?}"
+        );
+    }
+    account
+        .app
+        .db
+        .delete_item()
+        .table_name(&account.app.config.table)
+        .key("pk", AttributeValue::S(account.pk()))
+        .key("sk", AttributeValue::S(revoked))
+        .send()
+        .await
+        .expect("REVOKED is deleted");
+    assert!(allowed(account.app.clone(), token.clone()).await);
+
+    // A signed_out_at that does not read.
+    account
+        .app
+        .db
+        .update_item()
+        .table_name(&account.app.config.table)
+        .key("pk", AttributeValue::S(account.pk()))
+        .key("sk", AttributeValue::S("META".into()))
+        .update_expression("SET signed_out_at = :t")
+        .expression_attribute_values(":t", AttributeValue::S("0".into()))
+        .send()
+        .await
+        .expect("signed_out_at is written");
+    assert!(
+        !allowed(account.app.clone(), token).await,
+        "a malformed signed_out_at"
+    );
+}
+
+/// `GET /v1/relay` from `device`, with `version` as its `Chord-Version`.
+async fn relay(account: &Account, device: Id, version: &str) -> Answer {
+    let mut event = account.event(device, "GET", "/v1/relay", None);
+    event["headers"]["chord-version"] = json!(version);
+    account.answer(event).await
+}
+
+#[tokio::test]
+async fn the_relay_for_a_listed_account() {
+    let listed = format!("{},{}", device(9), Id::from([0xA0; 16]));
+    let Some(account) = account(&[
+        ("CHORD_RELAY_HOST", "relay.example.com"),
+        ("CHORD_RELAY_ACCOUNTS", &listed),
+        ("CHORD_RELAY_MIN_VERSION", "1.3.0"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+
+    let config: RelayConfig = relay(&account, a, VERSION).await.ok(200);
+    assert_eq!(
+        config,
+        RelayConfig {
+            state: RelayState::On,
+            host: "relay.example.com".into(),
+            port: 443,
+            websocket_path: "/mqtt".into(),
+            authorizer: None,
+            topic_prefix: "chord/v1".into(),
+            max_publishes_per_second: 80,
+            max_bytes_per_second: 409_600,
+            max_frame_bytes: 122_880,
+            min_chord_version: "1.3.0".into(),
+        }
+    );
+    // A Chord the API takes and the relay does not.
+    let old: RelayConfig = relay(&account, a, "1.2.9").await.ok(200);
+    assert_eq!(old.state, RelayState::UpgradeRequired);
+    assert_eq!(old.host, "relay.example.com");
+
+    // The block workflow's attribute.
+    let block = |value: &str| {
+        account
+            .app
+            .db
+            .update_item()
+            .table_name(&account.app.config.table)
+            .key("pk", AttributeValue::S(account.pk()))
+            .key("sk", AttributeValue::S("META".into()))
+            .update_expression("SET relay_blocked = :v")
+            .expression_attribute_values(":v", AttributeValue::N(value.into()))
+            .send()
+    };
+    block("1").await.expect("the block is written");
+    let blocked: RelayConfig = relay(&account, a, VERSION).await.ok(200);
+    assert_eq!(blocked.state, RelayState::Blocked);
+    assert_eq!(blocked.min_chord_version, "1.3.0");
+    let blocked_and_old: RelayConfig = relay(&account, a, "1.2.9").await.ok(200);
+    assert_eq!(blocked_and_old.state, RelayState::Blocked);
+    block("0").await.expect("the block is cleared");
+    let cleared: RelayConfig = relay(&account, a, VERSION).await.ok(200);
+    assert_eq!(cleared.state, RelayState::On);
+
+    // A device that is not registered, or was removed, is told nothing.
+    relay(&account, c, VERSION)
+        .await
+        .error(403, ErrorCode::DeviceRequired);
+    let removed = account
+        .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    relay(&account, b, VERSION)
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+    // The API's own minimum comes first.
+    relay(&account, a, "0.9.0")
+        .await
+        .error(426, ErrorCode::UpgradeRequired);
+}
+
+#[tokio::test]
+async fn the_relay_off_unless_listed() {
+    let a = device(1);
+
+    // No relay is set up.
+    let Some(unset) = account(&[("CHORD_RELAY_ACCOUNTS", "*")]).await else {
+        return;
+    };
+    unset.first_machine(a).await;
+    let config: RelayConfig = relay(&unset, a, VERSION).await.ok(200);
+    assert_eq!(config.state, RelayState::Off);
+    assert_eq!(config.host, "");
+    assert_eq!(config.min_chord_version, "0.0.0");
+
+    // Set up, and listing other accounts or none.
+    for listed in [device(9).to_string(), String::new()] {
+        let Some(other) = account(&[
+            ("CHORD_RELAY_HOST", "relay.example.com"),
+            ("CHORD_RELAY_ACCOUNTS", &listed),
+            ("CHORD_RELAY_AUTHORIZER", "chord-relay"),
+        ])
+        .await
+        else {
+            return;
+        };
+        other.first_machine(a).await;
+        let config: RelayConfig = relay(&other, a, VERSION).await.ok(200);
+        assert_eq!(config.state, RelayState::Off, "listing {listed:?}");
+        assert_eq!(config.host, "relay.example.com");
+        assert_eq!(config.authorizer.as_deref(), Some("chord-relay"));
+    }
+
+    // On for every account.
+    let Some(every) = account(&[
+        ("CHORD_RELAY_HOST", "relay.example.com"),
+        ("CHORD_RELAY_ACCOUNTS", "*"),
+    ])
+    .await
+    else {
+        return;
+    };
+    every.first_machine(a).await;
+    let config: RelayConfig = relay(&every, a, VERSION).await.ok(200);
+    assert_eq!(config.state, RelayState::On);
+}
+
+#[tokio::test]
 async fn a_reset() {
     let Some(account) = account(&[]).await else {
         return;
@@ -1204,6 +1912,8 @@ async fn a_reset() {
 
     let reset = account.call(a, "POST", "/v1/account/reset", None).await;
     assert_eq!(reset.status, 204, "{}", reset.body);
+    // The resetting machine's device is removed too, and registers again.
+    assert_eq!(ended(&account), HashSet::from([a, b]));
 
     // The account is empty at once: no keys, no devices, nothing counted.
     let after: chord_account_wire::Account = account.get(a, "/v1/account").await.ok(200);
@@ -1389,6 +2099,7 @@ async fn signed_out_everywhere() {
         .call(a, "POST", "/v1/account/sign-out-everywhere", None)
         .await;
     assert_eq!(signed_out.status, 204, "{}", signed_out.body);
+    assert_eq!(ended(&account), HashSet::from([a, b]));
 
     // A sign-in before that second is refused, whatever the device.
     for device in [a, b, c] {
@@ -1431,6 +2142,71 @@ async fn signed_out_everywhere() {
 }
 
 #[tokio::test]
+async fn what_chord_remote_may_not_do() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let remote = device(1);
+    let keys = serde_json::to_value(CreateKeys {
+        aspk: account.aspk.public(),
+        keyring: keyring(1),
+        device: account.registration(remote),
+    })
+    .unwrap();
+
+    // An account without keys: chord-remote may not make them.
+    account
+        .call_as(
+            "chord-remote",
+            remote,
+            "PUT",
+            "/v1/account/keys",
+            Some(keys),
+        )
+        .await
+        .error(403, ErrorCode::ClientNotAllowed);
+    account
+        .call_as("chord-remote", remote, "GET", "/v1/account/keys", None)
+        .await
+        .error(404, ErrorCode::NoKeys);
+
+    // Once the account has keys and the machine has registered, it syncs,
+    // and still neither resets nor deletes the account.
+    let desktop = device(2);
+    account.first_machine(desktop).await;
+    let registered = account
+        .call_as(
+            "chord-remote",
+            remote,
+            "POST",
+            "/v1/devices",
+            Some(serde_json::to_value(account.registration(remote)).unwrap()),
+        )
+        .await;
+    assert_eq!(registered.status, 201, "{}", registered.body);
+    account
+        .call_as("chord-remote", remote, "GET", "/v1/devices", None)
+        .await
+        .ok::<Value>(200);
+    account
+        .call_as("chord-remote", remote, "POST", "/v1/account/reset", None)
+        .await
+        .error(403, ErrorCode::ClientNotAllowed);
+    account
+        .call_as("chord-remote", remote, "DELETE", "/v1/account", None)
+        .await
+        .error(403, ErrorCode::ClientNotAllowed);
+    assert!(account.registered(desktop).await);
+    assert!(account.item(&account.pk(), "META").await.is_some());
+
+    // The same requests as chord-desktop pass the client check.
+    account
+        .call_as("chord-desktop", desktop, "DELETE", "/v1/account", None)
+        .await
+        .ok::<Value>(204);
+}
+
+#[tokio::test]
 async fn a_deleted_account() {
     let Some(account) = account(&[]).await else {
         return;
@@ -1465,6 +2241,7 @@ async fn a_deleted_account() {
         .call_signed_in(a, fresh, "DELETE", "/v1/account")
         .await;
     assert_eq!(deleted.status, 204, "{}", deleted.body);
+    assert_eq!(account.relay.ended(), [a.to_string()]);
 
     account
         .call_signed_in(a, fresh, "GET", "/v1/account")
@@ -3407,4 +4184,527 @@ async fn two_sweeps_at_once() {
     assert_eq!(account.sort_keys("REC#").await.len(), 0);
     assert_eq!(account.bucket.keys(), [second_key]);
     account.assert_named().await;
+}
+
+/// The DSK of `device`, from the seeds its certificate's keys come from.
+fn dsk(device: Id) -> HybridKey {
+    HybridKey::from_seeds(device_seed(device, 1), device_seed(device, 2))
+}
+
+/// The head of a log whose last statement is `statement`.
+fn head_after(account: &Account, statement: &RemovalStatement) -> RemovalHead {
+    RemovalHead {
+        seq: statement.seq,
+        hash: Fixed::from(support::removal_hash(account.id, statement)),
+    }
+}
+
+impl Account {
+    /// A removal of `removed` by `by`, signed with `signer`'s DSK, after
+    /// `head`.
+    fn removal_signed_by(
+        &self,
+        signer: Id,
+        by: Id,
+        removed: Id,
+        head: &RemovalHead,
+    ) -> RemovalStatement {
+        support::removal(
+            &dsk(signer),
+            self.id,
+            head.seq + 1,
+            *head.hash.as_bytes(),
+            removed,
+            by,
+            self.app.clock.now(),
+            device_seed(removed, 5),
+        )
+    }
+
+    /// A removal of `removed` by `by`, as Chord signs one after `head`.
+    fn removal(&self, by: Id, removed: Id, head: &RemovalHead) -> RemovalStatement {
+        self.removal_signed_by(by, by, removed, head)
+    }
+
+    /// The removal log's head as `device` reads it with the device list.
+    async fn head(&self, device: Id) -> RemovalHead {
+        let devices: DeviceList = self.get(device, "/v1/devices").await.ok(200);
+        devices.removals
+    }
+
+    async fn remove_device(&self, by: Id, removed: Id, removal: RemovalStatement) -> Answer {
+        let path = if by == removed {
+            "/v1/devices/me".to_owned()
+        } else {
+            format!("/v1/devices/{removed}")
+        };
+        let request = RemoveDevice {
+            removal: Some(removal),
+        };
+        self.send(by, "DELETE", &path, request).await
+    }
+
+    async fn removals(&self, device: Id, query: &str) -> RemovalPage {
+        self.get(device, &format!("/v1/devices/removals{query}"))
+            .await
+            .ok(200)
+    }
+
+    async fn registered(&self, device: Id) -> bool {
+        self.item(&self.pk(), &format!("DEVICE#{device}"))
+            .await
+            .is_some()
+    }
+}
+
+#[tokio::test]
+async fn signed_removals() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c, d, e) = (device(1), device(2), device(3), device(4), device(5));
+    account.first_machine(a).await;
+    for device in [b, c, d] {
+        account.register(device).await;
+    }
+    assert_eq!(account.head(a).await, RemovalHead::EMPTY);
+    assert_eq!(account.removals(a, "").await, RemovalPage::default());
+
+    let first = account.removal(a, b, &RemovalHead::EMPTY);
+    let removed = account.remove_device(a, b, first.clone()).await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    assert_eq!(account.head(a).await, head_after(&account, &first));
+    account
+        .get(b, "/v1/account")
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    // The log carries the removing device's certificate, so the statement
+    // verifies after that device is gone.
+    let page = account.removals(c, "").await;
+    assert_eq!(page.next, None);
+    let [listed] = &page.removals[..] else {
+        panic!("one statement: {page:?}");
+    };
+    let certificate = listed.by_certificate.clone().expect("its certificate");
+    assert_eq!(certificate, account.certificate(&account.aspk, a));
+    assert_eq!(
+        &RemovalStatement {
+            by_certificate: None,
+            ..listed.clone()
+        },
+        &first
+    );
+    assert!(signing::removal_verifies(
+        listed,
+        &account.id,
+        &certificate.dsk
+    ));
+
+    // A statement signed after a head the log has moved past is refused, and
+    // nothing is removed.
+    account
+        .remove_device(c, d, account.removal(c, d, &RemovalHead::EMPTY))
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+    assert!(account.registered(d).await);
+    assert_eq!(account.head(c).await, head_after(&account, &first));
+
+    let second = account.removal(c, d, &head_after(&account, &first));
+    let removed = account.remove_device(c, d, second.clone()).await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    let third = account.removal(c, c, &head_after(&account, &second));
+    let removed = account.remove_device(c, c, third.clone()).await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    assert!(!account.registered(c).await);
+
+    // A Chord that sends no statement removes a device all the same and adds
+    // nothing to the log.
+    account.register(e).await;
+    let removed = account
+        .call(a, "DELETE", &format!("/v1/devices/{e}"), None)
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    assert!(!account.registered(e).await);
+    assert_eq!(account.head(a).await, head_after(&account, &third));
+
+    let page = account.removals(a, "?limit=2").await;
+    assert_eq!(page.next, Some(2));
+    assert_eq!(
+        page.removals.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(
+        page.removals[1].by_certificate.as_ref().unwrap().device_id,
+        c
+    );
+    let page = account.removals(a, "?after=2&limit=2").await;
+    assert_eq!(page.next, None);
+    assert_eq!(page.removals.len(), 1);
+    assert_eq!(page.removals[0].removed, c);
+    assert_eq!(
+        page.removals[0].previous,
+        head_after(&account, &second).hash
+    );
+    assert_eq!(
+        account.removals(a, "?after=3").await,
+        RemovalPage::default()
+    );
+    account
+        .get(a, "/v1/devices/removals?limit=0")
+        .await
+        .error(400, ErrorCode::BadRequest);
+}
+
+#[tokio::test]
+async fn removals_the_api_refuses() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.register(c).await;
+    let empty = RemovalHead::EMPTY;
+
+    // Made by another device than the one that sends it.
+    account
+        .remove_device(a, c, account.removal(b, c, &empty))
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // Of another device than the one removed.
+    account
+        .remove_device(a, b, account.removal(a, c, &empty))
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // Naming the sender but signed with another device's key.
+    account
+        .remove_device(a, b, account.removal_signed_by(c, a, b, &empty))
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // Signed for another account.
+    let elsewhere = support::removal(
+        &dsk(a),
+        Id::from([0x0b; 16]),
+        1,
+        [0; 32],
+        b,
+        a,
+        account.app.clock.now(),
+        [9; 32],
+    );
+    account
+        .remove_device(a, b, elsewhere)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // Removing another device than the caller's own on `DELETE /me`.
+    account
+        .send(
+            a,
+            "DELETE",
+            "/v1/devices/me",
+            RemoveDevice {
+                removal: Some(account.removal(a, b, &empty)),
+            },
+        )
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // With a half of its signature broken.
+    let mut broken = account.removal(a, b, &empty);
+    broken.signature.ml_dsa_65.0[0] ^= 1;
+    account
+        .remove_device(a, b, broken)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // Not continuing the log: a first statement that names a previous one,
+    // and one past the head.
+    let mut previous = account.removal(a, b, &empty);
+    previous.previous = Fixed::from([1; 32]);
+    previous.signature = dsk(a).sign(&previous.signing_bytes(&account.id), [9; 32]);
+    account
+        .remove_device(a, b, previous)
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+    let ahead = RemovalHead {
+        seq: 1,
+        hash: Fixed::from([0; 32]),
+    };
+    account
+        .remove_device(a, b, account.removal(a, b, &ahead))
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+
+    for device in [a, b, c] {
+        assert!(account.registered(device).await);
+    }
+    assert_eq!(account.head(a).await, empty);
+    assert!(account.sort_keys("REMOVAL#").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_declined_pairing_with_its_removal() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, joiner, other) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    let (pairing, second) = (device(100), device(101));
+    account
+        .start_pairing(joiner, pairing)
+        .await
+        .ok::<Pairing>(201);
+    account
+        .start_pairing(other, second)
+        .await
+        .ok::<Pairing>(201);
+
+    // A statement removing another device than the joining one is refused,
+    // and the pairing stays as it was.
+    let wrong = DeclinePairing {
+        removal: Some(account.removal(a, other, &RemovalHead::EMPTY)),
+    };
+    account
+        .send(a, "POST", &format!("/v1/pairings/{pairing}/decline"), wrong)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    let read: Pairing = account
+        .get(joiner, &format!("/v1/pairings/{pairing}"))
+        .await
+        .ok(200);
+    assert_eq!(read.state, PairingState::Pending);
+
+    let removal = account.removal(a, joiner, &RemovalHead::EMPTY);
+    let declined: Pairing = account
+        .send(
+            a,
+            "POST",
+            &format!("/v1/pairings/{pairing}/decline"),
+            DeclinePairing {
+                removal: Some(removal.clone()),
+            },
+        )
+        .await
+        .ok(200);
+    assert_eq!(declined.state, PairingState::Declined);
+    assert_eq!(account.head(a).await, head_after(&account, &removal));
+    let page = account.removals(a, "").await;
+    assert_eq!(page.removals.len(), 1);
+    assert_eq!(page.removals[0].removed, joiner);
+    account
+        .get(joiner, &format!("/v1/pairings/{pairing}"))
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    // A decline without a statement adds nothing.
+    let declined: Pairing = account
+        .call(a, "POST", &format!("/v1/pairings/{second}/decline"), None)
+        .await
+        .ok(200);
+    assert_eq!(declined.state, PairingState::Declined);
+    assert_eq!(account.head(a).await, head_after(&account, &removal));
+}
+
+#[tokio::test]
+async fn signed_out_everywhere_with_removals() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.register(c).await;
+    let chain = |devices: &[Id]| {
+        let mut head = RemovalHead::EMPTY;
+        let mut statements = Vec::new();
+        for device in devices {
+            let statement = account.removal(a, *device, &head);
+            head = head_after(&account, &statement);
+            statements.push(statement);
+        }
+        SignOutEverywhere {
+            removals: statements,
+        }
+    };
+    let path = "/v1/account/sign-out-everywhere";
+
+    // One device left out: a device registered since the list was read.
+    account
+        .send(a, "POST", path, chain(&[b, a]))
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+    account
+        .send(a, "POST", path, chain(&[b, b, a]))
+        .await
+        .error(400, ErrorCode::BadRequest);
+    let mut unchained = chain(&[b, c, a]);
+    unchained.removals[2] = account.removal(a, a, &RemovalHead::EMPTY);
+    unchained.removals[2].seq = 3;
+    unchained.removals[2].signature =
+        dsk(a).sign(&unchained.removals[2].signing_bytes(&account.id), [9; 32]);
+    account
+        .send(a, "POST", path, unchained)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    let mut forged = chain(&[b, c, a]);
+    forged.removals[1] =
+        account.removal_signed_by(b, a, c, &head_after(&account, &forged.removals[0]));
+    account
+        .send(a, "POST", path, forged)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    for device in [a, b, c] {
+        assert!(account.registered(device).await);
+    }
+    assert_eq!(account.head(a).await, RemovalHead::EMPTY);
+
+    let all = chain(&[b, c, a]);
+    let signed_out = account.send(a, "POST", path, all.clone()).await;
+    assert_eq!(signed_out.status, 204, "{}", signed_out.body);
+    for device in [a, b, c] {
+        assert!(!account.registered(device).await);
+    }
+    let meta = account.item(&account.pk(), "META").await.unwrap();
+    assert_eq!(number(&meta, "removals"), Some(3));
+    assert_eq!(
+        meta.get("removals_head")
+            .and_then(|value| value.as_b().ok())
+            .unwrap()
+            .as_ref(),
+        head_after(&account, &all.removals[2]).hash.as_bytes()
+    );
+    assert_eq!(account.sort_keys("REMOVAL#").await.len(), 3);
+}
+
+#[tokio::test]
+async fn signed_out_everywhere_at_the_device_limit_with_removals() {
+    let Some(account) = account(&[("CHORD_LIMIT_DEVICES", "24")]).await else {
+        return;
+    };
+    let devices: Vec<Id> = (1..=24).map(device).collect();
+    account.first_machine(devices[0]).await;
+    for device in &devices[1..] {
+        account.register(*device).await;
+    }
+    let mut head = RemovalHead::EMPTY;
+    let mut removals = Vec::new();
+    for device in &devices {
+        let statement = account.removal(devices[0], *device, &head);
+        head = head_after(&account, &statement);
+        removals.push(statement);
+    }
+    let signed_out = account
+        .send(
+            devices[0],
+            "POST",
+            "/v1/account/sign-out-everywhere",
+            SignOutEverywhere { removals },
+        )
+        .await;
+    assert_eq!(signed_out.status, 204, "{}", signed_out.body);
+    assert_eq!(account.sort_keys("REMOVAL#").await.len(), 24);
+    assert!(account.sort_keys("DEVICE#").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_reset_empties_the_removal_log() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+    let removed = account
+        .remove_device(a, b, account.removal(a, b, &RemovalHead::EMPTY))
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+
+    let reset = account.call(a, "POST", "/v1/account/reset", None).await;
+    assert_eq!(reset.status, 204, "{}", reset.body);
+    let meta = account.item(&account.pk(), "META").await.unwrap();
+    assert_eq!(number(&meta, "removals"), Some(0));
+    assert!(!meta.contains_key("removals_head"));
+
+    account.first_machine(a).await;
+    account.register(c).await;
+    assert_eq!(account.head(a).await, RemovalHead::EMPTY);
+    assert_eq!(account.removals(a, "").await, RemovalPage::default());
+
+    // The log starts again from 1, over the statement the reset left.
+    let removal = account.removal(a, c, &RemovalHead::EMPTY);
+    let removed = account.remove_device(a, c, removal.clone()).await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    let page = account.removals(a, "").await;
+    assert_eq!(page.removals.len(), 1);
+    assert_eq!(page.removals[0].removed, c);
+    assert_eq!(account.head(a).await, head_after(&account, &removal));
+}
+
+#[tokio::test]
+async fn two_removals_after_the_same_head() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c, d) = (device(1), device(2), device(3), device(4));
+    account.first_machine(a).await;
+    for device in [b, c, d] {
+        account.register(device).await;
+    }
+    let empty = RemovalHead::EMPTY;
+    let (one, two) = (account.removal(a, c, &empty), account.removal(b, d, &empty));
+    let (first, second) = tokio::join!(
+        account.remove_device(a, c, one.clone()),
+        account.remove_device(b, d, two.clone())
+    );
+    // One joins the log and the other is answered as signed after a head
+    // that moved, with nothing removed.
+    let (taken, refused, kept) = match (first.status, second.status) {
+        (204, 409) => (one, second, d),
+        (409, 204) => (two, first, c),
+        statuses => panic!("the removals answered {statuses:?}"),
+    };
+    refused.error(409, ErrorCode::DevicesChanged);
+    assert!(account.registered(kept).await);
+    assert!(!account.registered(taken.removed).await);
+    assert_eq!(account.head(a).await, head_after(&account, &taken));
+    let page = account.removals(a, "").await;
+    assert_eq!(page.removals.len(), 1);
+    assert_eq!(page.removals[0].removed, taken.removed);
+}
+
+#[tokio::test]
+async fn a_registration_a_declined_pairing_overtakes() {
+    let Some(account) = account(&[("CHORD_LIMIT_PAIRINGS_PER_HOUR", "10")]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    for n in 0..10 {
+        let (joiner, pairing) = (device(10 + n), device(100 + n));
+        account
+            .start_pairing(joiner, pairing)
+            .await
+            .ok::<Pairing>(201);
+        let removal = account.removal(a, joiner, &account.head(a).await);
+        let decline = DeclinePairing {
+            removal: Some(removal.clone()),
+        };
+        let path = format!("/v1/pairings/{pairing}/decline");
+        let (declined, registered) = tokio::join!(
+            account.send(a, "POST", &path, decline),
+            account.send(joiner, "POST", "/v1/devices", account.registration(joiner))
+        );
+        assert_eq!(declined.status, 200, "{}", declined.body);
+        // Whichever order they ran in, the joining device ends removed.
+        match registered.status {
+            201 => {}
+            401 => {
+                registered.error(401, ErrorCode::DeviceRevoked);
+            }
+            status => panic!("the registration answered {status}: {}", registered.body),
+        }
+        assert!(!account.registered(joiner).await, "{n}");
+        assert_eq!(account.head(a).await, head_after(&account, &removal));
+    }
+    let devices: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+    assert_eq!(devices.devices.len(), 1);
 }
