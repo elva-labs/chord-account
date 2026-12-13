@@ -830,7 +830,7 @@ A session runs between a client, the device that opens it, and a host, the devic
 
    The first 32 bytes are the key from C to H, and the last 32 the key from H to C.
 
-A client that has no `accept` ten seconds after its `open` gives the session up. The host sends no `data` until the client's first `data` has arrived and opened, since a `data` frame sent at QoS 0 can overtake the `accept` sent at QoS 1. A session is known to each side by the other device and the session id together. The ranges in the handshake are for the client to show what it is talking to; the two sides agree on a protocol inside the session, as Chord does over any connection.
+A client that has no `accept` ten seconds after its `open` gives the session up. The host sends no `data` until the client's first `data` has arrived and opened, since a `data` frame sent at QoS 0 can overtake the `accept` sent at QoS 1. Until then it holds what it would send, at most 800 frames and 4,096,000 bytes of records, ten seconds of a connection's pace (see [Batching and pace](#batching-and-pace)), and closes the session with reason 5 rather than hold more. A session is known to each side by the other device and the session id together. The ranges in the handshake are for the client to show what it is talking to; the two sides agree on a protocol inside the session, as Chord does over any connection.
 
 **Who may open whom.** A host takes a session from a device of its own account whose certificate verifies against the ASPK the host trusts, which the device list the host last read still shows, which no removal statement the host holds names, and which the host has not removed itself. For purpose 1 the host must also let itself be opened, which is the person's choice on the machine; every device takes purpose 2. A host learns of a removal from the change feed, which a nudge prompts, and closes that device's sessions at once. A client opens a session, of either purpose, only to a device whose certificate verifies, which the device list it last read still shows, which no removal statement it holds names, and which it has not removed itself, so that what a person types never goes to a removed machine. A new account key changes the ASPK and the certificates but not the DSK or the DXK, so open sessions go on, and a new handshake uses the new certificates, verified through the chain of rotation statements.
 
@@ -850,7 +850,7 @@ The plaintext of a `data` frame is a byte saying how the rest is written, then t
 compression (u8: 0 none, 1 zstd) || records, or one zstd frame of them
 ```
 
-The records of one frame are at most 1 MiB before compression, and a receiver that decompresses more than that closes the session. A sender compresses the records with zstd at level 3 when they are more than 512 bytes, and sends the compressed form when it makes the sealed frame fewer 5,120-byte units than the plain form would; otherwise it sends them plain. Compression comes before sealing, since sealed bytes do not compress. A frame whose plain form is one unit cannot be made fewer, so the frames of typing and of most streamed output go plain, and compression applies to bulk: file reads, diffs and a terminal printing fast. Each frame's records are compressed on their own, never with another frame's. A compressed frame's exact size shows how well its records compressed; see [The server](#the-server).
+The records of one frame are at most 1 MiB before compression, and a receiver that decompresses more than that closes the session. A receiver decompresses with a window of at most 2 MiB, the most zstd uses at level 3, and closes the session with reason 9 on a zstd frame that declares a larger one, since a decoder sets aside the window a frame declares before it decodes anything. A sender compresses the records with zstd at level 3 when they are more than 512 bytes, and sends the compressed form when it makes the sealed frame fewer 5,120-byte units than the plain form would; otherwise it sends them plain. Compression comes before sealing, since sealed bytes do not compress. A frame whose plain form is one unit cannot be made fewer, so the frames of typing and of most streamed output go plain, and compression applies to bulk: file reads, diffs and a terminal printing fast. Each frame's records are compressed on their own, never with another frame's. A compressed frame's exact size shows how well its records compressed; see [The server](#the-server).
 
 Each record is `type (u8) || length (u32) || bytes`:
 
@@ -882,6 +882,8 @@ IoT does not keep publishes in order, and can deliver one twice. Each direction 
 - holds a frame that arrives early, up to 256 frames or two seconds, and delivers once the gap before it fills;
 - closes the session when a gap does not fill in two seconds.
 
+A device keeps at most 800 frames and 4,096,000 bytes that it has received and not yet read, ten seconds of a connection's pace, whichever sessions they belong to. It drops a frame that arrives beyond that, as if IoT had lost it, so the session the frame belongs to closes when its gap does not fill.
+
 A session closed this way is a dropped connection as far as Chord's protocol is concerned. The client opens a new session with a new handshake and resumes as it does after any dropped connection, and the host sends what was missed. There is no retransmission below that.
 
 ### Closing a session
@@ -894,7 +896,7 @@ A `close` ends the session, and both sides drop its keys. Sealed, with a counter
 | 2 | not allowed: the device may not open this host, or no longer may |
 | 3 | the handshake failed |
 | 4 | a gap did not fill |
-| 5 | a record, a frame or its decompressed records were too large |
+| 5 | a record, a frame or its decompressed records were too large, or a host held more for the client than it may |
 | 6 | the session reached its frames or its day |
 | 7 | the host's Chord is quitting |
 | 8 | the device was removed |
