@@ -7,6 +7,6 @@
     "cdk": "cdk"
   },
   "devDependencies": {
-    "aws-cdk": "2.1149.0"
+    "aws-cdk": "2.1150.0"
   }
 }
