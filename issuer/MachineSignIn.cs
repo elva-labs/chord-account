@@ -331,7 +331,9 @@ internal static class MachineSignIn
         var headers = context.Response.Headers;
         headers.ContentSecurityPolicy = ConfirmationPolicy;
         headers.CacheControl = "no-store";
-        headers["Referrer-Policy"] = "no-referrer";
+        // The page's address holds the code, so no other site is sent it. Under no-referrer a browser would send the
+        // form with the origin "null", which IsSameOrigin refuses.
+        headers["Referrer-Policy"] = "same-origin";
         headers["X-Content-Type-Options"] = "nosniff";
         return Results.Content(html, "text/html; charset=utf-8");
     }
