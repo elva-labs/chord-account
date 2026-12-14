@@ -16,6 +16,9 @@ internal sealed class Machine(IssuerFactory factory) : IDisposable
 
     public HttpClient App { get; } = factory.Browser(handleCookies: false);
 
+    /// <summary>The <c>Origin</c> a browser sends with the confirmation's form, which its referrer policy decides.</summary>
+    private string _confirmationOrigin = IssuerFactory.Origin;
+
     private static CancellationToken Cancel => TestContext.Current.CancellationToken;
 
     /// <summary>Asks for a code with the given parameters added to, or replacing, the usual ones.</summary>
@@ -57,8 +60,10 @@ internal sealed class Machine(IssuerFactory factory) : IDisposable
     public Task<HttpResponseMessage> EnterAsync(string typed, string? origin = IssuerFactory.Origin) =>
         PostFromPageAsync(Browser, [("user_code", typed)], origin);
 
-    /// <summary>One of the confirmation's two buttons.</summary>
-    public Task<HttpResponseMessage> AnswerAsync(string userCode, string answer, string? origin = IssuerFactory.Origin) =>
+    /// <summary>One of the confirmation's two buttons, pressed on the page last opened.</summary>
+    public Task<HttpResponseMessage> AnswerAsync(string userCode, string answer) => AnswerAsync(userCode, answer, _confirmationOrigin);
+
+    public Task<HttpResponseMessage> AnswerAsync(string userCode, string answer, string? origin) =>
         PostFromPageAsync(Browser, [("user_code", userCode), ("answer", answer)], origin);
 
     /// <summary>
@@ -85,7 +90,11 @@ internal sealed class Machine(IssuerFactory factory) : IDisposable
     public async Task<HttpResponseMessage> ConfirmationAsync(string typed, long githubId)
     {
         var back = await SignInAsync(typed, githubId);
-        return await Browser.GetAsync(back, Cancel);
+        var confirmation = await Browser.GetAsync(back, Cancel);
+        // A browser sends a form on a page under no-referrer with the origin "null", the page's own origin included.
+        var hidden = confirmation.Headers.TryGetValues("Referrer-Policy", out var policy) && policy.Contains("no-referrer");
+        _confirmationOrigin = hidden ? "null" : IssuerFactory.Origin;
+        return confirmation;
     }
 
     public Task<HttpResponseMessage> ContinueAsync() =>

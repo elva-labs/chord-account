@@ -148,7 +148,7 @@ public sealed partial class MachineTests : IAsyncLifetime
         Assert.DoesNotContain("avatars.githubusercontent.com", page, StringComparison.Ordinal);
         Assert.DoesNotContain("<script", page, StringComparison.OrdinalIgnoreCase);
         Assert.Equal("no-store", confirmation.Headers.CacheControl!.ToString());
-        Assert.Equal("no-referrer", Header(confirmation, "Referrer-Policy"));
+        Assert.Equal("same-origin", Header(confirmation, "Referrer-Policy"));
         var policy = Header(confirmation, "Content-Security-Policy");
         Assert.Contains("default-src 'none'", policy, StringComparison.Ordinal);
         Assert.Contains("frame-ancestors 'none'", policy, StringComparison.Ordinal);
