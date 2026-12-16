@@ -227,6 +227,7 @@ Its role allows:
 | --- | --- |
 | `dynamodb:GetItem`, `PutItem`, `UpdateItem` | The account table: every item in the partitions whose `pk` begins `ACCOUNT#`, `GITHUB#` or `POLL#`, or is `DEVICECODE`, whatever its sort key. |
 | `dynamodb:DeleteItem` | The account table: the `DEVICECODE` partition alone. |
+| `dynamodb:GetItem`, `DeleteItem` | The account table: the items whose `pk` begins `TICKET#`, the device tickets the API draws. |
 | `dynamodb:BatchGetItem`, `BatchWriteItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The OpenIddict table. |
 | `dynamodb:Query` | The OpenIddict table's two indexes. |
 | `dynamodb:PutItem`, `Scan` | The key ring's table. |
