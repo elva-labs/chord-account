@@ -9,7 +9,7 @@ use crate::error::{ApiError, Result};
 use crate::feed::{self, Cancelled};
 use crate::http::{Request, Response};
 use crate::signing;
-use crate::store::{self, Attrs, Expr, StoredDevice, TICKET_TTL};
+use crate::store::{self, Attrs, Expr, META, StoredDevice, TICKET_TTL};
 
 /// How far a request's time may be from the API's.
 const CLOCK_SKEW: u64 = 120;
@@ -23,15 +23,31 @@ pub async fn create(app: &App, request: &Request) -> Result<Response> {
     let revoked_sk = store::revoked_sk(&request.device_id);
     for attempt in 1..=ATTEMPTS {
         let now = app.clock.now();
-        let items =
-            store::batch_get(app, vec![device_key.clone(), store::key(&pk, &revoked_sk)]).await?;
+        let items = store::batch_get(
+            app,
+            vec![
+                store::key(&pk, META),
+                device_key.clone(),
+                store::key(&pk, &revoked_sk),
+            ],
+        )
+        .await?;
+        let mut account = false;
         let mut device = None;
         for item in &items {
-            if item.str("sk")? != revoked_sk {
+            let sk = item.str("sk")?;
+            if sk == META {
+                account = true;
+            } else if sk != revoked_sk {
                 device = Some(item);
             } else if !item.expired(now)? {
                 return Err(feed::device_removed());
             }
+        }
+        // A deleted account's devices keep their items until the sweep
+        // removes them.
+        if !account {
+            return Err(feed::device_removed());
         }
         // A device that is gone, removed or not a phone is answered the same.
         let item = device.ok_or_else(feed::device_removed)?;

@@ -5918,6 +5918,40 @@ async fn who_gets_no_device_ticket() {
 }
 
 #[tokio::test]
+async fn no_device_ticket_once_the_account_is_deleted() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, phone) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.pair_phone(a, device(60), phone).await;
+    account
+        .ticket(&account.ticket_request(phone, NOW))
+        .await
+        .ok::<DeviceTicket>(200);
+    account
+        .call(a, "DELETE", "/v1/account", None)
+        .await
+        .ok::<Value>(204);
+
+    // The phone's item is there until the sweep removes it, and no mark is.
+    let sk = format!("DEVICE#{phone}");
+    let before = account.item(&account.pk(), &sk).await;
+    assert!(before.is_some());
+    assert!(
+        account
+            .item(&account.pk(), &format!("REVOKED#{phone}"))
+            .await
+            .is_none()
+    );
+    account
+        .ticket(&account.ticket_request(phone, NOW + 1))
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+    assert_eq!(account.item(&account.pk(), &sk).await, before);
+}
+
+#[tokio::test]
 async fn what_each_client_may_not_do() {
     let Some(account) = account(&[]).await else {
         return;
