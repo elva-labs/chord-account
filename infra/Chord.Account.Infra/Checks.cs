@@ -286,10 +286,18 @@ internal static partial class Checks
                         == """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*","GITHUB#*","POLL#*","DEVICECODE"]}"""
                         + ""","Null":{"dynamodb:LeadingKeys":"false"}}""",
                     "the issuer reaches every item in the account, link and poll partitions and the approved device codes, whatever the sort key");
+                var deletes = statements
+                    .Where(statement => Many(statement["Action"]).Any(a => Render(a) == "dynamodb:DeleteItem")
+                        && Many(statement["Resource"]).Any(r => Render(r) == "StorageAccountTableV2"))
+                    .Select(statement => statement["Condition"]?.ToJsonString() ?? "")
+                    .Order(StringComparer.Ordinal);
                 Require(
-                    Condition("dynamodb:DeleteItem", "StorageAccountTableV2")
-                        == """{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["DEVICECODE"]},"Null":{"dynamodb:LeadingKeys":"false"}}""",
-                    "the issuer deletes only the records of approved device codes in the account table");
+                    deletes.SequenceEqual(new[]
+                    {
+                        """{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["DEVICECODE"]},"Null":{"dynamodb:LeadingKeys":"false"}}""",
+                        """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["TICKET#*"]},"Null":{"dynamodb:LeadingKeys":"false"}}""",
+                    }),
+                    "the issuer deletes only the records of approved device codes and device tickets in the account table");
             }
             else if (name == "DeviceCodePrune")
             {
