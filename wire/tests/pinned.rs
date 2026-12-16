@@ -294,6 +294,7 @@ fn error_codes_and_their_statuses() {
         (ErrorCode::KeysExist, "keys_exist", 409),
         (ErrorCode::SchemaNewer, "schema_newer", 409),
         (ErrorCode::PairingClosed, "pairing_closed", 409),
+        (ErrorCode::TimeReused, "time_reused", 409),
         (ErrorCode::DevicesChanged, "devices_changed", 409),
         (ErrorCode::CursorExpired, "cursor_expired", 410),
         (ErrorCode::TooLarge, "too_large", 413),
@@ -430,9 +431,27 @@ fn devices() {
             registered: 1_764_316_800,
             last_seen: 1_764_320_400,
             current: true,
+            added_by: None,
         },
         &format!(
             r#"{{"id":"{DEVICE}","certificate":{},"platform":"linux","chord_version":"1.0.0","label":"Ym9keQ","registered":1764316800,"last_seen":1764320400,"current":true}}"#,
+            certificate_json()
+        ),
+    );
+    pin(
+        &Device {
+            id: id(2),
+            certificate: certificate(),
+            platform: Platform::Ios,
+            chord_version: "1.0.0".into(),
+            label: bytes("body"),
+            registered: 1_764_316_800,
+            last_seen: 1_764_320_400,
+            current: false,
+            added_by: Some(id(3)),
+        },
+        &format!(
+            r#"{{"id":"{DEVICE}","certificate":{},"platform":"ios","chord_version":"1.0.0","label":"Ym9keQ","registered":1764316800,"last_seen":1764320400,"current":false,"added_by":"{OTHER}"}}"#,
             certificate_json()
         ),
     );
@@ -954,6 +973,15 @@ fn phone_pairings() {
     ] {
         pin(&state, &format!("\"{name}\""));
     }
+    assert_eq!(
+        format!(
+            "{:?}",
+            PhonePairingSecret {
+                poll_secret: Fixed([14; 32])
+            }
+        ),
+        r#"PhonePairingSecret { poll_secret: ".." }"#
+    );
     refused::<PhonePairingSecret>(
         &format!(r#"{{"poll_secret":"{}"}}"#, &POLL_SECRET[..42]),
         "a poll secret one byte short",
@@ -989,6 +1017,16 @@ fn device_tickets() {
             expires: 1_764_316_860,
         },
         &format!(r#"{{"ticket":"{POLL_SECRET}","expires":1764316860}}"#),
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            DeviceTicket {
+                ticket: Fixed([14; 32]),
+                expires: 1_764_316_860,
+            }
+        ),
+        r#"DeviceTicket { ticket: "..", expires: 1764316860 }"#
     );
 }
 
@@ -1441,6 +1479,7 @@ fn defaulted_fields_may_be_absent() {
             registered: 1,
             last_seen: 2,
             current: false,
+            added_by: None,
         },
     );
     reads(

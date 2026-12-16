@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::signing::Signed;
@@ -31,8 +33,19 @@ impl RequestDeviceTicket {
 
 /// The answer to `POST /v1/device-tickets`: a ticket that works once, at
 /// the issuer, until `expires`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceTicket {
     pub ticket: Fixed<32>,
     pub expires: u64,
+}
+
+/// The ticket is redeemed for an access token, so it is not printed.
+impl fmt::Debug for DeviceTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { ticket: _, expires } = self;
+        f.debug_struct("DeviceTicket")
+            .field("ticket", &"..")
+            .field("expires", expires)
+            .finish()
+    }
 }

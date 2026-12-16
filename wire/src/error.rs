@@ -53,6 +53,7 @@ pub enum ErrorCode {
     KeysExist,
     SchemaNewer,
     PairingClosed,
+    TimeReused,
     DevicesChanged,
     CursorExpired,
     TooLarge,
@@ -77,6 +78,7 @@ impl ErrorCode {
             | Self::KeysExist
             | Self::SchemaNewer
             | Self::PairingClosed
+            | Self::TimeReused
             | Self::DevicesChanged => 409,
             Self::CursorExpired => 410,
             Self::TooLarge | Self::QuotaExceeded => 413,

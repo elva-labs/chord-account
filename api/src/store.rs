@@ -557,6 +557,7 @@ impl StoredDevice {
             registered: self.registered,
             last_seen: self.last_seen,
             current,
+            added_by: None,
         }
     }
 }

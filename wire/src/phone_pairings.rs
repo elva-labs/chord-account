@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::signing::Signed;
@@ -8,7 +10,8 @@ use crate::{
 /// `POST /v1/phone-pairings`, made by the desktop with its token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenPhonePairing {
-    /// The first 16 bytes of the SHA-256 of the code.
+    /// The first 16 bytes of the SHA-256 of `chord phone pairing v1`
+    /// followed by the code.
     pub pairing_id: Id,
     /// The desktop's commitment, `c`.
     pub commitment: Sha256,
@@ -80,10 +83,19 @@ pub struct AnswerPhonePairing {
 /// `POST /v1/phone-pairings/<id>/poll` and `POST /v1/phone-pairings/<id>/finish`,
 /// made by the phone without a token. The secret is in the body so that it
 /// is in no URL.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhonePairingSecret {
     /// The 32 bytes whose SHA-256 the join carried.
     pub poll_secret: Fixed<32>,
+}
+
+/// The secret reads the pairing and finishes it, so it is not printed.
+impl fmt::Debug for PhonePairingSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhonePairingSecret")
+            .field("poll_secret", &"..")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -113,7 +125,8 @@ pub struct PhonePairing {
     pub id: Id,
     pub state: PhonePairingState,
     pub created: u64,
-    /// When the pairing's current state runs out.
+    /// When the pairing's current state runs out, or for a cancelled
+    /// pairing when it was cancelled.
     pub expires: u64,
     /// Present once a phone has joined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,7 +146,8 @@ pub struct PhonePairingAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhonePairingStatus {
     pub state: PhonePairingState,
-    /// When the pairing's current state runs out.
+    /// When the pairing's current state runs out, or for a cancelled
+    /// pairing when it was cancelled.
     pub expires: u64,
     /// Present once revealed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
