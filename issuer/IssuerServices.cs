@@ -188,6 +188,7 @@ internal static class IssuerServices
             .SetType(OpenIddictServerHandlerType.Custom));
 
         MachineSignIn.Configure(options);
+        DeviceTickets.Configure(options);
     }
 
     private static IServiceProvider Services(OpenIddictServerTransaction transaction) =>
@@ -195,10 +196,10 @@ internal static class IssuerServices
         ?? throw new InvalidOperationException("The request is not an ASP.NET Core request.");
 }
 
-/// <summary>Registers Chord's two clients as the design describes them, and corrects each when it differs.</summary>
+/// <summary>Registers Chord's three clients as the design describes them, and corrects each when it differs.</summary>
 internal sealed class ClientRegistration(IServiceScopeFactory scopes) : IHostedService
 {
-    public static OpenIddictApplicationDescriptor[] Descriptors() => [Desktop(), Remote()];
+    public static OpenIddictApplicationDescriptor[] Descriptors() => [Desktop(), Remote(), Phone()];
 
     /// <summary>
     /// <c>chord-remote</c>: the device code grant and the refresh token grant that goes on from it, with no
@@ -222,6 +223,28 @@ internal sealed class ClientRegistration(IServiceScopeFactory scopes) : IHostedS
             Permissions.GrantTypes.DeviceCode,
             Permissions.GrantTypes.RefreshToken,
             Permissions.Prefixes.Scope + Scopes.Profile,
+            Permissions.Prefixes.Scope + Design.SyncScope,
+        ]);
+        return descriptor;
+    }
+
+    /// <summary>
+    /// <c>chord-phone</c>: the device ticket grant alone, at the token endpoint, with no redirect.
+    /// </summary>
+    public static OpenIddictApplicationDescriptor Phone()
+    {
+        var descriptor = new OpenIddictApplicationDescriptor
+        {
+            ClientId = Design.PhoneClientId,
+            ClientType = ClientTypes.Public,
+            ApplicationType = ApplicationTypes.Native,
+            ConsentType = ConsentTypes.Implicit,
+            DisplayName = "Chord phone",
+        };
+        descriptor.Permissions.UnionWith(
+        [
+            Permissions.Endpoints.Token,
+            Permissions.Prefixes.GrantType + Design.DeviceTicketGrant,
             Permissions.Prefixes.Scope + Design.SyncScope,
         ]);
         return descriptor;

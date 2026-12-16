@@ -80,13 +80,18 @@ internal static class Authorization
     }
 
     /// <summary>
-    /// Exchanges a code, an approved device code or a refresh token. Each is refused while the account is missing,
+    /// Exchanges a code, an approved device code, a refresh token or a device ticket. Each is refused while the account is missing,
     /// signed out everywhere since the sign-in, or the device is removed. A refresh for <c>chord-remote</c> is also
     /// refused once its sign-in is an hour old while its device has not registered.
     /// </summary>
     private static async Task<IResult> TokenAsync(HttpContext context, AccountStore accounts, TimeProvider time)
     {
         var request = context.GetOpenIddictServerRequest() ?? throw new InvalidOperationException("No token request.");
+        if (request.GrantType == Design.DeviceTicketGrant)
+        {
+            return await DeviceTickets.RedeemAsync(request, accounts, context.RequestAborted);
+        }
+
         if (!request.IsAuthorizationCodeGrantType() && !request.IsDeviceCodeGrantType() && !request.IsRefreshTokenGrantType())
         {
             return Forbid(Errors.UnsupportedGrantType, "The grant type is not supported.");
@@ -128,7 +133,7 @@ internal static class Authorization
             _ => [],
         });
 
-    private static IResult Forbid(string error, string description) =>
+    public static IResult Forbid(string error, string description) =>
         Results.Forbid(new AuthenticationProperties(new Dictionary<string, string?>
         {
             [OpenIddictServerAspNetCoreConstants.Properties.Error] = error,

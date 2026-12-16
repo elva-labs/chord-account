@@ -64,6 +64,14 @@ internal static class Design
 
     /// <summary>The client of a machine without a browser, which signs in with the device authorization grant.</summary>
     public const string RemoteClientId = "chord-remote";
+    /// <summary>The client of the phone app, whose only grant is <see cref="DeviceTicketGrant"/>.</summary>
+    public const string PhoneClientId = "chord-phone";
+
+    /// <summary>The grant that redeems a device ticket, and the token request's parameter that carries the ticket.</summary>
+    public const string DeviceTicketGrant = "urn:chord:params:oauth:grant-type:device-ticket";
+    public const string TicketParameter = "ticket";
+    public const int TicketBytes = 32;
+
     public const string RedirectUri = "http://127.0.0.1/callback";
     public const string Resource = "chord-account-api";
     public const string SyncScope = "chord.sync";

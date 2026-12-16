@@ -43,7 +43,7 @@ public sealed class DiscoveryTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Discovery_lists_only_the_code_and_device_flows_and_their_endpoints()
+    public async Task Discovery_lists_only_the_code_device_and_ticket_grants_and_their_endpoints()
     {
         using var client = _factory.Browser(handleCookies: false);
 
@@ -51,7 +51,7 @@ public sealed class DiscoveryTests : IAsyncLifetime
         var document = json.RootElement;
         string?[] Values(string name) => [.. document.GetProperty(name).EnumerateArray().Select(value => value.GetString()).Order(StringComparer.Ordinal)];
 
-        Assert.Equal(["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"], Values("grant_types_supported"));
+        Assert.Equal(["authorization_code", "refresh_token", "urn:chord:params:oauth:grant-type:device-ticket", "urn:ietf:params:oauth:grant-type:device_code"], Values("grant_types_supported"));
         Assert.Equal(["code"], Values("response_types_supported"));
         Assert.Equal(
             ["authorization_endpoint", "device_authorization_endpoint", "jwks_uri", "pushed_authorization_request_endpoint", "revocation_endpoint", "token_endpoint"],
