@@ -80,9 +80,9 @@ internal static class Authorization
     }
 
     /// <summary>
-    /// Exchanges a code, an approved device code, a refresh token or a device ticket. Each is refused while the account is missing,
-    /// signed out everywhere since the sign-in, or the device is removed. A refresh for <c>chord-remote</c> is also
-    /// refused once its sign-in is an hour old while its device has not registered.
+    /// Exchanges a code, an approved device code, a refresh token or a device ticket. Each is refused while the account is missing or
+    /// signed out everywhere since the sign-in or the ticket was drawn, or the device is removed. A refresh for
+    /// <c>chord-remote</c> is also refused once its sign-in is an hour old while its device has not registered.
     /// </summary>
     private static async Task<IResult> TokenAsync(HttpContext context, AccountStore accounts, TimeProvider time)
     {
