@@ -19,11 +19,13 @@ mod error;
 mod hybrid;
 mod keys;
 mod pairings;
+mod phone_pairings;
 mod records;
 mod relay;
 mod removals;
 mod sessions;
 mod signing;
+mod tickets;
 mod transcripts;
 
 pub use account::{Account, AccountSettings, Limits, Usage};
@@ -42,6 +44,11 @@ pub use keys::{
 pub use pairings::{
     AnswerPairing, FinishPairing, Pairing, PairingList, PairingOutcome, PairingState, StartPairing,
 };
+pub use phone_pairings::{
+    AnswerPhonePairing, JoinPhonePairing, OpenPhonePairing, PhonePairing, PhonePairingAnswer,
+    PhonePairingOffer, PhonePairingSecret, PhonePairingState, PhonePairingStatus,
+    RevealPhonePairing,
+};
 pub use records::{
     HistoryEntry, HistoryList, HistoryReason, PutRecord, Record, RecordPage, TOMBSTONE_BYTES,
     WriteResult, is_valid_kind, is_valid_record_id,
@@ -59,6 +66,7 @@ pub use removals::{
     SignOutEverywhere,
 };
 pub use sessions::SessionGit;
+pub use tickets::{DeviceTicket, RequestDeviceTicket};
 pub use transcripts::{
     Asset, AssetList, BeginAsset, BeginSegment, CommitResult, Download, EvictResult,
     EvictTranscripts, Segment, Transcript, TranscriptList, TranscriptPage, Upload,

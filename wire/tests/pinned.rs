@@ -270,6 +270,12 @@ fn error_body() {
         &upgrade,
         r#"{"error":"upgrade_required","message":"","min_version":"1.2.0"}"#,
     );
+    let mut skew = ErrorBody::new(ErrorCode::ClockSkew, "");
+    skew.time = Some(1_764_316_800);
+    pin(
+        &skew,
+        r#"{"error":"clock_skew","message":"","time":1764316800}"#,
+    );
 }
 
 #[test]
@@ -294,6 +300,7 @@ fn error_codes_and_their_statuses() {
         (ErrorCode::QuotaExceeded, "quota_exceeded", 413),
         (ErrorCode::UpgradeRequired, "upgrade_required", 426),
         (ErrorCode::RateLimited, "rate_limited", 429),
+        (ErrorCode::ClockSkew, "clock_skew", 400),
         (ErrorCode::Internal, "internal", 500),
     ];
     for (code, name, status) in codes {
@@ -445,6 +452,8 @@ fn devices() {
         (Platform::Macos, "macos"),
         (Platform::Linux, "linux"),
         (Platform::Windows, "windows"),
+        (Platform::Android, "android"),
+        (Platform::Ios, "ios"),
     ] {
         pin(&platform, &format!("\"{name}\""));
     }
@@ -814,6 +823,175 @@ fn pairings() {
     }
 }
 
+/// 32 bytes of 14.
+const POLL_SECRET: &str = "Dg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4";
+
+fn join() -> JoinPhonePairing {
+    JoinPhonePairing {
+        xwing: Fixed([11; 1216]),
+        enc: Fixed([9; 1120]),
+        poll_hash: Fixed([13; 32]),
+        sealed: bytes("join"),
+    }
+}
+
+fn join_json() -> String {
+    format!(
+        r#"{{"xwing":"{}","enc":"{}","poll_hash":"{HASH}","sealed":"am9pbg"}}"#,
+        pairing_key(),
+        enc()
+    )
+}
+
+#[test]
+fn phone_pairings() {
+    pin(
+        &OpenPhonePairing {
+            pairing_id: id(3),
+            commitment: Fixed([13; 32]),
+            xwing: Fixed([5; 1216]),
+        },
+        &format!(
+            r#"{{"pairing_id":"{OTHER}","commitment":"{HASH}","xwing":"{}"}}"#,
+            dxk()
+        ),
+    );
+    pin(
+        &PhonePairingOffer {
+            commitment: Fixed([13; 32]),
+            xwing: Fixed([5; 1216]),
+            expires: 1_764_317_100,
+        },
+        &format!(
+            r#"{{"commitment":"{HASH}","xwing":"{}","expires":1764317100}}"#,
+            dxk()
+        ),
+    );
+    pin(&join(), &join_json());
+    pin(
+        &RevealPhonePairing {
+            sealed: bytes("body"),
+        },
+        r#"{"sealed":"Ym9keQ"}"#,
+    );
+    pin(
+        &AnswerPhonePairing {
+            enc: Fixed([9; 1120]),
+            sealed: bytes("body"),
+            device: RegisterDevice {
+                platform: Platform::Android,
+                ..register()
+            },
+        },
+        &format!(
+            r#"{{"enc":"{}","sealed":"Ym9keQ","device":{}}}"#,
+            enc(),
+            register_json().replace("macos", "android")
+        ),
+    );
+    pin(
+        &PhonePairingSecret {
+            poll_secret: Fixed([14; 32]),
+        },
+        &format!(r#"{{"poll_secret":"{POLL_SECRET}"}}"#),
+    );
+    let open = PhonePairing {
+        id: id(3),
+        state: PhonePairingState::Open,
+        created: 1_764_316_800,
+        expires: 1_764_317_100,
+        join: None,
+    };
+    pin(
+        &open,
+        &format!(r#"{{"id":"{OTHER}","state":"open","created":1764316800,"expires":1764317100}}"#),
+    );
+    pin(
+        &PhonePairing {
+            state: PhonePairingState::Joined,
+            expires: 1_764_317_160,
+            join: Some(join()),
+            ..open
+        },
+        &format!(
+            r#"{{"id":"{OTHER}","state":"joined","created":1764316800,"expires":1764317160,"join":{}}}"#,
+            join_json()
+        ),
+    );
+    pin(
+        &PhonePairingStatus {
+            state: PhonePairingState::Joined,
+            expires: 1_764_317_160,
+            reveal: None,
+            answer: None,
+        },
+        r#"{"state":"joined","expires":1764317160}"#,
+    );
+    pin(
+        &PhonePairingStatus {
+            state: PhonePairingState::Answered,
+            expires: 1_764_317_760,
+            reveal: Some(bytes("body")),
+            answer: Some(PhonePairingAnswer {
+                enc: Fixed([9; 1120]),
+                sealed: bytes("body"),
+                certificate: certificate(),
+            }),
+        },
+        &format!(
+            r#"{{"state":"answered","expires":1764317760,"reveal":"Ym9keQ","answer":{{"enc":"{}","sealed":"Ym9keQ","certificate":{}}}}}"#,
+            enc(),
+            certificate_json()
+        ),
+    );
+    for (state, name) in [
+        (PhonePairingState::Open, "open"),
+        (PhonePairingState::Joined, "joined"),
+        (PhonePairingState::Revealed, "revealed"),
+        (PhonePairingState::Answered, "answered"),
+        (PhonePairingState::Cancelled, "cancelled"),
+        (PhonePairingState::Expired, "expired"),
+    ] {
+        pin(&state, &format!("\"{name}\""));
+    }
+    refused::<PhonePairingSecret>(
+        &format!(r#"{{"poll_secret":"{}"}}"#, &POLL_SECRET[..42]),
+        "a poll secret one byte short",
+    );
+    refused::<JoinPhonePairing>(
+        &format!(
+            r#"{{"xwing":"{}","enc":"{}","poll_hash":"{HASH}","sealed":"am9pbg"}}"#,
+            run("CwsL", 405, ""),
+            enc()
+        ),
+        "a join with an X-Wing key one byte short",
+    );
+}
+
+#[test]
+fn device_tickets() {
+    let request = RequestDeviceTicket {
+        account_id: id(1),
+        device_id: id(2),
+        time: 1_764_316_800,
+        signature: signature(),
+    };
+    pin(
+        &request,
+        &format!(
+            r#"{{"account_id":"{ACCOUNT}","device_id":"{DEVICE}","time":1764316800,"signature":{}}}"#,
+            signature_json()
+        ),
+    );
+    pin(
+        &DeviceTicket {
+            ticket: Fixed([14; 32]),
+            expires: 1_764_316_860,
+        },
+        &format!(r#"{{"ticket":"{POLL_SECRET}","expires":1764316860}}"#),
+    );
+}
+
 #[test]
 fn sessions() {
     pin(
@@ -1013,6 +1191,32 @@ fn signing_bytes_follow_the_design() {
         ..removal()
     };
     assert_eq!(answered.signing_bytes(&id(1)), expected);
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&21u32.to_be_bytes());
+    expected.extend_from_slice(b"chord device token v1");
+    expected.extend_from_slice(&16u32.to_be_bytes());
+    expected.extend_from_slice(&[1; 16]);
+    expected.extend_from_slice(&16u32.to_be_bytes());
+    expected.extend_from_slice(&[2; 16]);
+    expected.extend_from_slice(&1_764_316_800u64.to_be_bytes());
+    assert_eq!(expected.len(), 73);
+    let request = RequestDeviceTicket {
+        account_id: id(1),
+        device_id: id(2),
+        time: 1_764_316_800,
+        signature: signature(),
+    };
+    assert_eq!(request.signing_bytes(), expected);
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&[11; 1216]);
+    expected.extend_from_slice(&[9; 1120]);
+    expected.extend_from_slice(&[13; 32]);
+    expected.extend_from_slice(&4u32.to_be_bytes());
+    expected.extend_from_slice(b"join");
+    assert_eq!(expected.len(), 2376);
+    assert_eq!(join().join_bytes(), expected);
 }
 
 #[test]
@@ -1348,6 +1552,10 @@ fn unknown_values_read_as_unknown() {
     assert_eq!(
         serde_json::from_str::<PairingState>(r#""paused""#).unwrap(),
         PairingState::Unknown
+    );
+    assert_eq!(
+        serde_json::from_str::<PhonePairingState>(r#""paused""#).unwrap(),
+        PhonePairingState::Unknown
     );
     assert_eq!(
         serde_json::from_str::<PairingOutcome>(r#""later""#).unwrap(),

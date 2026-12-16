@@ -38,6 +38,8 @@ pub enum Platform {
     Macos,
     Linux,
     Windows,
+    Android,
+    Ios,
     #[serde(other)]
     Unknown,
 }
