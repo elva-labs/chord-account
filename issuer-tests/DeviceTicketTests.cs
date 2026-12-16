@@ -149,6 +149,12 @@ public sealed class DeviceTicketTests : IAsyncLifetime
     }
 
     [Fact]
+    public void The_phone_is_permitted_the_ticket_grant_at_the_token_endpoint_alone() =>
+        Assert.Equal(
+            new HashSet<string> { "ept:token", "gt:" + Grant, "scp:chord.sync" },
+            ClientRegistration.Phone().Permissions);
+
+    [Fact]
     public async Task The_phone_may_use_no_other_grant()
     {
         using var desktop = new Desktop(_factory);
