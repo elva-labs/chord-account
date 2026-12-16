@@ -330,7 +330,7 @@ A phone loses answers often, can lie unused for a month and has no sign-in to fa
 
 1. posts to `POST /v1/device-tickets` its account id, its device id and its clock's time, signed with both halves of its DSK over `lp("chord device token v1") || lp(account id) || lp(device id) || time (u64)`. The request carries no token.
 2. The API reads the device's `DEVICE` item and the mark a removed device leaves. A device that has no `DEVICE` item, or has the mark, is answered `401 device_revoked`, the same for both, since the mark is kept for 31 days only. It verifies both signatures with the DSK in the item, as [Signatures](#signatures) describes, and answers `401 unauthorized` when either fails. When they verify but the time is more than two minutes from its own clock, it answers `400 clock_skew` with its own time in `time`, and the phone signs again once with its clock corrected by the difference.
-3. The API draws a ticket, 32 random bytes, keeps it for 60 seconds in a `TICKET` item under its SHA-256, and answers with it and when it expires.
+3. The API takes each device's times in order, so a request seen once cannot be sent again: it refuses with `409 version_conflict` a time not later than the last one it took from the device, and the phone then signs again with a later time. It draws a ticket, 32 random bytes, and in one transaction keeps it for 60 seconds in a `TICKET` item under its SHA-256 and sets the device's `ticket_time` to the request's time, on the condition that `ticket_time` is absent or earlier. It answers with the ticket and when it expires.
 4. The phone posts the ticket to the token endpoint as `ticket`, with the grant above and its client id. The issuer deletes the `TICKET` item, on the condition that it is there, and reads what it held. It refuses with `invalid_grant` a ticket it does not find or whose 60 seconds have passed, and makes the checks it makes at a refresh (see [Checking a token](#checking-a-token)) for the ticket's account and device. Otherwise it issues an access token for 15 minutes with `sub` the account, `did` the device, `client_id` `chord-phone`, the scope `chord.sync`, and `auth_time` the time the ticket was drawn. There is no refresh token and no ID token.
 
 The access token is also the relay's password, as for any device. The API verifies the signature and the issuer does not, since the API already verifies hybrid signatures and .NET has no Ed25519.
@@ -1364,6 +1364,7 @@ The four items both functions read are fixed attribute by attribute, since each 
 | `platform`, `chord_version` | S | |
 | `label` | B | the label's envelope |
 | `registered`, `last_seen` | N | |
+| `ticket_time` | N | the time of the last device ticket request the API took from the device, absent until the first |
 | `sealed` | M | after a rotation that kept the device: `epoch` N, and `enc` B and `key` B, the HPKE encapsulated key (1,120 bytes) and the account key sealed with it (32 bytes) |
 
 `REVOKED#<device>`. Only the API writes it, when a device is removed, when a pairing is declined, for every device at a sign-out everywhere, and at a reset for every device but the one that resets, which goes on as the first machine. The API reads it on every request, the issuer when a refresh token is redeemed and when a sign-in carries a device hint, and the relay's authorizer at every connect and refresh.
