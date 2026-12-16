@@ -38,6 +38,8 @@ pub enum Platform {
     Macos,
     Linux,
     Windows,
+    Android,
+    Ios,
     #[serde(other)]
     Unknown,
 }
@@ -76,6 +78,9 @@ pub struct Device {
     /// Whether this is the device making the request.
     #[serde(default)]
     pub current: bool,
+    /// For a phone, the desktop that added it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<Id>,
 }
 
 /// `GET /v1/devices`.

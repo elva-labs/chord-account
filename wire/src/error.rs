@@ -17,6 +17,9 @@ pub struct ErrorBody {
     /// With `rate_limited`, the seconds to wait before trying again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<u64>,
+    /// With `clock_skew`, the API's time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<u64>,
 }
 
 impl ErrorBody {
@@ -27,6 +30,7 @@ impl ErrorBody {
             current: None,
             min_version: None,
             retry_after: None,
+            time: None,
         }
     }
 }
@@ -49,12 +53,14 @@ pub enum ErrorCode {
     KeysExist,
     SchemaNewer,
     PairingClosed,
+    TimeReused,
     DevicesChanged,
     CursorExpired,
     TooLarge,
     QuotaExceeded,
     UpgradeRequired,
     RateLimited,
+    ClockSkew,
     Internal,
     #[serde(other)]
     Unknown,
@@ -64,7 +70,7 @@ impl ErrorCode {
     /// The HTTP status the API answers with.
     pub fn status(self) -> u16 {
         match self {
-            Self::BadRequest => 400,
+            Self::BadRequest | Self::ClockSkew => 400,
             Self::Unauthorized | Self::SignedOut | Self::DeviceRevoked => 401,
             Self::DeviceRequired | Self::SignInRequired | Self::ClientNotAllowed => 403,
             Self::NotFound | Self::NoKeys => 404,
@@ -72,6 +78,7 @@ impl ErrorCode {
             | Self::KeysExist
             | Self::SchemaNewer
             | Self::PairingClosed
+            | Self::TimeReused
             | Self::DevicesChanged => 409,
             Self::CursorExpired => 410,
             Self::TooLarge | Self::QuotaExceeded => 413,

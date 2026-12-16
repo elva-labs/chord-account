@@ -2,7 +2,7 @@
 
 This is how the account works: the keys, signing in, adding a machine, what is stored and how, the relay, the API Chord speaks, the tables, and who can do what with which part of it. Every part of this repository and the account client in Chord is built to it.
 
-The account covers three things: preferences that follow a person between their machines, sessions that can be resumed on another machine, and opening one of the account's machines from another through a relay. A phone app and paid plans are not designed here. Where they will need room, the room is named and nothing more.
+The account covers three things: preferences that follow a person between their machines, sessions that can be resumed on another machine, and opening one of the account's machines from another through a relay. A phone joins the account as a device, through a desktop, as [A phone](#a-phone) describes; the phone app itself is not designed here. Paid plans are not designed here. Where they will need room, the room is named and nothing more.
 
 ## Contents
 
@@ -33,8 +33,8 @@ The account is one web origin, written here as `<domain>`. CloudFront routes it 
 | anything else | the static pages |
 
 - **The issuer** is an OpenID Connect provider written in .NET on OpenIddict, run as one Lambda function behind an API Gateway HTTP API. People sign in to it with GitHub. It issues the tokens Chord sends to the API, and it creates the account the first time a GitHub account signs in.
-- **The sync API** is written in Rust and run as a Lambda function behind a second HTTP API. API Gateway validates the access token before the function runs. The function stores records in DynamoDB and hands out presigned S3 URLs for transcripts and images, which Chord uploads and downloads directly.
-- **The static pages** are what the browser shows during sign-in, and the terms and privacy pages. They are plain HTML in S3 with no script that talks to the API.
+- **The sync API** is written in Rust and run as a Lambda function behind a second HTTP API. API Gateway validates the access token before the function runs, on every route but the phone's side of a phone pairing and the device ticket route, which take no token (see [A phone](#a-phone)). The function stores records in DynamoDB and hands out presigned S3 URLs for transcripts and images, which Chord uploads and downloads directly.
+- **The static pages** are what the browser shows during sign-in, the page a phone's camera opens from the QR code of [A phone](#a-phone), and the terms and privacy pages. They are plain HTML in S3 with no script that talks to the API.
 - **The relay** is AWS IoT Core, at `relay.<domain>`, which CloudFront does not front. A device connects to it over MQTT with its access token, which an authorizer function checks, and sends frames that only the device it addresses can open. See [The relay](#the-relay).
 
 Everything runs in eu-north-1, apart from the certificate and the web ACL, which CloudFront needs in us-east-1.
@@ -149,7 +149,7 @@ The keys are written raw, without a length prefix, since each has a fixed length
 
 The API verifies both signatures against the ASPK when a device registers and refuses a certificate that does not verify. The API's check keeps honest mistakes out; it is not what a machine relies on. A machine verifies a certificate itself, against the ASPK it trusts, before it uses a key from it for anything, and it trusts no key that comes without a certificate that verifies. The relay's handshake does the same.
 
-A device's record on the server carries, in clear, its platform (`macos`, `linux`, `windows`), the Chord version it last reported, when it registered and when it was last seen. Its name, such as "Mac mini", is a label encrypted as above, because a machine's name is personal.
+A device's record on the server carries, in clear, its platform (`macos`, `linux`, `windows`, `android`, `ios`; a Chord reads one it does not know as unknown), the Chord version it last reported, when it registered and when it was last seen. Its name, such as "Mac mini", is a label encrypted as above, because a machine's name is personal.
 
 A machine that signs in again registers its new device id and deletes the one before. A registration that a removal overtakes, because another machine removed the machine while it was out, ends with the removal winning: the machine drops its tokens and device keys as in [When a machine finds itself removed](#when-a-machine-finds-itself-removed), and keeps the device id the registration got, to delete at the next sign-in or registration, since the registration may have gone through. A sign-out waits for a registration that is out and then removes the device it made, so a registration never outlives the sign-out.
 
@@ -157,7 +157,7 @@ The account counts the changes to its set of devices: the devices version starts
 
 ### Signatures
 
-A certificate, a rotation statement, a removal statement and a signed relay frame each carry two signatures over the same signed bytes, one by each half of the signing key:
+A certificate, a rotation statement, a removal statement, a device ticket request and a signed relay frame each carry two signatures over the same signed bytes, one by each half of the signing key:
 
 - Ed25519 as in RFC 8032. Verification uses `verify_strict`, which refuses small-order keys and non-canonical signatures.
 - ML-DSA-65 as in FIPS 204: ML-DSA.Sign, the pure variant and not the pre-hash one, with an empty context string. Signing is hedged, with the 32-byte `rnd` from the operating system's generator. Verification is ML-DSA.Verify with the empty context, which refuses a signature whose encoding is malformed.
@@ -220,11 +220,11 @@ Chord implements the above with these crates, at these versions or later ones in
 | Crate | Version | Used for | Notes |
 |---|---|---|---|
 | `hkdf`, `sha2` | 0.13, 0.11 | every derivation | |
-| `chacha20poly1305` | 0.11 | the envelope and the pairing seal, as `XChaCha20Poly1305`; relay frames, as `ChaCha20Poly1305` | audited by NCC Group in 2020 |
+| `chacha20poly1305` | 0.11 | the envelope and the pairing seals, as `XChaCha20Poly1305`; relay frames, as `ChaCha20Poly1305` | audited by NCC Group in 2020 |
 | `ed25519-dalek` | 3.0 | the Ed25519 half of the ASK and the DSK | every verification uses `verify_strict` |
 | `ml-dsa` | 0.1.2 exactly | the ML-DSA-65 half of the ASK and the DSK | with the `zeroize` feature; see below |
 | `hpke` | 0.15.2 exactly | sealing a new account key | base mode, with the suite named above; with `default-features = false` and the features `x25519`, `mlkem`, `chacha`, `hkdfsha2` and `alloc`, the last for single-shot `seal` and `open` |
-| `x-wing` | 0.1.1 exactly | the DXK, the pairing's X-Wing key and the relay handshake's; also what `hpke` uses for X-Wing | see below |
+| `x-wing` | 0.1.1 exactly | the DXK, the pairing's and the phone pairing's X-Wing keys, and the relay handshake's; also what `hpke` uses for X-Wing | see below |
 | `ml-kem` | 0.3.4 exactly | ML-KEM-768 inside X-Wing | see below |
 | `spake2` | 0.4.0 exactly | pairing | see below |
 | `zstd` | | transcript segments and relay frames | |
@@ -234,15 +234,15 @@ Chord implements the above with these crates, at these versions or later ones in
 
 `spake2` has not been audited and says so. It is accepted because what it protects is narrow: one pairing, with one guess per pairing, bounded by the pairing's lifetime and the limits on starting one, and a flaw in it exposes nothing already stored. It is pinned to an exact version so that an update is a decision. The crate does not refuse every degenerate message, so Chord checks the other side's message itself before using it and ends the pairing when it does not decode to a point, or decodes to the identity or another point of small order.
 
-The API uses `ed25519-dalek`, with `verify_strict`, and `ml-dsa` to verify certificates, rotation statements and removal statements as [Signatures](#signatures) describes, and nothing else from this list.
+The API uses `ed25519-dalek`, with `verify_strict`, and `ml-dsa` to verify certificates, rotation statements, removal statements and device ticket requests as [Signatures](#signatures) describes, and nothing else from this list.
 
-The Chord implementation is published with test vectors: the account key's text form and checksum, every derivation (KEK, both halves of the ASK, both wrap keys, each content key), the Padmé length and the label padding, an envelope of each kind with its associated data, a keyring with an older epoch, a certificate, a rotation statement, a sealed account key, a pairing exchange from code to opened seal, a transcript head, a removal log of two statements, and a relay handshake from `open` to the two directions' keys with a sealed `data` frame of each compression. Every randomized step in them, ML-DSA's `rnd` and each X-Wing encapsulation, takes its randomness from the vector. Certificates and statements with one half corrupted, or with a half taken from another valid certificate, are among them and must be refused. Chord also runs known-answer tests against outside sources: the NIST ACVP vectors for ML-DSA-65 key generation, signing and verification, the test vectors of draft-connolly-cfrg-xwing-kem-11 for X-Wing, and those of draft-ietf-hpke-pq for HPKE with X-Wing. The API runs the ACVP vectors for ML-DSA-65 key generation and verification, with and without a context, and tests its verification with certificates, rotation statements and removal statements made from fixed seeds, whose keys and signatures OpenSSL and Python's `cryptography` reproduce.
+The Chord implementation is published with test vectors: the account key's text form and checksum, every derivation (KEK, both halves of the ASK, both wrap keys, each content key), the Padmé length and the label padding, an envelope of each kind with its associated data, a keyring with an older epoch, a certificate, a rotation statement, a sealed account key, a pairing exchange from code to opened seal, a phone pairing from code and commitment through the digits to the opened answer, a transcript head, a removal log of two statements, and a relay handshake from `open` to the two directions' keys with a sealed `data` frame of each compression. Every randomized step in them, ML-DSA's `rnd` and each X-Wing encapsulation, takes its randomness from the vector. Certificates and statements with one half corrupted, or with a half taken from another valid certificate, are among them and must be refused. Chord also runs known-answer tests against outside sources: the NIST ACVP vectors for ML-DSA-65 key generation, signing and verification, the test vectors of draft-connolly-cfrg-xwing-kem-11 for X-Wing, and those of draft-ietf-hpke-pq for HPKE with X-Wing. The API runs the ACVP vectors for ML-DSA-65 key generation and verification, with and without a context, and tests its verification with certificates, rotation statements and removal statements made from fixed seeds, whose keys and signatures OpenSSL and Python's `cryptography` reproduce.
 
 ## Signing in
 
 ### The client
 
-Chord has two public clients, neither with a secret: `chord-desktop`, the app, and `chord-remote`, the command that runs on a machine without a browser, which signs in as [A machine without a browser](#a-machine-without-a-browser) describes. `chord-desktop` uses the authorization code flow with:
+Chord has three public clients, none with a secret: `chord-desktop`, the app; `chord-remote`, the command that runs on a machine without a browser, which signs in as [A machine without a browser](#a-machine-without-a-browser) describes; and `chord-phone`, the phone app, which gets its tokens as [A phone's tokens](#a-phones-tokens) describes. `chord-desktop` uses the authorization code flow with:
 
 - PKCE with S256, required.
 - Pushed authorization requests (RFC 9126), required. The `request_uri` lives 10 minutes and works once, which is the sign-in link's lifetime. OpenIddict's request token lives an hour unless told otherwise, so the issuer sets its lifetime to ten minutes. OpenIddict marks the request token redeemed when the authorization endpoint signs the user in, and a test redeems one `request_uri` twice and expects the second to fail.
@@ -276,7 +276,7 @@ Every error that answers a sign-in that names its account sends the browser to `
 
 `chord-remote` runs on a machine that other machines open, often a server with no browser and no screen. It signs in with the OAuth 2.0 device authorization grant (RFC 8628): it prints a link and a short code, the person opens the link in a browser on any machine and signs in with GitHub there, and `chord-remote` collects its tokens. Until it has signed in and registered its device, `chord-remote` has no remote access of any kind. It opens nothing and nothing opens it, and the relay's authorizer refuses a device that has not registered.
 
-**The client.** `chord-remote` is registered with the client type public, the application type native, and no redirect. It may use the device authorization endpoint, the token endpoint and the revocation endpoint, the device code grant, the refresh token grant to go on from a sign-in made with a device code, and the scopes `openid`, `offline_access`, `profile` and `chord.sync`. It may not use the authorize endpoint or pushed authorization requests, so it has no authorization code flow, and `chord-desktop` is not given the device code grant. The issuer registers both clients when it starts. A test asks for a device code as `chord-desktop`, and pushes an authorization request as `chord-remote`, and expects both to be refused.
+**The client.** `chord-remote` is registered with the client type public, the application type native, and no redirect. It may use the device authorization endpoint, the token endpoint and the revocation endpoint, the device code grant, the refresh token grant to go on from a sign-in made with a device code, and the scopes `openid`, `offline_access`, `profile` and `chord.sync`. It may not use the authorize endpoint or pushed authorization requests, so it has no authorization code flow, and `chord-desktop` is not given the device code grant. The issuer registers all three clients when it starts. A test asks for a device code as `chord-desktop`, and pushes an authorization request as `chord-remote`, and expects both to be refused.
 
 **Asking for a code.** The machine posts to the device authorization endpoint, `/connect/device`, its client id, the four scopes, and two parameters of the issuer's own: `platform`, one of `macos`, `linux` and `windows`, and `chord_version`, at most 64 bytes, as a device registration carries them. A request without them, or with a platform the issuer does not know, is refused with `invalid_request`. The answer is:
 
@@ -320,6 +320,21 @@ Both buttons post to the verification endpoint, which checks the `Origin` again,
 
 **What the issuer needs.** OpenIddict 7 implements the grant: `AllowDeviceAuthorizationFlow`, the device authorization and end-user verification endpoints, `SetUserCodeCharset`, `SetUserCodeLength` and `SetUserCodeDisplayFormat` for the code above in place of its default of twelve digits, and `SetDeviceCodeLifetime` and `SetUserCodeLifetime`, which are set to ten minutes, their default. The verification endpoint is a passthrough, as the authorize endpoint is, and the DynamoDB store looks up both codes by their reference ids. The issuer adds handlers of its own for what OpenIddict does not do: it sends `interval`, which OpenIddict leaves out; it removes `verification_uri_complete` and points `verification_uri` at `/machine` in place of the endpoint; it takes `platform` and `chord_version` and puts them on the codes' entries; it reads a typed code back as described above, since OpenIddict compares the characters of a code with its charset exactly and drops the ones it does not hold, lowercase letters included; it answers `slow_down`, which OpenIddict never does; it refuses a poll from a client without the device code grant with `unauthorized_client` before the code is read, since OpenIddict reads the code before it checks the client's grant types; it answers a verification request with a code in its query as described above; and it deletes an approved device code's entry once it is redeemed or its time has passed, the second from a function of its own that runs the issuer's binary every five minutes and serves no request. The handler that answers `invalid_grant` in place of `authorization_pending` (see [Tokens](#tokens)) applies to the refresh token grant alone, since for a device code `authorization_pending` is the answer the machine waits on. These handlers are built into the same Native AOT binary, whose publish treats trim and AOT warnings as errors. A test polls one approved device code twice at once and expects one token response and one refusal.
 
+### A phone's tokens
+
+A phone loses answers often, can lie unused for a month and has no sign-in to fall back on, so it holds no refresh token. It gets each access token by proving its device key, through the client `chord-phone`.
+
+**The client.** `chord-phone` is registered with the client type public, the application type native, and no redirect. It may use the token endpoint with the grant `urn:chord:params:oauth:grant-type:device-ticket` and the scope `chord.sync`, and nothing else: no authorize endpoint, pushed authorization request, device authorization, refresh token grant, `openid` or `offline_access`. No other client is given the ticket grant. A test asks for each of these as `chord-phone`, and for a ticket as `chord-desktop`, and expects every one to be refused.
+
+**Getting a token.** When a phone has no access token, or one with less than ten minutes left, it:
+
+1. posts to `POST /v1/device-tickets` its account id, its device id and its clock's time, signed with both halves of its DSK over `lp("chord device token v1") || lp(account id) || lp(device id) || time (u64)`. The request carries no token.
+2. The API reads the device's `DEVICE` item and the mark a removed device leaves. A device that has no `DEVICE` item, has the mark, or is not a phone, whose platform is not `android` or `ios`, is answered `401 device_revoked`, the same for all three, since the mark is kept for 31 days only and a desktop's device keys must not get tokens without its sign-in. It verifies both signatures with the DSK in the item, as [Signatures](#signatures) describes, and answers `401 unauthorized` when either fails. When they verify but the time is more than two minutes from its own clock, it answers `400 clock_skew` with its own time in `time`, and the phone signs again once with its clock corrected by the difference.
+3. The API takes each device's times in order, so a request seen once cannot be sent again: it refuses with `409 time_reused` a time not later than the last one it took from the device. The phone keeps the last time the API took, or that it sent and never had an answer to, and signs with the later of its clock, corrected as above, and that time plus one. A time answered `clock_skew` was not taken and is not kept, so a phone whose clock is ahead can go back to the API's time. The API then draws a ticket, 32 random bytes, and in one transaction keeps it for 60 seconds in a `TICKET` item under its SHA-256 and sets the device's `ticket_time` to the request's time, on the condition that `ticket_time` is absent or earlier. It answers with the ticket and when it expires.
+4. The phone posts the ticket to the token endpoint as `ticket`, with the grant above and its client id. The issuer deletes the `TICKET` item, on the condition that it is there, and reads what it held. It refuses with `invalid_grant` a ticket it does not find or whose 60 seconds have passed, and makes the checks it makes at a refresh (see [Checking a token](#checking-a-token)) for the ticket's account and device. Otherwise it issues an access token for 15 minutes with `sub` the account, `did` the device, `client_id` `chord-phone`, the scope `chord.sync`, and `auth_time` the time the ticket was drawn. There is no refresh token and no ID token.
+
+The access token is also the relay's password, as for any device. The API verifies the signature and the issuer does not, since the API already verifies hybrid signatures and .NET has no Ed25519.
+
 ### The account and the GitHub link
 
 An account id is 16 random bytes and is the `sub` of every token. The GitHub account is linked by a keyed hash of its numeric id: HMAC-SHA256 with a 32-byte key held in Secrets Manager, over the ASCII bytes `github:` followed by the id in decimal, written in base64url. The issuer finds the account by the hash. The key cannot be replaced without every account losing its link, so it is created once and kept.
@@ -336,7 +351,7 @@ A machine that loses the response to a refresh and retries within the 60 seconds
 
 The signing key is an RSA_2048 key in KMS used with RSASSA_PKCS1_V1_5_SHA_256. Its private half never leaves KMS. The issuer is given signing credentials whose key is the public half, read with `GetPublicKey` when the issuer starts (a read that fails three times fails the start, and Lambda starts another instance), and whose crypto provider factory returns a signature provider that calls KMS `Sign`; the same public half is published in the JWKS. Every token signed is one call to KMS, so the KMS request quota for `Sign` bounds how fast the issuer can issue, and the issuer's rate limits are set below it. [Token signing](token-signing.md) compares this with the post-quantum options.
 
-The device id is minted by the issuer at authorize, or for `chord-remote` when the person approves its code, and carried through every refresh. A machine never chooses its own device id, so a token cannot claim to be a device it is not. A machine that signs in again gets a new device id; if it still holds the account key it registers the new id itself and removes the old one.
+The device id is minted by the issuer at authorize, or for `chord-remote` when the person approves its code, and carried through every refresh. A phone's is drawn by the desktop that adds it, which the API refuses when it is in use or marked removed, and its tokens carry the device of the ticket they were issued for. A device never chooses its own device id, so a token cannot claim to be a device it is not. A machine that signs in again gets a new device id; if it still holds the account key it registers the new id itself and removes the old one.
 
 One sign-in keeps the device id: the fresh sign-in that comes before deleting the account. There the pushed request carries `device_token`, the access token the machine holds, as a hint. The issuer verifies that token as its own: the signature, the issuer, the audience and the expiry. It then makes the checks it makes at a refresh, described below, for the token's account and device. After GitHub has answered, it puts the hint's `did` into the new tokens when the hint's `sub` is the account that signed in. A hint that fails any of this is ignored and the sign-in gets a fresh device id. Like every parameter of a pushed request, the hint is held in the OpenIddict table, encrypted with Data Protection, for up to ten minutes. The hint is a token and not a bare device id because a removed machine knows the ids of the machines that remain, and must not be able to sign in as one of them.
 
@@ -349,13 +364,13 @@ API Gateway checks the signature, issuer, audience, expiry and the `chord.sync` 
 - a device that has been removed, with `401 device_revoked`;
 - a device that has not registered, on any endpoint that needs one, with `403 device_required`.
 
-The issuer makes three of these checks when a refresh token is redeemed. It reads the account and the mark a removed device leaves, and refuses with `invalid_grant` when the account no longer exists, when the token's `auth_time` is before `signed_out_at`, or when the mark is there. It does not look at whether the device has registered, which is the API's check, except for a token issued to `chord-remote` whose sign-in is more than an hour old, which it refuses when the device has no `DEVICE` item; see [A machine without a browser](#a-machine-without-a-browser).
+The issuer makes three of these checks when a refresh token is redeemed, and when a device ticket is. It reads the account and the mark a removed device leaves, and refuses with `invalid_grant` when the account no longer exists, when the token's `auth_time` is before `signed_out_at`, or when the mark is there. It does not look at whether the device has registered, which is the API's check, except for a token issued to `chord-remote` whose sign-in is more than an hour old, which it refuses when the device has no `DEVICE` item; see [A machine without a browser](#a-machine-without-a-browser).
 
 Both the API and the issuer compare `auth_time` and `signed_out_at` in whole seconds and refuse only a token whose `auth_time` is earlier, so a sign-in in the same second as a sign-out everywhere survives it, unless its device had registered and so left a mark when it was removed.
 
 ### When a machine finds itself removed
 
-A machine that gets `device_revoked` or `signed_out`, or finds the account without keys, has been told so by the server, and the server is not trusted to say it. Chord drops its tokens and its device keys and stops syncing. It keeps the account key, the ASPK it last trusted and the highest epoch it has seen, and it deletes nothing else. Local settings, sessions and notes stay as they are. On `signed_out` it says the account was signed out everywhere from another machine.
+A machine that gets `device_revoked` or `signed_out`, or finds the account without keys, has been told so by the server, and the server is not trusted to say it. Chord drops its tokens and its device keys and stops syncing. It keeps the account key, the ASPK it last trusted and the highest epoch it has seen, and it deletes nothing else. Local settings, sessions and notes stay as they are. On `signed_out` it says the account was signed out everywhere from another machine. A phone does otherwise, as [A phone](#a-phone) describes.
 
 On `401 unauthorized` Chord refreshes its tokens once. When the refresh is refused too, it does the same as above and asks the user to sign in.
 
@@ -377,7 +392,7 @@ A machine with no kept key has nothing to compare, and trusts the ASPK the serve
 
 ### Signing out
 
-- **This machine.** Chord removes its device (`DELETE /v1/devices/me`), revokes its refresh token at `/connect/revoke`, and deletes the account key, the ASPK it trusted, its device keys and its tokens from the keychain, together with anything kept for an account id it is no longer in, the keys set aside after a reset and the count of failed pairings. This is the only time Chord deletes an account key. Local settings stay.
+- **This machine.** Chord removes its device (`DELETE /v1/devices/me`), revokes its refresh token at `/connect/revoke`, and deletes the account key, the ASPK it trusted, its device keys and its tokens from the keychain, together with anything kept for an account id it is no longer in, the keys set aside after a reset and the count of failed pairings. This is the only time Chord on a computer deletes an account key; a phone also deletes its key when it finds itself removed (see [A phone](#a-phone)). Local settings stay.
 - **Everywhere.** `POST /v1/account/sign-out-everywhere` sets `signed_out_at` to now and removes every device. Every machine's tokens fail the checks above within 15 minutes, and none can refresh. Each machine signs in again and registers again; any that still hold the account key need no pairing.
 - **Removing a machine.** `DELETE /v1/devices/<id>` from another machine removes its device record and marks it removed. Its tokens fail at once at the API and at the next refresh, and its relay connection and sessions close, as [Removal](#removal) describes. The removing machine signs the removal (see [Signed removals](#signed-removals)) and remembers the device id, as [A new account key](#a-new-account-key) describes. Chord suggests a new account key when the machine was lost or stolen.
 
@@ -449,6 +464,86 @@ A decline of an `answered` pairing can reach the server after the joining machin
 A pairing takes one answer. An approving machine notes the pairing id when it answers, and answers a given id at most once, whatever state the server reports and however often it shows the pairing as pending again with a new SPAKE2 message, since each answer would be one more guess at the code for a server that answers in its place. It does not answer a pairing whose ten minutes have passed by its own clock, or a device it has removed. A pairing lives ten minutes, and an account can start five an hour. A server that answers in place of a machine has one guess at the code per pairing, a chance of one in a million. A server that keeps the messages of a pairing, to try every code offline later, needs to break both SPAKE2's group and ML-KEM-768 to open the seal.
 
 Every change of a pairing's state reaches the registered machines connected to the relay as a nudge (see [Nudges from the API](#nudges-from-the-api)), so the request appears while the user walks from one machine to the other and the outcome appears as it happens. A registered machine that is not connected to the relay polls the change feed every three seconds instead of every five minutes while a pairing on the account is `pending` or `answered`, since it hears no nudge. The joining machine, which has no feed until it registers, polls `GET /v1/pairings/<id>` every three seconds.
+
+### A phone
+
+A phone joins the account through a desktop that is already in it. The phone has no GitHub sign-in, so it has no token and no device id until it has joined, and it never gets a refresh token. The desktop shows a code, the phone scans or types it, the two meet in a short-lived mailbox in the API, and both show six digits that depend on everything they exchanged. The person compares them and presses Add on the desktop. The desktop then signs the phone's certificate and hands over the account key, sealed to the phone, and the phone gets its access tokens by signing with its device key, as [A phone's tokens](#a-phones-tokens) describes. A phone has no other way in: it cannot join by typing the account key, since the key gives it no token. A person without a desktop at hand installs Chord on a computer, signs in there with GitHub and the key, and adds the phone from it.
+
+**The code.** The desktop draws 40 bits from the operating system's generator and writes them as 8 characters of Crockford's base 32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`), most significant bits first, shown as two groups of four, `HX4F 9KQ2`. Reading a typed code ignores case, spaces and hyphens, and reads `I` and `L` as `1` and `O` as `0`; what is left must be 8 characters of the alphabet. The pairing id is the first 16 bytes of `SHA-256("chord phone pairing v1" || code)`, with the code as its 8 uppercase ASCII characters. The desktop draws again when the API says the id is in use.
+
+The code only names the pairing. The server can work it out from the id by trying every code, so nothing relies on it being secret. It has 40 bits so that a stranger cannot find a live one through the API's limits (see [Limits](#limits)), and a stranger who did would show other digits.
+
+**The QR code** holds `https://<domain>/phone#1.<code>.<commitment>`: the format's version `1`, the code's 8 characters, and the commitment below in base64url. The part after `#` is never sent to a server. The phone accepts only the domain it was built for. A camera outside Chord opens the static page `/phone`, which says to open Chord and scan from there. Chord does not register to open the link, since another app could register for it too.
+
+**The mailbox.** A phone pairing is one item in the API, under `/v1/phone-pairings`. The desktop's side takes its token and needs a registered device, and the pairing belongs to the desktop's account and device: only the device that opened it reads, reveals, answers or cancels it. The phone's side takes no token. It finds the pairing by its id, and once it has joined, proves itself by a poll secret, 32 random bytes whose SHA-256 the join carries.
+
+| Call | Who | Request |
+|---|---|---|
+| Open | the desktop | `POST /v1/phone-pairings` |
+| Read | the desktop | `GET /v1/phone-pairings/<id>` |
+| Look up | the phone | `GET /v1/phone-pairings/<id>/offer` |
+| Join | the phone | `POST /v1/phone-pairings/<id>/join` |
+| Reveal | the desktop | `POST /v1/phone-pairings/<id>/reveal` |
+| Answer | the desktop | `POST /v1/phone-pairings/<id>/answer` |
+| Poll | the phone, with its poll secret | `POST /v1/phone-pairings/<id>/poll` |
+| Finish | the phone, with its poll secret | `POST /v1/phone-pairings/<id>/finish` |
+| Cancel | the desktop | `POST /v1/phone-pairings/<id>/cancel` |
+
+A phone pairing has one of these states, plus expired, which is any of the first four once its time has passed and is worked out when the pairing is read. A pairing's `expires` is when its state's time runs out, which for a cancelled one is when it was cancelled:
+
+| State | Reached from | With | Its time |
+|---|---|---|---|
+| `open` | | open | 5 minutes from the open |
+| `joined` | `open` | join | 5 minutes from the join |
+| `revealed` | `joined` | reveal | 5 minutes from the join |
+| `answered` | `revealed` | answer | 10 minutes from the answer |
+| `cancelled` | `open`, `joined`, `revealed`, `answered` | cancel | none: it ends at the cancel |
+
+Any other move is refused with `409 pairing_closed`, and so is a second join: a pairing takes one join, ever, by a write conditioned on the state being `open`. Finish moves an `answered` pairing to nothing: it creates the device and deletes the pairing in one transaction. So the code works for 5 minutes, the person then has 5 minutes from the join to press Add, and the phone has 10 minutes from the answer to finish.
+
+Looking up a pairing that is not there or has expired is answered `404 not_found`, and one that a phone has joined `409 pairing_closed`. Polling or finishing with a poll secret whose SHA-256 is not the one the join carried is answered `404 not_found`, as for a pairing that is not there. A poll answers the state, the reveal once there is one, and the answer once there is one; a pairing the desktop cancelled reads `cancelled` and one that ran out `expired`, for as long as the item is kept, with neither the reveal nor the answer. The desktop reads its pairing every two seconds while it is open, so a phone pairing puts nothing on the change feed; the device the finish creates does, as any new device does. The phone polls every two seconds too.
+
+**The exchange.** `E_D` and `E_P` are one-time X-Wing key pairs, kept in memory only. `H(ASPK)` is the SHA-256 of the ASPK's Ed25519 public key followed by its ML-DSA-65 public key. A name is padded as a device label is: in UTF-8, cut at a character boundary to at most 63 bytes, a byte `0x80`, and zero bytes up to 64. Every seal below is XChaCha20-Poly1305 with a random nonce, written as the 24-byte nonce, the ciphertext and the 16-byte tag. Every key is 32 bytes of HKDF-SHA256 with the pairing id as salt.
+
+1. **The desktop opens.** It draws 32 random bytes `r`, generates `E_D`, and computes the commitment
+   ```
+   c = SHA-256( lp("chord phone commit v1") || lp(pairing id) || lp(account id) || lp(desktop's device id) || lp(H(ASPK)) || lp(E_D public) || lp(r) )
+   ```
+   It posts the pairing id, `c` and `E_D`'s public key, and shows the code and the QR code.
+2. **The phone looks up before it sends anything.** It reads `c` and `E_D`'s public key. When it scanned, `c` must equal the one in the QR code, or it stops.
+3. **The phone joins.** It generates its device keys, `E_P` and the poll secret, and encapsulates to `E_D`, which gives the shared secret `ss1` and the ciphertext `enc1`. It seals, under `HKDF(ikm = ss1, info = "chord phone join v1")` with associated data `lp("chord phone join v1") || lp(pairing id) || c || SHA-256(E_P public) || SHA-256(poll secret)`:
+   ```
+   DSK Ed25519 public (32) || DSK ML-DSA-65 public (1,952) || DXK public (1,216) || lp(platform) || lp(Chord version) || its name, padded (64)
+   ```
+   The platform is `android` or `ios` in ASCII, and the name is the phone's model, which the person can change after pairing. The phone makes its keys, `E_P`, the poll secret and this join once per code entered, and takes the first offer it reads for that code and no other. A join it sends again, after an error or no answer, is the same bytes, so a server that fails a join gets no second guess from it. The API answers a join that repeats the one it took, byte for byte, as it answered the first. A join refused with `409 pairing_closed`, or one whose answer never came, is settled by a poll: the poll secret reads the pairing only when this phone's join is the one it took. Anything else ends the attempt, and the person enters a new code from the desktop. It posts `E_P`'s public key, `enc1`, the SHA-256 of the poll secret and the seal. The join's bytes, which the steps below hash, are `E_P public (1,216) || enc1 (1,120) || SHA-256(poll secret) (32) || lp(seal)`.
+4. **The desktop reveals.** It takes the first join it reads and no other. It decapsulates `enc1` with `E_D`, opens the seal, and seals, under `HKDF(ikm = ss1, info = "chord phone reveal v1")` with associated data `lp("chord phone reveal v1") || lp(pairing id) || SHA-256(join's bytes)`:
+   ```
+   r (32) || account id (16) || desktop's device id (16) || H(ASPK) (32) || its name, padded (64)
+   ```
+   It posts the seal, 200 bytes. The phone opens it and checks that its fields and `E_D` open `c`, or it stops.
+5. **Both show six digits:** the first 8 bytes of `SHA-256( lp("chord phone digits v1") || lp(c) || lp(r) || lp(SHA-256(join's bytes)) )` as a big-endian u64, modulo 1,000,000, zero-padded to six digits, shown as two groups of three. The desktop shows them with the phone's name and platform, beside Not me and Add.
+6. **The person presses Add.** The desktop asks for the operating system's password or Touch ID first, as showing the account key does. It draws the phone's device id, signs the phone's certificate with the ASK, and encapsulates to `E_P`, which gives `ss2` and `enc2`. It seals, under
+   ```
+   HKDF(ikm = ss1 || ss2, info = "chord phone answer v1" || SHA-256( lp(c) || lp(E_D public) || lp(join's bytes) || lp(reveal seal) || lp(enc2) ))
+   ```
+   with associated data `lp("chord phone answer v1") || lp(account id) || lp(pairing id) || lp(phone's device id) || lp(desktop's device id)`, the account key (16), then `lp(GitHub login) || lp(avatar URL)`, padded as a record's plaintext is. It posts `enc2`, the seal, and the device to create: the certificate, the platform, the Chord version from the join, and the label, the phone's name sealed under the newest epoch key as any device's label is.
+7. **The phone checks and finishes.** It decapsulates `enc2`, derives the key and opens the seal. The account key must derive the ASPK whose hash was revealed, both halves. The certificate must verify against that ASPK and hold the account id revealed and the phone's own DSK and DXK. The phone keeps the account key, the ASPK, its device keys, the device id, the certificate and the poll secret, and then calls finish.
+
+The desktop sends its reveal and its answer once each. When the reply to either is lost it sends the same bytes again, as the phone does its join, and the API answers a repeat of the one it took, byte for byte, as it answered the first.
+
+Not me on the desktop cancels the pairing. Before Add it hands nothing over, so no new account key is suggested. After Add the phone may already have read the answer, and usually has finished, since it polls every two seconds, so the cancel finds no pairing. Either way the phone holds the account key. When the cancel finds no pairing, the desktop reads the device list, and when it shows the device id the desktop drew for the phone, removes that device with a signed removal, as Remove does. Either way it suggests a new account key, as Not me on an answered pairing of a machine does.
+
+**Why a server in the middle cannot pair.** The API carries every message, so it is the one to defend against. It can give each side messages of its own, but the digits then differ, and it cannot steer them. Toward the desktop, it must send its own join before the desktop reveals `r`, and until then it cannot compute the desktop's digits. Toward the phone, it must hand out a commitment before it sees the phone's join, and afterwards it can open only that commitment. Each pairing therefore gives it one guess, right one time in a million. This is why the phone looks up before it posts, and why the desktop takes one join. Digits made from public keys alone would let a server try a million keys until both sides matched.
+
+A scan is stronger still: the phone has the commitment from the desktop's screen, so a server cannot stand in for the desktop toward it at all. The digits are still compared, since the desktop has no such proof of the phone.
+
+A person who presses Add without comparing the digits can hand the account key to a server that stood in for the phone. The digits are the protection, so the desktop shows them beside Add and never adds a phone without that press. On a typed code, a person who ignores digits that differ on the phone can end up in an account the server made up, and nothing of the real account reaches it.
+
+**What the API checks.** Open needs a registered device and a token issued to `chord-desktop`, and counts against the account's phone pairings an hour; an id whose item is still kept is answered `409 pairing_closed`. Join takes exact lengths and a seal of at most 4,096 bytes, and reveal a seal of exactly 200 bytes. Answer checks the device as a registration does (see [Devices](#devices)): the certificate verifies against the ASPK, names this account, and holds a device id with no `DEVICE` item and no `REVOKED` item in force, and the platform is `android` or `ios`. The answer's seal is at most 2,048 bytes. Finish puts the `DEVICE` item, deletes the pairing, raises the devices version and puts a `device` change on the feed, in one transaction conditioned on the pairing still being `answered`, the device id still being free, the account having fewer than its limit of registered devices, the account's generation and newest epoch being those of the answer, and the desktop that answered still being registered. A finish that loses one of these is refused and the phone starts again; one past the device limit is answered `413 quota_exceeded`, as an answer past it is. Finish answers with the `Device`, 201. The device records the desktop that answered as `added_by`, which the device list shows.
+
+**Restarts.** Before Add, both sides hold the pairing in memory only, and quitting either ends it. The device is created at finish and not at Add, so a phone that stops in between leaves no device behind. The phone keeps what it needs before it calls finish, so it can call again after a restart. Finish deletes the pairing, so a second call finds none; the phone then asks for a ticket (see [A phone's tokens](#a-phones-tokens)), which tells it whether the first call made it a device. The desktop learns of the phone from the device list.
+
+**After pairing.** A phone is a device like any other: it reads and writes records, renames itself with `PATCH /v1/devices/me`, and is removed with Remove, signing out everywhere or a reset, as a machine is. Signing out on the phone removes its own device with a signed removal, then deletes its keys. A phone has no sign-in to come back with, so a phone that finds itself removed, by `device_revoked` from the API or from a ticket request, deletes its tokens, its device keys and the account key, says it was removed from the account, and can come back only by being paired again from a desktop. Unlike a machine (see [When a machine finds itself removed](#when-a-machine-finds-itself-removed)), it keeps no key, since it can do nothing with it but hand it to whoever takes the phone. A sign-out everywhere and a reset remove it in the same way. Removing a lost phone suggests a new account key, as for a lost machine. A phone opens other machines through the relay and is never opened itself. Adding one does not let it open this computer: after a phone is added, the desktop offers the switch that lets other devices open it, with its warning, and never turns it on by itself. What a phone app may do beyond that is a limit of the app and of what the API allows its client (see [The API](#the-api)), not of its keys, since it holds the account key as every device does.
 
 ### A lost key
 
@@ -967,7 +1062,7 @@ The authorizer reserves a concurrency of 10 when the deployment reserves concurr
 
 ### Conventions
 
-Every request carries `Authorization: Bearer <access token>` and `Chord-Version: <the app's version>`. Bodies are JSON. Unknown fields are ignored in both directions, and every field added later is optional or has a default, with the one exception named in [Older and newer Chord](#older-and-newer-chord).
+Every request carries `Chord-Version: <the app's version>`, and every one but those of the phone's side of a phone pairing and of `POST /v1/device-tickets` carries `Authorization: Bearer <access token>`. Bodies are JSON. Unknown fields are ignored in both directions, and every field added later is optional or has a default, with the one exception named in [Older and newer Chord](#older-and-newer-chord).
 
 An error is a status and a body:
 
@@ -978,6 +1073,7 @@ An error is a status and a body:
 | Status | `error` | When |
 |---|---|---|
 | 400 | `bad_request` | the request is malformed |
+| 400 | `clock_skew` | with `time`, the API's own: a device ticket was asked for with a time more than two minutes from it |
 | 401 | `unauthorized` | the token is missing or invalid, or the account is gone |
 | 401 | `signed_out` | the account was signed out everywhere after this token's sign-in |
 | 401 | `device_revoked` | this device was removed |
@@ -990,6 +1086,7 @@ An error is a status and a body:
 | 409 | `keys_exist` | |
 | 409 | `schema_newer` | |
 | 409 | `pairing_closed` | the pairing is not in a state the request can move it from, or has expired |
+| 409 | `time_reused` | a device ticket was asked for with a time not later than the last one the API took from the device |
 | 409 | `devices_changed` | the set of devices or the keys changed since the request's devices version |
 | 410 | `cursor_expired` | the feed position is older than the feed keeps |
 | 413 | `too_large` | a body, record, segment, asset or field is over its limit |
@@ -1014,7 +1111,16 @@ The body of each request and response is a type in the wire crate, named after t
 | `POST /v1/account/reset` | | 204 | no |
 | `DELETE /v1/account` | | 204 | yes |
 
-`POST /v1/account/reset`, `DELETE /v1/account` and `PUT /v1/account/keys` refuse a token whose `client_id` is `chord-remote` with `403 client_not_allowed`. The last is there because making the keys registers a device, which would let a token from an approval someone tricked a person into outlive its hour on an account that has no keys yet.
+The API keeps a list of clients and what each is refused, with `403 client_not_allowed`:
+
+| Client | Refused |
+|---|---|
+| `chord-remote` | `POST /v1/account/reset`, `DELETE /v1/account`, `PUT /v1/account/keys` |
+| `chord-phone` | `POST /v1/account/reset`, `DELETE /v1/account`, `PUT /v1/account/keys`, `POST /v1/account/keys/rotate`, `POST /v1/devices`, `POST /v1/phone-pairings` |
+
+`POST /v1/phone-pairings` is also refused to `chord-remote`: only `chord-desktop` adds a phone. A phone that held the account key could otherwise play both sides of a pairing, adding a second device of its own without the Touch ID or password that Add asks for, which would outlive its own removal. A machine without a screen has no one to compare the digits at it. Every other call of the desktop's side is made by the device that opened the pairing, so these are refused it too. `POST /v1/devices` and `PUT /v1/account/keys` refuse the platforms `android` and `ios` with `400 bad_request` from any client, so a phone is a device only through a phone pairing, and only a phone gets device tickets.
+
+For `chord-remote`, `PUT /v1/account/keys` is there because making the keys registers a device, which would let a token from an approval someone tricked a person into outlive its hour on an account that has no keys yet. A phone joins only through a desktop, and never resets, deletes or replaces the keys of the account, so none of these is needed by it.
 
 **Keys**
 
@@ -1083,6 +1189,23 @@ Every field is present in every state apart from `authorizer`.
 | `POST /v1/pairings/<id>/decline` | `DeclinePairing`, optional | `Pairing` | yes |
 | `POST /v1/pairings/<id>/finish` | `FinishPairing` | `Pairing` | no, but only the device that started it |
 
+**Phone pairings and device tickets**
+
+The calls are those of [A phone](#a-phone) and [A phone's tokens](#a-phones-tokens). The routes marked no token are outside API Gateway's token check.
+
+| Request | Body | Answer | Caller |
+|---|---|---|---|
+| `POST /v1/phone-pairings` | `OpenPhonePairing` | `PhonePairing`, 201 | a registered device |
+| `GET /v1/phone-pairings/<id>` | | `PhonePairing`, with the join once there is one | the device that opened it |
+| `POST /v1/phone-pairings/<id>/reveal` | `RevealPhonePairing` | `PhonePairing` | the device that opened it |
+| `POST /v1/phone-pairings/<id>/answer` | `AnswerPhonePairing` | `PhonePairing` | the device that opened it |
+| `POST /v1/phone-pairings/<id>/cancel` | | `PhonePairing` | the device that opened it |
+| `GET /v1/phone-pairings/<id>/offer` | | `PhonePairingOffer` | no token |
+| `POST /v1/phone-pairings/<id>/join` | `JoinPhonePairing` | 204 | no token |
+| `POST /v1/phone-pairings/<id>/poll` | `PhonePairingSecret` | `PhonePairingStatus` | no token |
+| `POST /v1/phone-pairings/<id>/finish` | `PhonePairingSecret` | `Device`, 201 | no token |
+| `POST /v1/device-tickets` | `RequestDeviceTicket` | `DeviceTicket` | no token |
+
 **Transcripts and assets**
 
 | Request | Body | Answer |
@@ -1122,6 +1245,7 @@ Chord reads the feed at launch, when its window gains focus (at most every five 
 - `Chord-Version` lets the API refuse a Chord too old to be safe with `426 upgrade_required`. The minimum is configuration, not code. Versions are ordered as Semantic Versioning orders precedence, so a pre-release such as `1.0.0-beta.15` is below `1.0.0-beta.16`, and both are below `1.0.0`.
 - Wire 0.2.1 adds the sealed tombstone of [Deleting](#deleting): `deleted` on `PutRecord`, and a body on a deleted `Record`. A Chord built with 0.2.0 reads a deleted record with a tombstone as one without, and removes its copy for any deletion. It deletes without a tombstone, so a Chord built with 0.2.1 keeps its copy of what such a deletion removes. An API that does not know `deleted` would store the tombstone as the record's content, which no machine opens, so the API that takes tombstones is deployed before any Chord sends one. The minimum Chord version is `1.0.0-beta.20`, the first Chord release built with 0.2.1, so a Chord built with 0.2.0 is refused with `426 upgrade_required`, and there is no deletion without a tombstone.
 - Wire 0.3.0 adds the relay and signed removals: `RelayConfig`, the relay's topics, frame header, kinds, record types and reasons, the removal statement, `RemoveDevice`, `DeclinePairing`, `SignOutEverywhere`, `RemovalPage`, and the removal head in `DeviceList`. Every addition is optional or a new type, so the minimum Chord version does not move. A Chord built with an older wire crate syncs as before, does not use the relay, and removes devices without a statement.
+- Wire 0.4.0 adds phones: the platforms `android` and `ios`, the phone pairing's and the device ticket's requests and answers, the errors `clock_skew` and `time_reused`, the error body's `time`, and a device's `added_by`. Every addition is a new type, a new value of an enum that reads an unknown value as unknown, or optional, so the minimum Chord version does not move. A Chord built with an older wire crate shows a phone's platform as unknown, and cannot add a phone.
 - A Chord ignores kinds it does not know and never deletes them. A feed change of a type it does not know is skipped.
 - Schemas are described in [Schemas](#schemas).
 
@@ -1142,6 +1266,7 @@ Per account:
 | record writes and deletes, transcript removals and asset deletes | 1,200 an hour |
 | segments and assets begun | 240 an hour |
 | pairings started | 5 an hour |
+| phone pairings opened | 10 an hour |
 | rotations of the account key | 5 an hour |
 | resets | 2 an hour |
 | account deletions, per GitHub user | 2 an hour |
@@ -1151,9 +1276,9 @@ The records limit is set where notes and the session list never meet it. Each se
 
 The API counts writes, uploads begun, pairings, rotations and resets in hourly counters on the account and answers `429 rate_limited` past them. Account deletions are counted under the `GITHUB#<hash>` partition instead, since each deletion lets the next sign-in create a new account, and a count on the account would go with it. The counters of records, bytes and assets say what the account holds now; what a reset left is counted nowhere until the sweep removes it, and the limit on resets bounds how much of it there can be.
 
-Some fields have limits of their own, in bytes: a device's label 1,024, a Chord version 64, and a SPAKE2 message 64. Every key, signature, X-Wing ciphertext and sealed account key has its exact length and no other: an Ed25519 key 32 and signature 64, an ML-DSA-65 key 1,952 and signature 3,309, an X-Wing public key 1,216 and ciphertext 1,120, the account key sealed in a pairing 56, and the ciphertext of an account key sealed in a rotation 32. A certificate is about 8.8 KiB in JSON, a rotation statement about 7.2 KiB and a removal statement about 4.6 KiB, so a rotation that keeps 24 devices is about 260 KiB and a sign-out everywhere with 24 statements about 110 KiB, within the limit on a request body. The listing of every statement, `GET /v1/account/keys` without `after_epoch`, grows by one statement with each rotation, and the limit on rotations holds that growth to about 860 KiB a day. Only the account's own devices rotate, so a listing too large for a response, about 820 statements, harms only that account, and a reset, which removes its statements, clears it. The limit on registered devices can be set no higher than 24, because a sign-out everywhere with a statement for each device removes them all in one transaction, and a DynamoDB transaction holds 100 items.
+Some fields have limits of their own, in bytes: a device's label 1,024, a Chord version 64, a SPAKE2 message 64, a phone's sealed join 4,096, the sealed answer to a phone 2,048, and the sealed reveal exactly 200. A request to a route that takes no token is at most 16 KiB. Every key, signature, X-Wing ciphertext and sealed account key has its exact length and no other: an Ed25519 key 32 and signature 64, an ML-DSA-65 key 1,952 and signature 3,309, an X-Wing public key 1,216 and ciphertext 1,120, the account key sealed in a pairing 56, and the ciphertext of an account key sealed in a rotation 32. A certificate is about 8.8 KiB in JSON, a rotation statement about 7.2 KiB and a removal statement about 4.6 KiB, so a rotation that keeps 24 devices is about 260 KiB and a sign-out everywhere with 24 statements about 110 KiB, within the limit on a request body. The listing of every statement, `GET /v1/account/keys` without `after_epoch`, grows by one statement with each rotation, and the limit on rotations holds that growth to about 860 KiB a day. Only the account's own devices rotate, so a listing too large for a response, about 820 statements, harms only that account, and a reset, which removes its statements, clears it. The limit on registered devices can be set no higher than 24, because a sign-out everywhere with a statement for each device removes them all in one transaction, and a DynamoDB transaction holds 100 items.
 
-In front of that are three coarser bounds. CloudFront's web ACL limits each IP address to 100 requests in five minutes on `/connect/*` and `/auth/*`, of which 10 on `/connect/device` and `/connect/verify` together, and 1,500 on `/v1/*`, matching each path URL-decoded, normalized and in any case, since the issuer matches its paths in any case. Each HTTP API throttles its stage to a burst of 2,000 and 1,000 requests a second; that throttle is one bucket for every caller, so it is set well above ordinary traffic and is there to bound cost, not to be fair. When the deployment reserves concurrency, each function has a reserved concurrency, which is the ceiling on what a flood can cost. When it does not, the functions share the account's concurrency limit, so a flood on one can use it up and throttle the others; the web ACL, the stage throttle and that limit are then the bounds. The reservation is to be switched on once the account's limit allows it.
+In front of that are three coarser bounds. CloudFront's web ACL limits each IP address to 100 requests in five minutes on `/connect/*` and `/auth/*`, of which 10 on `/connect/device` and `/connect/verify` together, and 1,500 on `/v1/*`, of which 600 on the routes that take no token, the phone's side of a phone pairing and `/v1/device-tickets`, matching each path URL-decoded, normalized and in any case, since the issuer matches its paths in any case. Each HTTP API throttles its stage to a burst of 2,000 and 1,000 requests a second; that throttle is one bucket for every caller, so it is set well above ordinary traffic and is there to bound cost, not to be fair. When the deployment reserves concurrency, each function has a reserved concurrency, which is the ceiling on what a flood can cost. When it does not, the functions share the account's concurrency limit, so a flood on one can use it up and throttle the others; the web ACL, the stage throttle and that limit are then the bounds. The reservation is to be switched on once the account's limit allows it.
 
 ## Storage
 
@@ -1174,6 +1299,8 @@ The API and the issuer share one DynamoDB table with a string partition key `pk`
 | `ACCOUNT#<id>` | `HIST#<kind>#<record>#<version>` | a replaced version with its schema and writer, why, when | after 30 days |
 | `ACCOUNT#<id>` | `FEED#<n>` | the change | after 90 days |
 | `ACCOUNT#<id>` | `PAIRING#<pairing>` | the joiner's device id, platform, Chord version, SPAKE2 messages, the joiner's X-Wing public key as `xwing`, once answered the encapsulation `enc` and the sealed key `sealed`, the answering device, state, created. Its id can start a pairing again once this item's time has passed | a day after it closes |
+| `PHONEPAIRING#<pairing>` | `PHONEPAIRING` | a phone pairing: the account id, the device that opened it, the account's generation, the commitment, `E_D`'s public key, the state, created, and once there they are the join with the time it came, the reveal, and the answer with the device to create, the newest epoch and the time it came. Its id can be opened again once this item's time has passed | an hour after its `expires` |
+| `TICKET#<hash>` | `TICKET` | a device ticket under the base64url SHA-256 of the ticket: the account id, the device id, when it was drawn and when it expires; written by the API, read and deleted by the issuer | 60 seconds after it was drawn |
 | `ACCOUNT#<id>` | `TRANSCRIPT#<session>` | the life, the first and last committed segment, bytes, last upload, removed at, a revision, an open base's start and bytes, and while it is not removed `sweep_pk = HELD#<account id>#<generation>` and `sweep_due` its last upload | |
 | `ACCOUNT#<id>` | `TRIM#<session>` | segments of the transcript's earlier lives or below its first are left to remove: `sweep_pk = SWEEP` and `sweep_due` | |
 | `ACCOUNT#<id>` | `SEG#<session>#<life>#<n>` | size, SHA-256, epoch, base, more, state, upload id, the object's key, `begun`, when its last URL was issued, committed | |
@@ -1229,7 +1356,7 @@ The four items both functions read are fixed attribute by attribute, since each 
 | `sweep_pk` | S | `SWEEP` | the issuer, once |
 | `sweep_due` | N | when the sweep next visits | the issuer at creation, then the API |
 
-`DEVICE#<device>`. Only the API writes it. The issuer reads that it is there when it refreshes a token issued to `chord-remote` whose sign-in is more than an hour old, and the relay's authorizer at every connect and refresh.
+`DEVICE#<device>`. Only the API writes it, at a registration, at the first machine's keys and at a phone pairing's finish. The issuer reads that it is there when it refreshes a token issued to `chord-remote` whose sign-in is more than an hour old, and the relay's authorizer at every connect and refresh.
 
 | Attribute | Type | Holds |
 |---|---|---|
@@ -1242,9 +1369,11 @@ The four items both functions read are fixed attribute by attribute, since each 
 | `platform`, `chord_version` | S | |
 | `label` | B | the label's envelope |
 | `registered`, `last_seen` | N | |
+| `added_by` | B | for a phone, the device id of the desktop that added it |
+| `ticket_time` | N | the time of the last device ticket request the API took from the device, absent until the first |
 | `sealed` | M | after a rotation that kept the device: `epoch` N, and `enc` B and `key` B, the HPKE encapsulated key (1,120 bytes) and the account key sealed with it (32 bytes) |
 
-`REVOKED#<device>`. Only the API writes it, when a device is removed, when a pairing is declined, for every device at a sign-out everywhere, and at a reset for every device but the one that resets, which goes on as the first machine. The API reads it on every request, the issuer when a refresh token is redeemed and when a sign-in carries a device hint, and the relay's authorizer at every connect and refresh.
+`REVOKED#<device>`. Only the API writes it, when a device is removed, when a pairing is declined, for every device at a sign-out everywhere, and at a reset for every device but the one that resets, which goes on as the first machine. The API reads it on every request, a device ticket request among them, the issuer when a refresh token or a device ticket is redeemed and when a sign-in carries a device hint, and the relay's authorizer at every connect and refresh.
 
 | Attribute | Type | Holds |
 |---|---|---|
@@ -1253,7 +1382,7 @@ The four items both functions read are fixed attribute by attribute, since each 
 
 An account is created by the issuer in one `TransactWriteItems`: a put of `LINK` on the condition `attribute_not_exists(pk)`, and a put of `META` with `created`, `github_hash`, every number the API writes at 0 but `removals`, which reads as 0 while absent, `schemas` and `settings` empty, `sweep_pk = SWEEP` and `sweep_due` a day after creation. The terms are written after it, in the update above. When the condition fails, another sign-in for the same GitHub account got there first; the issuer reads `LINK` and uses that account. The link and the account therefore exist together or not at all, and one GitHub account never gets two.
 
-DynamoDB removes an expired item some time after its `ttl`, up to a few days. Nothing relies on the removal: every read of a `REVOKED`, `PAIRING`, `HIST` or `RATE` item ignores one whose `ttl` has passed, and a `REVOKED` item read late only refuses a token that has expired anyway.
+DynamoDB removes an expired item some time after its `ttl`, up to a few days. Nothing relies on the removal: every read of a `REVOKED`, `PAIRING`, `PHONEPAIRING`, `TICKET`, `HIST` or `RATE` item ignores one whose `ttl` has passed, and a `REVOKED` item read late only refuses a token that has expired anyway.
 
 A write of a record is one transaction: the `META` feed position moves from `n` to `n + 1` on the condition that it is `n`; the record is put on the condition that its version is the one the write names; the usage counters are changed by the difference; the feed item `n + 1` is put; and the replaced version is copied to a `HIST` item. A transaction that fails on the feed position is retried. Every transaction that only a registered device may make also checks that the caller's `DEVICE` item is still there, so a device removed while its request was under way writes nothing. A registration, which the device makes before it has a `DEVICE` item, checks instead that the device has no `REVOKED` item in force and that the sign-in is not older than `signed_out_at`, so a removal, a declined pairing or a sign-out everywhere that commits while the registration is under way wins over it.
 
@@ -1302,6 +1431,8 @@ The issuer is published with Native AOT for `provided.al2023`, for its start tim
 
 What the relay relies on IoT Core for was shown against a test deployment in eu-north-1 on 2026-12-12: a device cannot publish to, subscribe to or receive from another account's topics, publish as another device, or connect with another device's client id; a refresh hands the authorizer the token given at the connect, and a refusal at a refresh closes the connection at once; `DeleteConnection` closes a connection within a second; a second connect with the same client id closes the first and works; and frames arrived out of order but none was lost or repeated over 4,800 frames at QoS 0.
 
+The API's HTTP API checks the token on every route but those of the phone's side of a phone pairing and `POST /v1/device-tickets`, which reach the function without it. The function refuses a token on none of those and needs none, and holds them to their own body limit. The issuer's role may get and delete `TICKET` items in the account table, as it may the `POLL` items, and the issuer registers `chord-phone` when it starts, as it does the other clients.
+
 In the same way, the first thing proved in the API is the presigned PUT: that S3 refuses an upload whose length or SHA-256 differs from what was signed, and accepts one that matches.
 
 CloudFront sends a secret header to both HTTP APIs, and the functions behind them refuse a request without it. This keeps a request that did not come through CloudFront from being served. It does not keep it from arriving: each HTTP API also answers at its own `execute-api` address, which the web ACL does not cover, and on `/v1/*` the JWT authorizer runs before the function sees the header. A caller who finds that address skips the web ACL's per-address limits and is bounded by the stage throttle and, when reserved concurrency is on, the function's reserved concurrency alone; with it off, the account's concurrency limit stands in for it. Turning the default endpoint off needs a custom domain on the API, which is as public as the address it replaces. See the open questions.
@@ -1316,7 +1447,7 @@ Nothing is deployed from a laptop. The Deploy workflow builds the API and the is
 
 ### The server
 
-Whoever runs the server, or reaches its AWS account, sees: account ids, the GitHub hash and the key that makes it, so they can tell whether a given GitHub account has an account; when each device registered and was last seen, with its platform and Chord version; the kinds, ids, versions, sizes and write times of records; the size, segment count and upload times of each session's transcript; pairing times; the removal log, which names which device removed which and when; through the relay, which devices are connected and when, which of them let themselves be opened and which versions each speaks, which device sends frames to which, whether a session is of Chord's protocol or a check, and the size and time of every frame; and the IP addresses of requests and relay connections as they pass, which no table or log keeps. Frame sizes and times show the rhythm of use, and in a terminal the rhythm of typing, since a keystroke goes at once; batching blurs streamed output and not keystrokes. Anyone on the network between a device and the relay sees the same sizes and times, since TLS does not hide them.
+Whoever runs the server, or reaches its AWS account, sees: account ids, the GitHub hash and the key that makes it, so they can tell whether a given GitHub account has an account; when each device registered and was last seen, with its platform and Chord version; the kinds, ids, versions, sizes and write times of records; the size, segment count and upload times of each session's transcript; pairing times, phone pairings included, with the phone's platform and Chord version from the answer on; the removal log, which names which device removed which and when; through the relay, which devices are connected and when, which of them let themselves be opened and which versions each speaks, which device sends frames to which, whether a session is of Chord's protocol or a check, and the size and time of every frame; and the IP addresses of requests and relay connections as they pass, which no table or log keeps. Frame sizes and times show the rhythm of use, and in a terminal the rhythm of typing, since a keystroke goes at once; batching blurs streamed output and not keystrokes. Anyone on the network between a device and the relay sees the same sizes and times, since TLS does not hide them.
 
 A compressed frame's size also says how well its records compressed. Someone who sees sizes and can put text of their choosing into the same frame as a secret, such as lines in a log a terminal prints beside a token, can in principle learn the secret a little at a time from how the size changes over many such frames, as attacks on compression before encryption in TLS did. The exposure is held to frames of more than one unit, the bulk that [Sealing](#sealing) describes, and to records within one frame. See the open questions.
 
@@ -1326,7 +1457,7 @@ Through the relay they can drop, delay, reorder or repeat frames. A repeated fra
 
 The relay's authorizer reads the account table, at keys under `ACCOUNT#`, and writes nothing. A flaw in it could let a connection through that should be refused, which reaches the relay and no frame's content, since opening a session needs a device's DSK and a host's checks.
 
-The issuer's role can read and write every item in an account's partition and the `POLL` items, where what is synced is held only as ciphertext, beside public keys, counters and the metadata above. A flaw in the issuer can therefore destroy or withhold what is synced, but cannot read it.
+The issuer's role can read and write every item in an account's partition and the `POLL` items, and read and delete the `TICKET` items, where what is synced is held only as ciphertext, beside public keys, counters and the metadata above. A flaw in the issuer can therefore destroy or withhold what is synced, but cannot read it.
 
 They can delete or withhold anything. They cannot make a machine remove its copy of a synced thing: a machine removes one only for a tombstone a device sealed, bound to the record's kind, id and version, and later than every time the machine holds for that record, and a deletion the server makes itself, or a record it leaves out of a listing, leaves every copy where it is; see [Deleting](#deleting). They can serve an older version of a record; a machine that has seen a newer one ignores it, and a new machine cannot tell. A tombstone is such a version: served to a machine that has seen nothing written after it, such as one that was offline from before the deletion until after the thing was made again, it removes that machine's copy. A machine that holds anything written after the tombstone does not act on it. They cannot add a device of their own, because a certificate needs the ASK and every machine verifies a certificate itself before it seals a key to it or trusts a key from it. They can go on listing a device the user removed, whose certificate still verifies. A new account key is kept from such a device when the rotating machine made the removal itself, or when the user takes it out of the list shown before the key is sent; see [A new account key](#a-new-account-key).
 
@@ -1366,11 +1497,21 @@ The other way round, a person who approves their own machine's code with a GitHu
 
 If they can open the machine's keychain, or on a machine without one can read the user's files, they have the account key, the device keys and a refresh token, so they can read everything synced and keep reading. Removing the machine from another one stops its tokens at once. Making a new account key then stops the old key from registering a new device and from opening anything written afterwards, as long as the new key is sealed neither to the stolen machine nor to a device the thief registered with the old key. The rotating machine leaves out the devices it removed itself and shows the rest for the user to check; a device the thief registered is in that list, under a label and a time the user does not recognise. Until the rotating machine has rewritten every record, older records are still under epochs the thief can open, but the thief can no longer fetch them without a registered device. If the thief also holds the GitHub session, they can sign in again, but cannot register without the new key. Until the machine is removed, the thief can open every machine of the account that lets itself be opened, and run commands there; the removal closes its relay connection and its sessions within seconds.
 
+A thief who can use Chord on the machine can also add a phone of their own, with no GitHub sign-in: the password or Touch ID that Add asks for is Chord's own check, and someone who opened the keychain may well know the password. That phone is a device of its own and is not removed with the machine. So when a machine is removed, Chord lists the phones whose `added_by` is that machine, and every phone whose `added_by` is no device of the account, since a machine that signs in again has a new device id, and offers to remove them too, and the new account key leaves out every device the person takes out of the list.
+
 Showing the account key on a machine asks for the operating system's password or Touch ID first.
+
+### Someone at an unlocked computer
+
+A phone joins without a GitHub sign-in, so anyone at a computer that is signed in could add their own phone and read the account. Add therefore asks for the operating system's password or Touch ID first, as showing the account key does, and the desktop never adds a phone without that press.
+
+### Someone with a stolen phone
+
+A phone keeps the account key, its device keys and its last access token, in the phone's own protected store, and no refresh token. Someone who can open that store can read everything synced, ask for tickets and open every machine of the account that lets itself be opened, as with a stolen machine. Removing the phone from another device stops its tickets and its access token at once, at the API and on the relay, as [Removal](#removal) describes, and a new account key is suggested as for any lost device. A thief without that store has nothing the server takes.
 
 ### Someone with the account key alone
 
-Without the GitHub account they cannot fetch anything: every request needs a token, and the data endpoints need a registered device. With the GitHub account as well they can register a device and read everything, and open every machine of the account that lets itself be opened, so a person who thinks their key has been seen makes a new one, and looks through the list of machines that will keep it for one they do not know. A host's notice the first time a device opens it is where such a device shows itself first.
+Without the GitHub account they cannot fetch anything: every request needs a token apart from those of a phone pairing and a device ticket, which need a pairing a desktop opened or a device's signing key, and the data endpoints need a registered device. With the GitHub account as well they can register a device and read everything, and open every machine of the account that lets itself be opened, so a person who thinks their key has been seen makes a new one, and looks through the list of machines that will keep it for one they do not know. A host's notice the first time a device opens it is where such a device shows itself first.
 
 ## Open questions
 
