@@ -29,15 +29,23 @@ internal sealed class EdgeStack : Stack
             Rules = new object[]
             {
                 // A machine's sign-in makes four of these: the code, the code typed, the return from GitHub, the answer.
-                RateLimit(settings, "machine", priority: 0, limit: 10, "/connect/device", "/connect/verify"),
-                RateLimit(settings, "sign-in", priority: 1, limit: 100, "/connect/", "/auth/"),
-                RateLimit(settings, "api", priority: 2, limit: 1500, "/v1/"),
+                RateLimit(settings, "machine", priority: 0, limit: 10, StartsWith("/connect/device"), StartsWith("/connect/verify")),
+                RateLimit(settings, "sign-in", priority: 1, limit: 100, StartsWith("/connect/"), StartsWith("/auth/")),
+                // A phone that waits for its desktop polls 150 times in five minutes.
+                RateLimit(settings, "phone", priority: 2, limit: 600, Matches(OpenPaths)),
+                RateLimit(settings, "api", priority: 3, limit: 1500, StartsWith("/v1/")),
             },
         });
         WebAclArn = acl.AttrArn;
 
         Relay.Budget(this, settings);
     }
+
+    /// <summary>
+    /// The sync API's paths that take no token. The id is any text, since one that decodes to more than a segment
+    /// reaches the same route.
+    /// </summary>
+    internal const string OpenPaths = "^/v1/(phone-pairings/.+/(offer|join|poll|finish)|device-tickets)$";
 
     public ICertificate Certificate { get; }
 
@@ -50,11 +58,9 @@ internal sealed class EdgeStack : Stack
         SampledRequestsEnabled = false,
     };
 
-    /// <summary>A limit per IP address in five minutes on the paths that start with one of the prefixes.</summary>
-    private static CfnWebACL.RuleProperty RateLimit(Settings settings, string name, int priority, int limit, params string[] prefixes)
+    /// <summary>A limit per IP address in five minutes on the paths that match one of the statements.</summary>
+    private static CfnWebACL.RuleProperty RateLimit(Settings settings, string name, int priority, int limit, params CfnWebACL.StatementProperty[] matches)
     {
-        var matches = prefixes.Select(StartsWith).ToArray();
-
         return new CfnWebACL.RuleProperty
         {
             Name = name,
@@ -92,13 +98,25 @@ internal sealed class EdgeStack : Stack
             FieldToMatch = new CfnWebACL.FieldToMatchProperty { UriPath = new Dictionary<string, object>() },
             PositionalConstraint = "STARTS_WITH",
             SearchString = prefix,
-            TextTransformations = new object[]
-            {
-                new CfnWebACL.TextTransformationProperty { Priority = 0, Type = "URL_DECODE" },
-                new CfnWebACL.TextTransformationProperty { Priority = 1, Type = "NORMALIZE_PATH" },
-                // The issuer matches its paths in any case, so the limits do too.
-                new CfnWebACL.TextTransformationProperty { Priority = 2, Type = "LOWERCASE" },
-            },
+            TextTransformations = Transformations(),
         },
+    };
+
+    private static CfnWebACL.StatementProperty Matches(string expression) => new()
+    {
+        RegexMatchStatement = new CfnWebACL.RegexMatchStatementProperty
+        {
+            FieldToMatch = new CfnWebACL.FieldToMatchProperty { UriPath = new Dictionary<string, object>() },
+            RegexString = expression,
+            TextTransformations = Transformations(),
+        },
+    };
+
+    private static object[] Transformations() => new object[]
+    {
+        new CfnWebACL.TextTransformationProperty { Priority = 0, Type = "URL_DECODE" },
+        new CfnWebACL.TextTransformationProperty { Priority = 1, Type = "NORMALIZE_PATH" },
+        // The issuer matches its paths in any case, so the limits do too.
+        new CfnWebACL.TextTransformationProperty { Priority = 2, Type = "LOWERCASE" },
     };
 }
