@@ -21,17 +21,20 @@ use chord_account_api::relay::Connections;
 use chord_account_api::storage::{Memory, Object};
 use chord_account_api::{App, Budget, Clock, Config, Keys, Relay, Storage, handle, signing, sweep};
 use chord_account_wire::{
-    AccountKeys, AccountSettings, AnswerPairing, Asset, AssetList, BeginAsset, BeginSegment, Bytes,
-    Change, Changes, CommitResult, CreateKeys, DeclinePairing, DeviceCertificate, DeviceList,
-    Download, ErrorBody, ErrorCode, EvictResult, EvictTranscripts, FinishPairing, Fixed,
-    HistoryList, HistoryReason, Id, Keyring, Pairing, PairingList, PairingOutcome, PairingState,
-    Platform, PutRecord, Record, RecordPage, RegisterDevice, RelayConfig, RelayState, RemovalHead,
-    RemovalPage, RemovalStatement, RemoveDevice, RotateKeys, SealedAccountKey, SealedKeyFor,
-    SignOutEverywhere, StartPairing, Transcript, TranscriptPage, UpdateDevice, Upload, Usage,
-    WriteResult,
+    AccountKeys, AccountSettings, AnswerPairing, AnswerPhonePairing, Asset, AssetList, BeginAsset,
+    BeginSegment, Bytes, Change, Changes, CommitResult, CreateKeys, DeclinePairing,
+    DeviceCertificate, DeviceList, DeviceTicket, Download, ErrorBody, ErrorCode, EvictResult,
+    EvictTranscripts, FinishPairing, Fixed, HistoryList, HistoryReason, HybridSignature, Id,
+    JoinPhonePairing, Keyring, OpenPhonePairing, Pairing, PairingList, PairingOutcome,
+    PairingState, PhonePairing, PhonePairingOffer, PhonePairingSecret, PhonePairingState,
+    PhonePairingStatus, Platform, PutRecord, Record, RecordPage, RegisterDevice, RelayConfig,
+    RelayState, RemovalHead, RemovalPage, RemovalStatement, RemoveDevice, RequestDeviceTicket,
+    RevealPhonePairing, RotateKeys, SealedAccountKey, SealedKeyFor, Sha256, SignOutEverywhere,
+    StartPairing, Transcript, TranscriptPage, UpdateDevice, Upload, Usage, WriteResult,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use support::HybridKey;
 
 const NOW: u64 = 1_800_000_000;
@@ -100,10 +103,31 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
     let config = Config::from_lookup(|name| env.get(name).cloned()).expect("the config reads");
 
     let id = Id::from([0xA0; 16]);
-    // The `META` item as the issuer writes it when it creates an account.
+    put_meta(&db, &table, id).await;
+
+    let bucket = Memory::default();
+    let relay = Connections::default();
+    Some(Account {
+        app: App {
+            db,
+            storage: Storage::Memory(bucket.clone()),
+            relay: Relay::Memory(relay.clone()),
+            keys: Keys::fixed(include_str!("vectors/relay/jwks.json")),
+            config,
+            clock: Clock::fixed(NOW),
+        },
+        bucket,
+        relay,
+        id,
+        aspk: HybridKey::from_seeds([7; 32], [0x17; 32]),
+    })
+}
+
+/// Writes the `META` item as the issuer writes it when it creates an account.
+async fn put_meta(db: &aws_sdk_dynamodb::Client, table: &str, id: Id) {
     let number = |value: u64| AttributeValue::N(value.to_string());
     db.put_item()
-        .table_name(&table)
+        .table_name(table)
         .item("pk", AttributeValue::S(format!("ACCOUNT#{id}")))
         .item("sk", AttributeValue::S("META".into()))
         .item("created", number(NOW - 3600))
@@ -125,23 +149,6 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
         .send()
         .await
         .expect("the META item is written");
-
-    let bucket = Memory::default();
-    let relay = Connections::default();
-    Some(Account {
-        app: App {
-            db,
-            storage: Storage::Memory(bucket.clone()),
-            relay: Relay::Memory(relay.clone()),
-            keys: Keys::fixed(include_str!("vectors/relay/jwks.json")),
-            config,
-            clock: Clock::fixed(NOW),
-        },
-        bucket,
-        relay,
-        id,
-        aspk: HybridKey::from_seeds([7; 32], [0x17; 32]),
-    })
 }
 
 async fn create_table(db: &aws_sdk_dynamodb::Client, table: &str) {
@@ -215,6 +222,7 @@ impl Account {
                     "sub": self.id.to_string(),
                     "did": device.to_string(),
                     "auth_time": NOW.to_string(),
+                    "client_id": "chord-desktop",
                 }}},
             },
             "body": body.map(|body| body.to_string()),
@@ -3946,7 +3954,8 @@ async fn deletions_limited_per_github_user() {
 
 /// Runs a step once, as the first transaction with a condition check is
 /// about to be sent: in the sweep, between its reads of a due upload and the
-/// transaction that deletes what the upload was begun for.
+/// transaction that deletes what the upload was begun for, and in a phone
+/// pairing's cancel, between its read of the pairing and its write.
 struct Between(Mutex<Option<Box<dyn FnOnce() + Send>>>);
 
 impl std::fmt::Debug for Between {
@@ -3981,6 +3990,33 @@ impl Intercept for Between {
     }
 }
 
+impl Account {
+    /// The app with the request of `event` made between its reads and its
+    /// first transaction with a condition check, and the status that request
+    /// is answered with. It needs a runtime of several threads.
+    fn with_between(&self, event: Value) -> (App, Arc<AtomicU16>) {
+        let status = Arc::new(AtomicU16::new(0));
+        let request = {
+            let app = self.app.clone();
+            let status = status.clone();
+            move || {
+                let response = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(handle(&app, event))
+                });
+                let code = response["statusCode"].as_u64().expect("a status");
+                status.store(code as u16, Ordering::SeqCst);
+            }
+        };
+        let between = Between(Mutex::new(Some(Box::new(request))));
+        let db = self.app.db.config().to_builder().interceptor(between);
+        let app = App {
+            db: aws_sdk_dynamodb::Client::from_conf(db.build()),
+            ..self.app.clone()
+        };
+        (app, status)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_between_the_sweeps_read_and_its_transaction() {
     let Some(account) = account(&[]).await else {
@@ -3998,37 +4034,13 @@ async fn a_commit_between_the_sweeps_read_and_its_transaction() {
 
     // The sweep reads the upload as due and its segment as begun, and the
     // commit lands before the sweep's transaction, which it cancels.
-    let status = Arc::new(AtomicU16::new(0));
-    let commit = {
-        let app = account.app.clone();
-        let event = account.event(
-            a,
-            "POST",
-            &format!("/v1/transcripts/{session}/segments/1/commit"),
-            None,
-        );
-        let status = status.clone();
-        move || {
-            let response = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(handle(&app, event))
-            });
-            let code = response["statusCode"].as_u64().expect("a status");
-            status.store(code as u16, Ordering::SeqCst);
-        }
-    };
-    let between = Between(Mutex::new(Some(Box::new(commit))));
-    let sweeper = App {
-        db: aws_sdk_dynamodb::Client::from_conf(
-            account
-                .app
-                .db
-                .config()
-                .to_builder()
-                .interceptor(between)
-                .build(),
-        ),
-        ..account.app.clone()
-    };
+    let commit = account.event(
+        a,
+        "POST",
+        &format!("/v1/transcripts/{session}/segments/1/commit"),
+        None,
+    );
+    let (sweeper, status) = account.with_between(commit);
     let swept = sweep(&sweeper, Budget::default()).await;
     assert_eq!(status.load(Ordering::SeqCst), 200);
     assert_eq!(
@@ -4707,4 +4719,1497 @@ async fn a_registration_a_declined_pairing_overtakes() {
     }
     let devices: DeviceList = account.get(a, "/v1/devices").await.ok(200);
     assert_eq!(devices.devices.len(), 1);
+}
+
+/// The phone's poll secret in the phone pairing tests.
+const POLL_SECRET: [u8; 32] = [0x77; 32];
+
+fn sha256(bytes: &[u8]) -> Sha256 {
+    let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+    Fixed::from(digest)
+}
+
+fn phone_join(secret: [u8; 32]) -> JoinPhonePairing {
+    JoinPhonePairing {
+        xwing: Fixed::from([21; 1216]),
+        enc: Fixed::from([22; 1120]),
+        poll_hash: sha256(&secret),
+        sealed: Bytes::from(vec![23; 3_500]),
+    }
+}
+
+fn phone_reveal() -> RevealPhonePairing {
+    RevealPhonePairing {
+        sealed: Bytes::from(vec![24; 200]),
+    }
+}
+
+impl Account {
+    /// The event of a request on a route that takes no token, which API
+    /// Gateway passes without claims.
+    fn tokenless_event(&self, method: &str, path: &str, body: Option<Value>) -> Value {
+        let mut event = self.event(device(0), method, path, body);
+        event["requestContext"]
+            .as_object_mut()
+            .unwrap()
+            .remove("authorizer");
+        event
+    }
+
+    async fn tokenless(&self, method: &str, path: &str, body: impl serde::Serialize) -> Answer {
+        let body = serde_json::to_value(body).unwrap();
+        let body = (!body.is_null()).then_some(body);
+        self.answer(self.tokenless_event(method, path, body)).await
+    }
+
+    async fn open_phone(&self, desktop: Id, pairing: Id) -> Answer {
+        let open = OpenPhonePairing {
+            pairing_id: pairing,
+            commitment: Fixed::from([25; 32]),
+            xwing: Fixed::from([26; 1216]),
+        };
+        self.send(desktop, "POST", "/v1/phone-pairings", open).await
+    }
+
+    async fn read_phone(&self, desktop: Id, pairing: Id) -> PhonePairing {
+        self.get(desktop, &format!("/v1/phone-pairings/{pairing}"))
+            .await
+            .ok(200)
+    }
+
+    async fn offer_phone(&self, pairing: Id) -> Answer {
+        self.tokenless("GET", &format!("/v1/phone-pairings/{pairing}/offer"), ())
+            .await
+    }
+
+    async fn join_phone(&self, pairing: Id, join: &JoinPhonePairing) -> Answer {
+        self.tokenless("POST", &format!("/v1/phone-pairings/{pairing}/join"), join)
+            .await
+    }
+
+    async fn reveal_phone(&self, desktop: Id, pairing: Id, reveal: &RevealPhonePairing) -> Answer {
+        self.send(
+            desktop,
+            "POST",
+            &format!("/v1/phone-pairings/{pairing}/reveal"),
+            reveal,
+        )
+        .await
+    }
+
+    fn phone_answer(&self, phone: Id) -> AnswerPhonePairing {
+        AnswerPhonePairing {
+            enc: Fixed::from([27; 1120]),
+            sealed: Bytes::from(vec![28; 300]),
+            device: RegisterDevice {
+                platform: Platform::Android,
+                ..self.registration(phone)
+            },
+        }
+    }
+
+    async fn answer_phone(&self, desktop: Id, pairing: Id, answer: &AnswerPhonePairing) -> Answer {
+        self.send(
+            desktop,
+            "POST",
+            &format!("/v1/phone-pairings/{pairing}/answer"),
+            answer,
+        )
+        .await
+    }
+
+    async fn cancel_phone(&self, desktop: Id, pairing: Id) -> Answer {
+        self.call(
+            desktop,
+            "POST",
+            &format!("/v1/phone-pairings/{pairing}/cancel"),
+            None,
+        )
+        .await
+    }
+
+    async fn poll_phone(&self, pairing: Id, secret: [u8; 32]) -> Answer {
+        let body = PhonePairingSecret {
+            poll_secret: Fixed::from(secret),
+        };
+        self.tokenless("POST", &format!("/v1/phone-pairings/{pairing}/poll"), body)
+            .await
+    }
+
+    async fn finish_phone(&self, pairing: Id, secret: [u8; 32]) -> Answer {
+        let body = PhonePairingSecret {
+            poll_secret: Fixed::from(secret),
+        };
+        self.tokenless(
+            "POST",
+            &format!("/v1/phone-pairings/{pairing}/finish"),
+            body,
+        )
+        .await
+    }
+
+    /// A pairing the phone has joined and the desktop revealed.
+    async fn revealed_phone(&self, desktop: Id, pairing: Id) {
+        self.open_phone(desktop, pairing)
+            .await
+            .ok::<PhonePairing>(201);
+        self.join_phone(pairing, &phone_join(POLL_SECRET))
+            .await
+            .ok::<Value>(204);
+        self.reveal_phone(desktop, pairing, &phone_reveal())
+            .await
+            .ok::<PhonePairing>(200);
+    }
+
+    async fn answered_phone(&self, desktop: Id, pairing: Id, phone: Id) {
+        self.revealed_phone(desktop, pairing).await;
+        self.answer_phone(desktop, pairing, &self.phone_answer(phone))
+            .await
+            .ok::<PhonePairing>(200);
+    }
+
+    async fn pair_phone(&self, desktop: Id, pairing: Id, phone: Id) {
+        self.answered_phone(desktop, pairing, phone).await;
+        self.finish_phone(pairing, POLL_SECRET)
+            .await
+            .ok::<chord_account_wire::Device>(201);
+    }
+
+    /// The item of a phone pairing as the table holds it.
+    async fn phone_item(&self, pairing: Id) -> Option<HashMap<String, AttributeValue>> {
+        self.item(&format!("PHONEPAIRING#{pairing}"), "PHONEPAIRING")
+            .await
+    }
+
+    /// Sets one attribute of an item of the account to a number.
+    async fn set_number(&self, sk: &str, name: &str, value: u64) {
+        self.app
+            .db
+            .update_item()
+            .table_name(&self.app.config.table)
+            .key("pk", AttributeValue::S(self.pk()))
+            .key("sk", AttributeValue::S(sk.to_owned()))
+            .update_expression("SET #name = :value")
+            .expression_attribute_names("#name", name)
+            .expression_attribute_values(":value", AttributeValue::N(value.to_string()))
+            .send()
+            .await
+            .expect("the item is updated");
+    }
+
+    fn ticket_request(&self, phone: Id, time: u64) -> RequestDeviceTicket {
+        let mut request = RequestDeviceTicket {
+            account_id: self.id,
+            device_id: phone,
+            time,
+            signature: HybridSignature {
+                ed25519: Fixed::from([0; 64]),
+                ml_dsa_65: Fixed::from([0; 3309]),
+            },
+        };
+        request.signature = dsk(phone).sign(&request.signing_bytes(), [9; 32]);
+        request
+    }
+
+    async fn ticket(&self, request: &RequestDeviceTicket) -> Answer {
+        self.tokenless("POST", "/v1/device-tickets", request).await
+    }
+}
+
+#[tokio::test]
+async fn a_phone_pairing_from_open_to_finish() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, phone, pairing) = (device(1), device(2), device(60));
+    account.first_machine(a).await;
+    let feed = number(&account.item(&account.pk(), "META").await.unwrap(), "feed");
+
+    let opened: PhonePairing = account.open_phone(a, pairing).await.ok(201);
+    assert_eq!(
+        (opened.id, opened.state, opened.created, opened.expires),
+        (pairing, PhonePairingState::Open, NOW, NOW + 300)
+    );
+    assert_eq!(opened.join, None);
+    let offer: PhonePairingOffer = account.offer_phone(pairing).await.ok(200);
+    assert_eq!(offer.commitment, Fixed::from([25; 32]));
+    assert_eq!(offer.xwing, Fixed::from([26; 1216]));
+    assert_eq!(offer.expires, NOW + 300);
+    // Nobody has joined, so no poll secret reads it.
+    account
+        .poll_phone(pairing, POLL_SECRET)
+        .await
+        .error(404, ErrorCode::NotFound);
+
+    account.app.clock.advance(100);
+    let join = phone_join(POLL_SECRET);
+    account.join_phone(pairing, &join).await.ok::<Value>(204);
+    let joined = account.read_phone(a, pairing).await;
+    assert_eq!(joined.state, PhonePairingState::Joined);
+    assert_eq!(joined.expires, NOW + 400);
+    assert_eq!(joined.join, Some(join));
+    let status: PhonePairingStatus = account.poll_phone(pairing, POLL_SECRET).await.ok(200);
+    assert_eq!(status.state, PhonePairingState::Joined);
+    assert_eq!((status.reveal, status.answer), (None, None));
+
+    account.app.clock.advance(100);
+    let revealed: PhonePairing = account
+        .reveal_phone(a, pairing, &phone_reveal())
+        .await
+        .ok(200);
+    assert_eq!(revealed.state, PhonePairingState::Revealed);
+    assert_eq!(revealed.expires, NOW + 400);
+    let status: PhonePairingStatus = account.poll_phone(pairing, POLL_SECRET).await.ok(200);
+    assert_eq!(status.state, PhonePairingState::Revealed);
+    assert_eq!(status.reveal, Some(phone_reveal().sealed));
+    assert_eq!(status.answer, None);
+
+    account.app.clock.advance(100);
+    let answer = account.phone_answer(phone);
+    let answered: PhonePairing = account.answer_phone(a, pairing, &answer).await.ok(200);
+    assert_eq!(answered.state, PhonePairingState::Answered);
+    assert_eq!(answered.expires, NOW + 900);
+    let status: PhonePairingStatus = account.poll_phone(pairing, POLL_SECRET).await.ok(200);
+    assert_eq!(status.state, PhonePairingState::Answered);
+    assert_eq!(status.reveal, Some(phone_reveal().sealed));
+    let read = status.answer.expect("the answer");
+    assert_eq!(read.enc, answer.enc);
+    assert_eq!(read.sealed, answer.sealed);
+    assert_eq!(read.certificate, answer.device.certificate);
+
+    // Until the finish there is no device and nothing on the feed.
+    assert!(!account.registered(phone).await);
+    let meta = account.item(&account.pk(), "META").await.unwrap();
+    assert_eq!(number(&meta, "feed"), feed);
+    let item = account.phone_item(pairing).await.expect("the pairing");
+    assert_eq!(number(&item, "ttl"), Some(NOW + 900 + 3600));
+
+    account
+        .finish_phone(pairing, [1; 32])
+        .await
+        .error(404, ErrorCode::NotFound);
+    let finished: chord_account_wire::Device =
+        account.finish_phone(pairing, POLL_SECRET).await.ok(201);
+    assert_eq!(finished.id, phone);
+    assert_eq!(finished.platform, Platform::Android);
+    assert_eq!(finished.added_by, Some(a));
+    assert_eq!(finished.certificate, answer.device.certificate);
+    assert_eq!(finished.registered, NOW + 300);
+    assert!(finished.current);
+    let item = account
+        .item(&account.pk(), &format!("DEVICE#{phone}"))
+        .await
+        .unwrap();
+    assert_eq!(
+        item["added_by"].as_b().unwrap().as_ref(),
+        a.as_bytes().as_slice()
+    );
+
+    let list: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+    assert_eq!(list.devices.len(), 2);
+    assert_eq!(list.version, 2);
+    let listed = list.devices.iter().find(|d| d.id == phone).unwrap();
+    assert_eq!(listed.added_by, Some(a));
+    let meta = account.item(&account.pk(), "META").await.unwrap();
+    assert_eq!(number(&meta, "devices"), Some(2));
+    let since = feed.unwrap();
+    let changes: Changes = account
+        .get(a, &format!("/v1/changes?since={since}"))
+        .await
+        .ok(200);
+    assert_eq!(changes.changes.len(), 1);
+    assert!(matches!(&changes.changes[0], Change::Device { .. }));
+
+    // The finish deleted the pairing, so nothing finds it any more.
+    assert!(account.phone_item(pairing).await.is_none());
+    for answer in [
+        account.finish_phone(pairing, POLL_SECRET).await,
+        account.poll_phone(pairing, POLL_SECRET).await,
+        account.offer_phone(pairing).await,
+        account.cancel_phone(a, pairing).await,
+    ] {
+        answer.error(404, ErrorCode::NotFound);
+    }
+
+    // The phone is a device as any other.
+    account
+        .call_as("chord-phone", phone, "GET", "/v1/records?kind=note", None)
+        .await
+        .ok::<RecordPage>(200);
+}
+
+#[tokio::test]
+async fn a_phone_pairing_takes_one_join() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, pairing) = (device(1), device(60));
+    account.first_machine(a).await;
+    let join = phone_join(POLL_SECRET);
+    account
+        .join_phone(pairing, &join)
+        .await
+        .error(404, ErrorCode::NotFound);
+    account.open_phone(a, pairing).await.ok::<PhonePairing>(201);
+    account.join_phone(pairing, &join).await.ok::<Value>(204);
+
+    // The same bytes are answered as the first time, and leave its time.
+    account.app.clock.advance(10);
+    account.join_phone(pairing, &join).await.ok::<Value>(204);
+    assert_eq!(account.read_phone(a, pairing).await.expires, NOW + 300);
+
+    // Any other join is refused, whichever part of it differs.
+    let others = [
+        phone_join([1; 32]),
+        JoinPhonePairing {
+            xwing: Fixed::from([1; 1216]),
+            ..join.clone()
+        },
+        JoinPhonePairing {
+            enc: Fixed::from([1; 1120]),
+            ..join.clone()
+        },
+        JoinPhonePairing {
+            sealed: Bytes::from(vec![1; 3_500]),
+            ..join.clone()
+        },
+    ];
+    for other in &others {
+        account
+            .join_phone(pairing, other)
+            .await
+            .error(409, ErrorCode::PairingClosed);
+    }
+    account
+        .offer_phone(pairing)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+    // The phone whose join was refused cannot read the pairing.
+    account
+        .poll_phone(pairing, [1; 32])
+        .await
+        .error(404, ErrorCode::NotFound);
+    assert_eq!(
+        account.read_phone(a, pairing).await.join,
+        Some(join.clone())
+    );
+
+    // The same join is answered the same once the pairing has moved on.
+    account
+        .reveal_phone(a, pairing, &phone_reveal())
+        .await
+        .ok::<PhonePairing>(200);
+    account.join_phone(pairing, &join).await.ok::<Value>(204);
+    assert_eq!(
+        account.read_phone(a, pairing).await.state,
+        PhonePairingState::Revealed
+    );
+
+    // Of two phones that join at once, one is taken.
+    for n in 0..5 {
+        let pairing = device(70 + n);
+        account.open_phone(a, pairing).await.ok::<PhonePairing>(201);
+        let (one, two) = (phone_join([1; 32]), phone_join([2; 32]));
+        let (first, second) = tokio::join!(
+            account.join_phone(pairing, &one),
+            account.join_phone(pairing, &two)
+        );
+        let (taken, refused) = match (first.status, second.status) {
+            (204, 409) => (one, second),
+            (409, 204) => (two, first),
+            statuses => panic!("the joins answered {statuses:?}"),
+        };
+        refused.error(409, ErrorCode::PairingClosed);
+        assert_eq!(account.read_phone(a, pairing).await.join, Some(taken));
+    }
+}
+
+#[tokio::test]
+async fn a_phone_pairing_runs_out() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, phone) = (device(1), device(2));
+    account.first_machine(a).await;
+    let clock = &account.app.clock;
+    let join = phone_join(POLL_SECRET);
+
+    // The code works for five minutes from the open.
+    let unjoined = device(60);
+    account
+        .open_phone(a, unjoined)
+        .await
+        .ok::<PhonePairing>(201);
+    clock.advance(299);
+    account
+        .offer_phone(unjoined)
+        .await
+        .ok::<PhonePairingOffer>(200);
+    clock.advance(1);
+    account
+        .offer_phone(unjoined)
+        .await
+        .error(404, ErrorCode::NotFound);
+    account
+        .join_phone(unjoined, &join)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+    assert_eq!(
+        account.read_phone(a, unjoined).await.state,
+        PhonePairingState::Expired
+    );
+    account
+        .cancel_phone(a, unjoined)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+
+    // Its id is in use for an hour more, and free after that.
+    clock.advance(3599);
+    account
+        .open_phone(a, unjoined)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+    clock.advance(1);
+    account
+        .get(a, &format!("/v1/phone-pairings/{unjoined}"))
+        .await
+        .error(404, ErrorCode::NotFound);
+    let again: PhonePairing = account.open_phone(a, unjoined).await.ok(201);
+    assert_eq!(again.created, NOW + 3900);
+
+    // From the join there are five minutes to reveal and to answer.
+    clock.advance(290);
+    account.join_phone(unjoined, &join).await.ok::<Value>(204);
+    clock.advance(299);
+    account
+        .reveal_phone(a, unjoined, &phone_reveal())
+        .await
+        .ok::<PhonePairing>(200);
+    clock.advance(1);
+    account
+        .answer_phone(a, unjoined, &account.phone_answer(phone))
+        .await
+        .error(409, ErrorCode::PairingClosed);
+    let status: PhonePairingStatus = account.poll_phone(unjoined, POLL_SECRET).await.ok(200);
+    assert_eq!(status.state, PhonePairingState::Expired);
+    assert_eq!((status.reveal, status.answer), (None, None));
+
+    let unrevealed = device(61);
+    account
+        .open_phone(a, unrevealed)
+        .await
+        .ok::<PhonePairing>(201);
+    account.join_phone(unrevealed, &join).await.ok::<Value>(204);
+    clock.advance(300);
+    account
+        .reveal_phone(a, unrevealed, &phone_reveal())
+        .await
+        .error(409, ErrorCode::PairingClosed);
+
+    // From the answer there are ten minutes to finish.
+    let late = device(62);
+    account.answered_phone(a, late, phone).await;
+    clock.advance(600);
+    let status: PhonePairingStatus = account.poll_phone(late, POLL_SECRET).await.ok(200);
+    assert_eq!(status.state, PhonePairingState::Expired);
+    assert_eq!((status.reveal, status.answer), (None, None));
+    account
+        .finish_phone(late, POLL_SECRET)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+    assert!(!account.registered(phone).await);
+
+    let in_time = device(63);
+    account.answered_phone(a, in_time, phone).await;
+    clock.advance(599);
+    account
+        .finish_phone(in_time, POLL_SECRET)
+        .await
+        .ok::<chord_account_wire::Device>(201);
+}
+
+#[tokio::test]
+async fn a_cancelled_phone_pairing() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, phone) = (device(1), device(2));
+    account.first_machine(a).await;
+
+    // One no phone has joined is gone for a phone that looks it up.
+    let open = device(60);
+    account.open_phone(a, open).await.ok::<PhonePairing>(201);
+    account.app.clock.advance(20);
+    let cancelled: PhonePairing = account.cancel_phone(a, open).await.ok(200);
+    assert_eq!(cancelled.state, PhonePairingState::Cancelled);
+    assert_eq!(cancelled.expires, NOW + 20);
+    account
+        .offer_phone(open)
+        .await
+        .error(404, ErrorCode::NotFound);
+    account
+        .join_phone(open, &phone_join(POLL_SECRET))
+        .await
+        .error(409, ErrorCode::PairingClosed);
+    account
+        .cancel_phone(a, open)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+
+    // An answered one gives the phone its state alone, and finishes nothing.
+    let answered = device(61);
+    account.answered_phone(a, answered, phone).await;
+    account.app.clock.advance(5);
+    account
+        .cancel_phone(a, answered)
+        .await
+        .ok::<PhonePairing>(200);
+    let status = account.poll_phone(answered, POLL_SECRET).await;
+    assert_eq!(
+        status.body,
+        json!({"state": "cancelled", "expires": NOW + 25})
+    );
+    account
+        .finish_phone(answered, POLL_SECRET)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+    assert!(!account.registered(phone).await);
+
+    // It reads as cancelled, and not expired, until it is an hour old.
+    account.app.clock.advance(3599);
+    let status: PhonePairingStatus = account.poll_phone(answered, POLL_SECRET).await.ok(200);
+    assert_eq!(status.state, PhonePairingState::Cancelled);
+    account.app.clock.advance(1);
+    account
+        .poll_phone(answered, POLL_SECRET)
+        .await
+        .error(404, ErrorCode::NotFound);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_and_a_cancel_at_once() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let join = phone_join(POLL_SECRET);
+
+    // The cancel ends the pairing whichever is first, and the phone reads
+    // that when its join was taken.
+    for n in 0..5 {
+        let pairing = device(60 + n);
+        account.open_phone(a, pairing).await.ok::<PhonePairing>(201);
+        let (joined, cancelled) = tokio::join!(
+            account.join_phone(pairing, &join),
+            account.cancel_phone(a, pairing)
+        );
+        let cancelled: PhonePairing = cancelled.ok(200);
+        assert_eq!(cancelled.state, PhonePairingState::Cancelled);
+        let polled = account.poll_phone(pairing, POLL_SECRET).await;
+        if joined.status == 204 {
+            let status: PhonePairingStatus = polled.ok(200);
+            assert_eq!(status.state, PhonePairingState::Cancelled);
+        } else {
+            joined.error(409, ErrorCode::PairingClosed);
+            polled.error(404, ErrorCode::NotFound);
+        }
+        let read = account.read_phone(a, pairing).await;
+        assert_eq!(read.state, PhonePairingState::Cancelled);
+    }
+
+    // A join that lands after the cancel read the pairing as open is kept.
+    let pairing = device(70);
+    account.open_phone(a, pairing).await.ok::<PhonePairing>(201);
+    let event = account.tokenless_event(
+        "POST",
+        &format!("/v1/phone-pairings/{pairing}/join"),
+        Some(serde_json::to_value(&join).unwrap()),
+    );
+    let (app, joined) = account.with_between(event);
+    let cancel = account.event(
+        a,
+        "POST",
+        &format!("/v1/phone-pairings/{pairing}/cancel"),
+        None,
+    );
+    let response = handle(&app, cancel).await;
+    assert_eq!(joined.load(Ordering::SeqCst), 204);
+    assert_eq!(response["statusCode"], 200, "{response}");
+    let read = account.read_phone(a, pairing).await;
+    assert_eq!(read.state, PhonePairingState::Cancelled);
+    assert_eq!(read.join, Some(join));
+    let status: PhonePairingStatus = account.poll_phone(pairing, POLL_SECRET).await.ok(200);
+    assert_eq!(status.state, PhonePairingState::Cancelled);
+}
+
+#[tokio::test]
+async fn the_desktops_messages_sent_again() {
+    let Some(account) = account(&[("CHORD_LIMIT_DEVICES", "2")]).await else {
+        return;
+    };
+    let (a, phone, pairing) = (device(1), device(2), device(60));
+    account.first_machine(a).await;
+    let (reveal, answer) = (phone_reveal(), account.phone_answer(phone));
+    let closed = |answer: Answer| answer.error(409, ErrorCode::PairingClosed);
+
+    // Each message is taken only from the state before it.
+    account.open_phone(a, pairing).await.ok::<PhonePairing>(201);
+    closed(account.reveal_phone(a, pairing, &reveal).await);
+    closed(account.answer_phone(a, pairing, &answer).await);
+    account
+        .join_phone(pairing, &phone_join(POLL_SECRET))
+        .await
+        .ok::<Value>(204);
+    closed(account.answer_phone(a, pairing, &answer).await);
+    closed(account.finish_phone(pairing, POLL_SECRET).await);
+
+    account
+        .reveal_phone(a, pairing, &reveal)
+        .await
+        .ok::<PhonePairing>(200);
+    closed(account.finish_phone(pairing, POLL_SECRET).await);
+    account
+        .reveal_phone(a, pairing, &reveal)
+        .await
+        .ok::<PhonePairing>(200);
+    let other = RevealPhonePairing {
+        sealed: Bytes::from(vec![1; 200]),
+    };
+    closed(account.reveal_phone(a, pairing, &other).await);
+
+    account
+        .answer_phone(a, pairing, &answer)
+        .await
+        .ok::<PhonePairing>(200);
+    account.app.clock.advance(60);
+    // The repeat is answered as the first was and moves no time, even once
+    // the account has no room for the device.
+    account.register(device(3)).await;
+    let again: PhonePairing = account.answer_phone(a, pairing, &answer).await.ok(200);
+    assert_eq!(again.state, PhonePairingState::Answered);
+    assert_eq!(again.expires, NOW + 600);
+    let again: PhonePairing = account.reveal_phone(a, pairing, &reveal).await.ok(200);
+    assert_eq!(again.state, PhonePairingState::Answered);
+    for other in [
+        AnswerPhonePairing {
+            enc: Fixed::from([1; 1120]),
+            ..answer.clone()
+        },
+        AnswerPhonePairing {
+            sealed: Bytes::from(vec![1; 300]),
+            ..answer.clone()
+        },
+        account.phone_answer(device(4)),
+    ] {
+        closed(account.answer_phone(a, pairing, &other).await);
+    }
+    closed(account.reveal_phone(a, pairing, &other).await);
+}
+
+#[tokio::test]
+async fn a_phone_pairing_is_its_desktops() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, pairing) = (device(1), device(2), device(60));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.open_phone(a, pairing).await.ok::<PhonePairing>(201);
+    account
+        .join_phone(pairing, &phone_join(POLL_SECRET))
+        .await
+        .ok::<Value>(204);
+    let path = format!("/v1/phone-pairings/{pairing}");
+    for (caller, status, code) in [
+        (b, 404, ErrorCode::NotFound),
+        (device(9), 403, ErrorCode::DeviceRequired),
+    ] {
+        account.get(caller, &path).await.error(status, code);
+        account
+            .reveal_phone(caller, pairing, &phone_reveal())
+            .await
+            .error(status, code);
+        account
+            .answer_phone(caller, pairing, &account.phone_answer(device(3)))
+            .await
+            .error(status, code);
+        account
+            .cancel_phone(caller, pairing)
+            .await
+            .error(status, code);
+    }
+    account
+        .open_phone(device(9), device(61))
+        .await
+        .error(403, ErrorCode::DeviceRequired);
+    assert_eq!(
+        account.read_phone(a, pairing).await.state,
+        PhonePairingState::Joined
+    );
+
+    // The desktop's side needs a token.
+    let event = account.tokenless_event("GET", &path, None);
+    account
+        .answer(event)
+        .await
+        .error(401, ErrorCode::Unauthorized);
+}
+
+#[tokio::test]
+async fn a_phone_pairing_is_its_accounts() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    // A second account on the same table, whose desktop has the same device
+    // id, so that only the account tells the two apart.
+    let other = Account {
+        app: account.app.clone(),
+        bucket: account.bucket.clone(),
+        relay: account.relay.clone(),
+        id: Id::from([0xB0; 16]),
+        aspk: HybridKey::from_seeds([8; 32], [0x18; 32]),
+    };
+    put_meta(&other.app.db, &other.app.config.table, other.id).await;
+    let (a, pairing) = (device(1), device(60));
+    account.first_machine(a).await;
+    other.first_machine(a).await;
+    account.open_phone(a, pairing).await.ok::<PhonePairing>(201);
+    account
+        .join_phone(pairing, &phone_join(POLL_SECRET))
+        .await
+        .ok::<Value>(204);
+
+    let before = account.phone_item(pairing).await;
+    let refused = |answer: Answer| {
+        answer.error(404, ErrorCode::NotFound);
+    };
+    let path = format!("/v1/phone-pairings/{pairing}");
+    refused(other.get(a, &path).await);
+    refused(other.reveal_phone(a, pairing, &phone_reveal()).await);
+    let answer = other.phone_answer(device(3));
+    refused(other.answer_phone(a, pairing, &answer).await);
+    refused(other.cancel_phone(a, pairing).await);
+    // Nor can it open one over it.
+    other
+        .open_phone(a, pairing)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+    assert_eq!(account.phone_item(pairing).await, before);
+
+    // The account's own desktop goes on.
+    account
+        .reveal_phone(a, pairing, &phone_reveal())
+        .await
+        .ok::<PhonePairing>(200);
+}
+
+#[tokio::test]
+async fn phone_pairings_are_counted_by_the_hour() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    for n in 0..10 {
+        account
+            .open_phone(a, device(60 + n))
+            .await
+            .ok::<PhonePairing>(201);
+    }
+    let refused = account
+        .open_phone(a, device(80))
+        .await
+        .error(429, ErrorCode::RateLimited);
+    assert!(refused.retry_after.is_some());
+    // The pairings of machines are counted apart.
+    account
+        .start_pairing(device(9), device(90))
+        .await
+        .ok::<Pairing>(201);
+    account.app.clock.advance(3600);
+    account
+        .open_phone(a, device(80))
+        .await
+        .ok::<PhonePairing>(201);
+}
+
+#[tokio::test]
+async fn what_a_phone_pairing_refuses() {
+    let Some(account) = account(&[("CHORD_LIMIT_DEVICES", "3")]).await else {
+        return;
+    };
+    let (a, b, phone, pairing) = (device(1), device(2), device(3), device(60));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.open_phone(a, pairing).await.ok::<PhonePairing>(201);
+
+    // The join.
+    let join = phone_join(POLL_SECRET);
+    let long = JoinPhonePairing {
+        sealed: Bytes::from(vec![1; 4097]),
+        ..join.clone()
+    };
+    account
+        .join_phone(pairing, &long)
+        .await
+        .error(413, ErrorCode::TooLarge);
+    let join_path = format!("/v1/phone-pairings/{pairing}/join");
+    for field in ["xwing", "enc", "poll_hash"] {
+        let mut short = serde_json::to_value(&join).unwrap();
+        short[field] = json!("AAAA");
+        account
+            .tokenless("POST", &join_path, short)
+            .await
+            .error(400, ErrorCode::BadRequest);
+    }
+    let longest = JoinPhonePairing {
+        sealed: Bytes::from(vec![1; 4096]),
+        ..join
+    };
+    account.join_phone(pairing, &longest).await.ok::<Value>(204);
+
+    // The reveal.
+    for len in [0, 199, 201] {
+        let reveal = RevealPhonePairing {
+            sealed: Bytes::from(vec![1; len]),
+        };
+        account
+            .reveal_phone(a, pairing, &reveal)
+            .await
+            .error(400, ErrorCode::BadRequest);
+    }
+    account
+        .reveal_phone(a, pairing, &phone_reveal())
+        .await
+        .ok::<PhonePairing>(200);
+
+    // The answer.
+    let good = account.phone_answer(phone);
+    let too_large = |change: &dyn Fn(&mut AnswerPhonePairing)| {
+        let mut answer = good.clone();
+        change(&mut answer);
+        answer
+    };
+    for answer in [
+        too_large(&|answer| answer.sealed = Bytes::from(vec![1; 2049])),
+        too_large(&|answer| answer.device.label = Bytes::from(vec![1; 1025])),
+        too_large(&|answer| answer.device.chord_version = "1".repeat(65)),
+    ] {
+        account
+            .answer_phone(a, pairing, &answer)
+            .await
+            .error(413, ErrorCode::TooLarge);
+    }
+    let with_device = |device: RegisterDevice| AnswerPhonePairing {
+        device,
+        ..good.clone()
+    };
+    let with_certificate = |certificate: DeviceCertificate| {
+        with_device(RegisterDevice {
+            certificate,
+            ..good.device.clone()
+        })
+    };
+    let mut bad = Vec::new();
+    for platform in [
+        Platform::Macos,
+        Platform::Linux,
+        Platform::Windows,
+        Platform::Unknown,
+    ] {
+        bad.push(with_device(RegisterDevice {
+            platform,
+            ..good.device.clone()
+        }));
+    }
+    let stranger = HybridKey::from_seeds([1; 32], [2; 32]);
+    let by_stranger = account.certificate(&stranger, phone);
+    let signed = &good.device.certificate;
+    for half in [
+        HybridSignature {
+            ed25519: by_stranger.signature.ed25519,
+            ml_dsa_65: signed.signature.ml_dsa_65,
+        },
+        HybridSignature {
+            ed25519: signed.signature.ed25519,
+            ml_dsa_65: by_stranger.signature.ml_dsa_65,
+        },
+    ] {
+        bad.push(with_certificate(DeviceCertificate {
+            signature: half,
+            ..signed.clone()
+        }));
+    }
+    bad.push(with_certificate(support::certificate(
+        &account.aspk,
+        Id::from([0xB0; 16]),
+        phone,
+        (signed.dsk.clone(), signed.dxk),
+        NOW,
+        [4; 32],
+    )));
+    // A device id in use, the desktop's own among them.
+    bad.push(account.phone_answer(a));
+    bad.push(account.phone_answer(b));
+    for answer in &bad {
+        account
+            .answer_phone(a, pairing, answer)
+            .await
+            .error(400, ErrorCode::BadRequest);
+    }
+    // One that was removed.
+    account
+        .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
+        .await
+        .ok::<Value>(204);
+    account
+        .answer_phone(a, pairing, &account.phone_answer(b))
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // A full account.
+    account.register(device(4)).await;
+    account.register(device(5)).await;
+    account
+        .answer_phone(a, pairing, &good)
+        .await
+        .error(413, ErrorCode::QuotaExceeded);
+    account
+        .call(a, "DELETE", &format!("/v1/devices/{}", device(5)), None)
+        .await
+        .ok::<Value>(204);
+    let longest = AnswerPhonePairing {
+        sealed: Bytes::from(vec![1; 2048]),
+        device: RegisterDevice {
+            platform: Platform::Ios,
+            ..good.device.clone()
+        },
+        ..good.clone()
+    };
+    account
+        .answer_phone(a, pairing, &longest)
+        .await
+        .ok::<PhonePairing>(200);
+    let finished: chord_account_wire::Device =
+        account.finish_phone(pairing, POLL_SECRET).await.ok(201);
+    assert_eq!(finished.platform, Platform::Ios);
+}
+
+#[tokio::test]
+async fn a_finish_that_loses_what_the_answer_had() {
+    // Each case is an account of its own, with a phone pairing answered.
+    enum Lost {
+        Desktop,
+        SignedOut,
+        DeviceId,
+        Revoked,
+        Epoch,
+        Generation,
+        Room,
+        Account,
+    }
+    for lost in [
+        Lost::Desktop,
+        Lost::SignedOut,
+        Lost::DeviceId,
+        Lost::Revoked,
+        Lost::Epoch,
+        Lost::Generation,
+        Lost::Room,
+        Lost::Account,
+    ] {
+        let Some(account) = account(&[("CHORD_LIMIT_DEVICES", "3")]).await else {
+            return;
+        };
+        let (a, b, phone, pairing) = (device(1), device(2), device(3), device(60));
+        account.first_machine(a).await;
+        account.register(b).await;
+        account.answered_phone(a, pairing, phone).await;
+        let (status, code) = match lost {
+            Lost::Desktop => {
+                account
+                    .call(b, "DELETE", &format!("/v1/devices/{a}"), None)
+                    .await
+                    .ok::<Value>(204);
+                (409, ErrorCode::PairingClosed)
+            }
+            Lost::SignedOut => {
+                account
+                    .call(b, "POST", "/v1/account/sign-out-everywhere", None)
+                    .await
+                    .ok::<Value>(204);
+                (409, ErrorCode::PairingClosed)
+            }
+            Lost::DeviceId => {
+                account
+                    .app
+                    .db
+                    .put_item()
+                    .table_name(&account.app.config.table)
+                    .item("pk", AttributeValue::S(account.pk()))
+                    .item("sk", AttributeValue::S(format!("DEVICE#{phone}")))
+                    .send()
+                    .await
+                    .unwrap();
+                (409, ErrorCode::PairingClosed)
+            }
+            Lost::Revoked => {
+                account
+                    .set_number(&format!("REVOKED#{phone}"), "ttl", NOW + 10)
+                    .await;
+                (409, ErrorCode::PairingClosed)
+            }
+            Lost::Epoch => {
+                account.set_number("KEYS", "epoch", 2).await;
+                (409, ErrorCode::PairingClosed)
+            }
+            // The desktop resets the account and is its first machine again,
+            // with keys of the same epoch.
+            Lost::Generation => {
+                account
+                    .call(a, "POST", "/v1/account/reset", None)
+                    .await
+                    .ok::<Value>(204);
+                account.first_machine(a).await;
+                (409, ErrorCode::PairingClosed)
+            }
+            Lost::Room => {
+                account.register(device(4)).await;
+                (413, ErrorCode::QuotaExceeded)
+            }
+            Lost::Account => {
+                account
+                    .call(a, "DELETE", "/v1/account", None)
+                    .await
+                    .ok::<Value>(204);
+                (401, ErrorCode::Unauthorized)
+            }
+        };
+        let before = account.item(&account.pk(), "META").await;
+        account
+            .finish_phone(pairing, POLL_SECRET)
+            .await
+            .error(status, code);
+        // Nothing of the finish was written.
+        assert_eq!(account.item(&account.pk(), "META").await, before);
+        assert!(account.phone_item(pairing).await.is_some());
+        if !matches!(lost, Lost::DeviceId) {
+            assert!(!account.registered(phone).await);
+        }
+    }
+}
+
+#[tokio::test]
+async fn phones_that_finish_at_once() {
+    let Some(account) = account(&[("CHORD_LIMIT_DEVICES", "3")]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+
+    // The same pairing finished twice makes one device.
+    account.answered_phone(a, device(60), device(2)).await;
+    let (first, second) = tokio::join!(
+        account.finish_phone(device(60), POLL_SECRET),
+        account.finish_phone(device(60), POLL_SECRET)
+    );
+    let mut statuses = [first.status, second.status];
+    statuses.sort_unstable();
+    assert_eq!(statuses[0], 201);
+    assert!(matches!(statuses[1], 404 | 409), "{statuses:?}");
+
+    // Two pairings with room for one device make one.
+    account.answered_phone(a, device(61), device(3)).await;
+    account.answered_phone(a, device(62), device(4)).await;
+    let (first, second) = tokio::join!(
+        account.finish_phone(device(61), POLL_SECRET),
+        account.finish_phone(device(62), POLL_SECRET)
+    );
+    let mut statuses = [first.status, second.status];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [201, 413]);
+    let meta = account.item(&account.pk(), "META").await.unwrap();
+    assert_eq!(number(&meta, "devices"), Some(3));
+    assert_eq!(account.sort_keys("DEVICE#").await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_device_ticket() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, phone) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.pair_phone(a, device(60), phone).await;
+
+    let drawn: DeviceTicket = account
+        .ticket(&account.ticket_request(phone, NOW))
+        .await
+        .ok(200);
+    assert_eq!(drawn.expires, NOW + 60);
+    // The item as the issuer reads it, under the hash and not the ticket.
+    let hash = sha256(drawn.ticket.as_bytes());
+    let item = account
+        .item(&format!("TICKET#{hash}"), "TICKET")
+        .await
+        .expect("the ticket");
+    let number = |value: u64| AttributeValue::N(value.to_string());
+    let text = |value: String| AttributeValue::S(value);
+    assert_eq!(
+        item,
+        HashMap::from([
+            ("pk".to_owned(), text(format!("TICKET#{hash}"))),
+            ("sk".to_owned(), text("TICKET".into())),
+            ("account_id".to_owned(), text(account.id.to_string())),
+            ("device_id".to_owned(), text(phone.to_string())),
+            ("created".to_owned(), number(NOW)),
+            ("ttl".to_owned(), number(NOW + 60)),
+        ])
+    );
+
+    // A second one is another ticket.
+    let second: DeviceTicket = account
+        .ticket(&account.ticket_request(phone, NOW + 1))
+        .await
+        .ok(200);
+    assert_ne!(second.ticket, drawn.ticket);
+}
+
+#[tokio::test]
+async fn the_times_a_device_ticket_takes() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, phone) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.pair_phone(a, device(60), phone).await;
+    let sk = format!("DEVICE#{phone}");
+    let taken = async || {
+        number(
+            &account.item(&account.pk(), &sk).await.unwrap(),
+            "ticket_time",
+        )
+    };
+
+    // More than two minutes off either way is answered with the API's time
+    // and is not taken.
+    for time in [0, NOW - 121, NOW + 121, u64::MAX] {
+        let skewed = account
+            .ticket(&account.ticket_request(phone, time))
+            .await
+            .error(400, ErrorCode::ClockSkew);
+        assert_eq!(skewed.time, Some(NOW));
+    }
+    assert_eq!(taken().await, None);
+
+    // Exactly two minutes is not too far, and each time is later than the
+    // last.
+    let first = account.ticket_request(phone, NOW - 120);
+    account.ticket(&first).await.ok::<DeviceTicket>(200);
+    account
+        .ticket(&first)
+        .await
+        .error(409, ErrorCode::TimeReused);
+    account
+        .ticket(&account.ticket_request(phone, NOW + 120))
+        .await
+        .ok::<DeviceTicket>(200);
+    for time in [NOW, NOW + 119, NOW + 120] {
+        account
+            .ticket(&account.ticket_request(phone, time))
+            .await
+            .error(409, ErrorCode::TimeReused);
+    }
+    assert_eq!(taken().await, Some(NOW + 120));
+
+    // A request signed for another time is not the device's, whatever its
+    // time, and the time is not told to a stranger.
+    let mut moved = account.ticket_request(phone, NOW);
+    moved.time = NOW + 500;
+    let refused = account
+        .ticket(&moved)
+        .await
+        .error(401, ErrorCode::Unauthorized);
+    assert_eq!(refused.time, None);
+
+    // The same request sent twice at once draws one ticket.
+    account.app.clock.advance(200);
+    let request = account.ticket_request(phone, NOW + 200);
+    let (one, two) = tokio::join!(account.ticket(&request), account.ticket(&request));
+    let mut statuses = [one.status, two.status];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 409]);
+
+    // A rename leaves the last time.
+    let rename = UpdateDevice {
+        chord_version: None,
+        label: Some(Bytes::from(b"renamed".to_vec())),
+    };
+    account
+        .send(phone, "PATCH", "/v1/devices/me", rename)
+        .await
+        .ok::<chord_account_wire::Device>(200);
+    assert_eq!(taken().await, Some(NOW + 200));
+}
+
+#[tokio::test]
+async fn who_gets_no_device_ticket() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, phone) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.pair_phone(a, device(60), phone).await;
+
+    // Both halves of the signature have to be the device's.
+    let good = account.ticket_request(phone, NOW);
+    let strange = dsk(device(7)).sign(&good.signing_bytes(), [9; 32]);
+    for signature in [
+        HybridSignature {
+            ed25519: strange.ed25519,
+            ..good.signature.clone()
+        },
+        HybridSignature {
+            ml_dsa_65: strange.ml_dsa_65,
+            ..good.signature.clone()
+        },
+    ] {
+        let request = RequestDeviceTicket {
+            signature,
+            ..good.clone()
+        };
+        account
+            .ticket(&request)
+            .await
+            .error(401, ErrorCode::Unauthorized);
+    }
+
+    // A machine, a device there never was and an account there is not are
+    // answered as a removed phone is.
+    let mut elsewhere = account.ticket_request(phone, NOW);
+    elsewhere.account_id = Id::from([0xB0; 16]);
+    let mut answers = vec![
+        account.ticket(&account.ticket_request(a, NOW)).await.body,
+        account
+            .ticket(&account.ticket_request(device(9), NOW))
+            .await
+            .body,
+        account.ticket(&elsewhere).await.body,
+    ];
+    account
+        .call(a, "DELETE", &format!("/v1/devices/{phone}"), None)
+        .await
+        .ok::<Value>(204);
+    let removed = account.ticket(&good).await;
+    answers.push(removed.body.clone());
+    removed.error(401, ErrorCode::DeviceRevoked);
+    assert!(
+        answers.windows(2).all(|pair| pair[0] == pair[1]),
+        "{answers:?}"
+    );
+    // Once the mark of the removal is gone the answer is the same.
+    account.app.clock.advance(32 * 86_400);
+    account
+        .ticket(&good)
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+
+    // The mark refuses a device whose item is there.
+    let marked = device(3);
+    account.pair_phone(a, device(61), marked).await;
+    let now = account.app.clock.now();
+    account
+        .set_number(&format!("REVOKED#{marked}"), "ttl", now + 10)
+        .await;
+    let request = account.ticket_request(marked, now);
+    account
+        .ticket(&request)
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+    account.app.clock.advance(10);
+    account.ticket(&request).await.ok::<DeviceTicket>(200);
+}
+
+#[tokio::test]
+async fn no_device_ticket_once_the_account_is_deleted() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, phone) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.pair_phone(a, device(60), phone).await;
+    account
+        .ticket(&account.ticket_request(phone, NOW))
+        .await
+        .ok::<DeviceTicket>(200);
+    account
+        .call(a, "DELETE", "/v1/account", None)
+        .await
+        .ok::<Value>(204);
+
+    // The phone's item is there until the sweep removes it, and no mark is.
+    let sk = format!("DEVICE#{phone}");
+    let before = account.item(&account.pk(), &sk).await;
+    assert!(before.is_some());
+    assert!(
+        account
+            .item(&account.pk(), &format!("REVOKED#{phone}"))
+            .await
+            .is_none()
+    );
+    account
+        .ticket(&account.ticket_request(phone, NOW + 1))
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+    assert_eq!(account.item(&account.pk(), &sk).await, before);
+}
+
+#[tokio::test]
+async fn what_each_client_may_not_do() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, phone) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.pair_phone(a, device(60), phone).await;
+    let pairing = serde_json::to_value(OpenPhonePairing {
+        pairing_id: device(61),
+        commitment: Fixed::from([1; 32]),
+        xwing: Fixed::from([2; 1216]),
+    })
+    .unwrap();
+
+    for (method, path) in [
+        ("POST", "/v1/account/reset"),
+        ("DELETE", "/v1/account"),
+        ("PUT", "/v1/account/keys"),
+        ("POST", "/v1/account/keys/rotate"),
+        ("POST", "/v1/devices"),
+        ("POST", "/v1/phone-pairings"),
+    ] {
+        account
+            .call_as("chord-phone", phone, method, path, Some(pairing.clone()))
+            .await
+            .error(403, ErrorCode::ClientNotAllowed);
+    }
+    // Only chord-desktop opens a phone pairing.
+    for client in ["chord-remote", "chord-web", ""] {
+        account
+            .call_as(
+                client,
+                a,
+                "POST",
+                "/v1/phone-pairings",
+                Some(pairing.clone()),
+            )
+            .await
+            .error(403, ErrorCode::ClientNotAllowed);
+    }
+    account
+        .call_as(
+            "chord-desktop",
+            a,
+            "POST",
+            "/v1/phone-pairings",
+            Some(pairing),
+        )
+        .await
+        .ok::<PhonePairing>(201);
+    // What the list does not name is the phone's as any device's.
+    account
+        .call_as("chord-phone", phone, "GET", "/v1/devices", None)
+        .await
+        .ok::<DeviceList>(200);
+    account
+        .call_as("chord-phone", phone, "DELETE", "/v1/devices/me", None)
+        .await
+        .ok::<Value>(204);
+}
+
+#[tokio::test]
+async fn a_phone_registers_only_through_a_phone_pairing() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b) = (device(1), device(2));
+    let phone = |device: Id, platform: Platform| RegisterDevice {
+        platform,
+        ..account.registration(device)
+    };
+    for platform in [Platform::Android, Platform::Ios] {
+        let keys = CreateKeys {
+            aspk: account.aspk.public(),
+            keyring: keyring(1),
+            device: phone(a, platform),
+        };
+        account
+            .send(a, "PUT", "/v1/account/keys", keys)
+            .await
+            .error(400, ErrorCode::BadRequest);
+    }
+    assert!(account.item(&account.pk(), "KEYS").await.is_none());
+    account.first_machine(a).await;
+    for platform in [Platform::Android, Platform::Ios] {
+        for client in ["chord-desktop", "chord-remote"] {
+            let body = serde_json::to_value(phone(b, platform)).unwrap();
+            account
+                .call_as(client, b, "POST", "/v1/devices", Some(body))
+                .await
+                .error(400, ErrorCode::BadRequest);
+        }
+    }
+    assert!(!account.registered(b).await);
+}
+
+#[tokio::test]
+async fn routes_without_a_token() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, pairing) = (device(1), device(60));
+    account.first_machine(a).await;
+    account.open_phone(a, pairing).await.ok::<PhonePairing>(201);
+    let base = format!("/v1/phone-pairings/{pairing}");
+    let routes = [
+        ("GET", format!("{base}/offer")),
+        ("POST", format!("{base}/join")),
+        ("POST", format!("{base}/poll")),
+        ("POST", format!("{base}/finish")),
+        ("POST", "/v1/device-tickets".to_owned()),
+    ];
+    for (method, path) in &routes {
+        // The body is held to 16 KiB, and one of exactly that is read.
+        let mut event = account.tokenless_event(method, path, None);
+        event["body"] = json!(" ".repeat((16 << 10) + 1));
+        account.answer(event).await.error(413, ErrorCode::TooLarge);
+        let mut event = account.tokenless_event(method, path, None);
+        event["body"] = json!(" ".repeat(16 << 10));
+        assert_ne!(account.answer(event).await.status, 413, "{path}");
+
+        // CloudFront's secret and the version are needed as on any route.
+        let mut event = account.tokenless_event(method, path, None);
+        event["headers"]["x-chord-origin-secret"] = json!("another secret");
+        account
+            .answer(event)
+            .await
+            .error(401, ErrorCode::Unauthorized);
+        let mut event = account.tokenless_event(method, path, None);
+        event["headers"]["chord-version"] = json!("0.9.9");
+        account
+            .answer(event)
+            .await
+            .error(426, ErrorCode::UpgradeRequired);
+    }
+    for (method, path) in &routes[..4] {
+        let path = path.replace(&pairing.to_string(), "not-an-id");
+        account
+            .tokenless(method, &path, ())
+            .await
+            .error(404, ErrorCode::NotFound);
+    }
+    // A token is not needed, and not refused.
+    account
+        .get(device(9), &format!("{base}/offer"))
+        .await
+        .ok::<PhonePairingOffer>(200);
 }

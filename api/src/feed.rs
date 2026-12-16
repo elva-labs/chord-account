@@ -338,17 +338,18 @@ async fn reload(app: &App, account: &Id, attempt: u32) -> Result<Meta> {
 
 /// Why a transaction did not commit.
 #[derive(Debug, PartialEq, Eq)]
-enum Cancelled {
-    /// The feed moved since `META` was read, or another write held one of
+pub enum Cancelled {
+    /// The condition on the first item failed, which for a write to the feed
+    /// means it moved since `META` was read, or another write held one of
     /// the items. The write is built again.
     Race,
-    /// The feed stood still and the condition on the item at this index
-    /// failed.
+    /// The first item's condition held and the one on the item at this
+    /// index failed.
     Condition(usize),
     Other,
 }
 
-fn cancelled(error: &SdkError<TransactWriteItemsError, impl std::fmt::Debug>) -> Cancelled {
+pub fn cancelled(error: &SdkError<TransactWriteItemsError, impl std::fmt::Debug>) -> Cancelled {
     let Some(TransactWriteItemsError::TransactionCanceledException(cancelled)) =
         error.as_service_error()
     else {
@@ -503,11 +504,29 @@ pub fn update_existing(
     mut expr: Expr,
 ) -> Result<TransactWriteItem> {
     let pk = expr.name("pk");
+    update_if(
+        app,
+        key,
+        expression,
+        format!("attribute_exists({pk})"),
+        expr,
+    )
+}
+
+/// An update of the item with `key` on a condition whose names and values
+/// are in `expr`.
+pub fn update_if(
+    app: &App,
+    key: Item,
+    expression: String,
+    condition: String,
+    expr: Expr,
+) -> Result<TransactWriteItem> {
     let update = Update::builder()
         .table_name(&app.config.table)
         .set_key(Some(key))
         .update_expression(expression)
-        .condition_expression(format!("attribute_exists({pk})"))
+        .condition_expression(condition)
         .set_expression_attribute_names(expr.names())
         .set_expression_attribute_values(expr.values())
         .build()?;

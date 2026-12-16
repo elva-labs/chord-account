@@ -10,10 +10,11 @@ use aws_sdk_dynamodb::types::{AttributeValue, KeysAndAttributes};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chord_account_wire::{
-    AccountSettings, Asset, Bytes, Device, DeviceCertificate, Encapsulated, ExchangeKey, Fixed,
-    HistoryEntry, HistoryReason, HybridSignature, Id, Keyring, OlderKey, Pairing, PairingState,
-    Platform, Record, RegisterDevice, RemovalHead, RemovalStatement, RotationStatement,
-    SealedAccountKey, Segment, SigningPublicKey, Transcript,
+    AccountSettings, AnswerPhonePairing, Asset, Bytes, Device, DeviceCertificate, Encapsulated,
+    ExchangeKey, Fixed, HistoryEntry, HistoryReason, HybridSignature, Id, JoinPhonePairing,
+    Keyring, OlderKey, Pairing, PairingState, PhonePairing, PhonePairingAnswer, PhonePairingState,
+    PhonePairingStatus, Platform, Record, RegisterDevice, RemovalHead, RemovalStatement,
+    RotationStatement, SealedAccountKey, Segment, Sha256, SigningPublicKey, Transcript,
 };
 
 use crate::App;
@@ -31,6 +32,8 @@ pub const META: &str = "META";
 pub const KEYS: &str = "KEYS";
 pub const LINK: &str = "LINK";
 pub const PURGE: &str = "PURGE";
+pub const PHONE_PAIRING: &str = "PHONEPAIRING";
+pub const TICKET: &str = "TICKET";
 /// A `REVOKED` item outlives every refresh token of the device by a day.
 pub const REVOKED_TTL: u64 = 31 * DAY;
 pub const HISTORY_TTL: u64 = 30 * DAY;
@@ -91,6 +94,10 @@ pub fn removal_sk(seq: u32) -> String {
 
 pub fn pairing_sk(pairing: &Id) -> String {
     format!("PAIRING#{pairing}")
+}
+
+pub fn phone_pairing_key(pairing: &Id) -> Item {
+    key(format!("PHONEPAIRING#{pairing}"), PHONE_PAIRING)
 }
 
 pub fn reset_sk(generation: u64) -> String {
@@ -330,6 +337,12 @@ fn platform_from(name: &str) -> Platform {
     serde_json::from_value(serde_json::Value::String(name.to_owned())).unwrap_or(Platform::Unknown)
 }
 
+/// Whether the platform is a phone's. Only a phone pairing registers one,
+/// and only one gets device tickets.
+pub fn is_phone(platform: Platform) -> bool {
+    matches!(platform, Platform::Android | Platform::Ios)
+}
+
 /// The `META` item.
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
@@ -473,6 +486,8 @@ pub struct StoredDevice {
     pub registered: u64,
     pub last_seen: u64,
     pub sealed: Option<SealedAccountKey>,
+    /// For a phone, the desktop that added it.
+    pub added_by: Option<Id>,
 }
 
 impl StoredDevice {
@@ -490,6 +505,7 @@ impl StoredDevice {
             registered: now,
             last_seen: now,
             sealed: None,
+            added_by: None,
         }
     }
 
@@ -516,6 +532,7 @@ impl StoredDevice {
             registered: item.num("registered")?,
             last_seen: item.num("last_seen")?,
             sealed,
+            added_by: item.opt_fixed("added_by")?,
         })
     }
 
@@ -532,6 +549,9 @@ impl StoredDevice {
         item.insert("last_seen".into(), n(self.last_seen));
         if let Some(sealed) = &self.sealed {
             item.insert("sealed".into(), sealed_attr(sealed));
+        }
+        if let Some(added_by) = &self.added_by {
+            item.insert("added_by".into(), b(added_by.as_bytes().to_vec()));
         }
         item
     }
@@ -557,7 +577,7 @@ impl StoredDevice {
             registered: self.registered,
             last_seen: self.last_seen,
             current,
-            added_by: None,
+            added_by: self.added_by,
         }
     }
 }
@@ -963,6 +983,297 @@ impl StoredPairing {
             sealed: self.sealed.filter(|_| joiner),
         }
     }
+}
+
+/// How long an open phone pairing waits for a phone.
+pub const PHONE_PAIRING_OPEN: u64 = 5 * 60;
+/// How long after the join the desktop may answer.
+pub const PHONE_PAIRING_JOINED: u64 = 5 * 60;
+/// How long after the answer the phone may finish.
+pub const PHONE_PAIRING_ANSWERED: u64 = 10 * 60;
+/// How long a phone pairing is kept after its `expires`.
+pub const PHONE_PAIRING_KEPT: u64 = 3600;
+
+/// A `PHONEPAIRING` item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPhonePairing {
+    pub id: Id,
+    pub account: Id,
+    /// The desktop that opened it.
+    pub desktop: Id,
+    /// The account's generation at the open and, once answered, at the
+    /// answer.
+    pub generation: u64,
+    pub commitment: Sha256,
+    /// The desktop's one-time X-Wing public key.
+    pub xwing: ExchangeKey,
+    /// The stored state, never `expired`, which is read from the time.
+    pub state: PhonePairingState,
+    pub created: u64,
+    /// The join, and when it came.
+    pub join: Option<(JoinPhonePairing, u64)>,
+    pub reveal: Option<Bytes>,
+    pub answer: Option<StoredPhoneAnswer>,
+    pub ttl: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPhoneAnswer {
+    pub request: AnswerPhonePairing,
+    /// The account's newest epoch at the answer.
+    pub epoch: u32,
+    pub at: u64,
+}
+
+pub fn phone_state_name(state: PhonePairingState) -> &'static str {
+    match state {
+        PhonePairingState::Open => "open",
+        PhonePairingState::Joined => "joined",
+        PhonePairingState::Revealed => "revealed",
+        PhonePairingState::Answered => "answered",
+        PhonePairingState::Cancelled => "cancelled",
+        PhonePairingState::Expired => "expired",
+        PhonePairingState::Unknown => "unknown",
+    }
+}
+
+impl StoredPhonePairing {
+    pub fn from_item(item: &Item) -> Result<Self> {
+        let account = item.id("account_id")?;
+        let state = match item.str("state")? {
+            "open" => PhonePairingState::Open,
+            "joined" => PhonePairingState::Joined,
+            "revealed" => PhonePairingState::Revealed,
+            "answered" => PhonePairingState::Answered,
+            "cancelled" => PhonePairingState::Cancelled,
+            _ => return Err(malformed("state")),
+        };
+        let join = item
+            .opt_map("join")?
+            .map(|join| -> Result<_> {
+                Ok((
+                    JoinPhonePairing {
+                        xwing: join.fixed("xwing")?,
+                        enc: join.fixed("enc")?,
+                        poll_hash: join.fixed("poll_hash")?,
+                        sealed: Bytes(join.bytes("sealed")?),
+                    },
+                    join.num("at")?,
+                ))
+            })
+            .transpose()?;
+        let reveal = item.opt_bytes("reveal")?.map(Bytes);
+        let answer = item
+            .opt_map("answer")?
+            .map(|answer| -> Result<_> {
+                Ok(StoredPhoneAnswer {
+                    request: AnswerPhonePairing {
+                        enc: answer.fixed("enc")?,
+                        sealed: Bytes(answer.bytes("sealed")?),
+                        device: registration_from(
+                            account,
+                            answer
+                                .opt_map("device")?
+                                .ok_or_else(|| malformed("device"))?,
+                        )?,
+                    },
+                    epoch: answer.small("epoch")?,
+                    at: answer.num("at")?,
+                })
+            })
+            .transpose()?;
+        // Each state holds everything the states before it brought, so no
+        // side is shown part of it.
+        let whole = match state {
+            PhonePairingState::Joined => join.is_some(),
+            PhonePairingState::Revealed => join.is_some() && reveal.is_some(),
+            PhonePairingState::Answered => join.is_some() && reveal.is_some() && answer.is_some(),
+            _ => true,
+        };
+        if !whole {
+            return Err(malformed("a phone pairing's messages"));
+        }
+        Ok(Self {
+            id: item
+                .str("pk")?
+                .strip_prefix("PHONEPAIRING#")
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| malformed("pk"))?,
+            account,
+            desktop: item.id("device_id")?,
+            generation: item.num("gen")?,
+            commitment: item.fixed("commitment")?,
+            xwing: item.fixed("xwing")?,
+            state,
+            created: item.num("created")?,
+            join,
+            reveal,
+            answer,
+            ttl: item.num("ttl")?,
+        })
+    }
+
+    pub fn to_item(&self) -> Item {
+        let mut item = phone_pairing_key(&self.id);
+        item.insert("account_id".into(), s(self.account.to_string()));
+        item.insert("device_id".into(), s(self.desktop.to_string()));
+        item.insert("gen".into(), n(self.generation));
+        item.insert("commitment".into(), b(self.commitment.as_bytes().to_vec()));
+        item.insert("xwing".into(), b(self.xwing.as_bytes().to_vec()));
+        item.insert("state".into(), s(phone_state_name(self.state)));
+        item.insert("created".into(), n(self.created));
+        if let Some((join, at)) = &self.join {
+            item.insert(
+                "join".into(),
+                AttributeValue::M(HashMap::from([
+                    ("xwing".to_owned(), b(join.xwing.as_bytes().to_vec())),
+                    ("enc".to_owned(), b(join.enc.as_bytes().to_vec())),
+                    (
+                        "poll_hash".to_owned(),
+                        b(join.poll_hash.as_bytes().to_vec()),
+                    ),
+                    ("sealed".to_owned(), b(join.sealed.0.clone())),
+                    ("at".to_owned(), n(at)),
+                ])),
+            );
+        }
+        if let Some(reveal) = &self.reveal {
+            item.insert("reveal".into(), b(reveal.0.clone()));
+        }
+        if let Some(answer) = &self.answer {
+            let request = &answer.request;
+            item.insert(
+                "answer".into(),
+                AttributeValue::M(HashMap::from([
+                    ("enc".to_owned(), b(request.enc.as_bytes().to_vec())),
+                    ("sealed".to_owned(), b(request.sealed.0.clone())),
+                    ("device".to_owned(), registration_attr(&request.device)),
+                    ("epoch".to_owned(), n(answer.epoch)),
+                    ("at".to_owned(), n(answer.at)),
+                ])),
+            );
+        }
+        item.insert("ttl".into(), n(self.ttl));
+        item
+    }
+
+    /// Moves the pairing to `state`, as of `now`, and its `ttl` with it.
+    pub fn enter(&mut self, state: PhonePairingState, now: u64) {
+        self.state = state;
+        let expires = if state == PhonePairingState::Cancelled {
+            now
+        } else {
+            self.expires()
+        };
+        self.ttl = expires + PHONE_PAIRING_KEPT;
+    }
+
+    /// When the time of the state the pairing is in runs out: for a
+    /// cancelled one, when it was cancelled.
+    pub fn expires(&self) -> u64 {
+        match (self.state, &self.join, &self.answer) {
+            (PhonePairingState::Joined | PhonePairingState::Revealed, Some((_, at)), _) => {
+                at + PHONE_PAIRING_JOINED
+            }
+            (PhonePairingState::Answered, _, Some(answer)) => answer.at + PHONE_PAIRING_ANSWERED,
+            (PhonePairingState::Open, _, _) => self.created + PHONE_PAIRING_OPEN,
+            _ => self.ttl.saturating_sub(PHONE_PAIRING_KEPT),
+        }
+    }
+
+    /// The state as of `now`: one whose time has passed is expired, unless
+    /// the pairing was cancelled.
+    pub fn state_at(&self, now: u64) -> PhonePairingState {
+        if self.state != PhonePairingState::Cancelled && now >= self.expires() {
+            PhonePairingState::Expired
+        } else {
+            self.state
+        }
+    }
+
+    /// The pairing as the desktop that opened it reads it.
+    pub fn to_wire(&self, now: u64) -> PhonePairing {
+        PhonePairing {
+            id: self.id,
+            state: self.state_at(now),
+            created: self.created,
+            expires: self.expires(),
+            join: self.join.as_ref().map(|(join, _)| join.clone()),
+        }
+    }
+
+    /// The pairing as the phone that joined it reads it. One that was
+    /// cancelled or has expired gives its state and neither the reveal nor
+    /// the answer.
+    pub fn to_status(&self, now: u64) -> PhonePairingStatus {
+        let state = self.state_at(now);
+        let revealed = matches!(
+            state,
+            PhonePairingState::Revealed | PhonePairingState::Answered
+        );
+        let answered = state == PhonePairingState::Answered;
+        PhonePairingStatus {
+            state,
+            expires: self.expires(),
+            reveal: self.reveal.clone().filter(|_| revealed),
+            answer: self
+                .answer
+                .as_ref()
+                .filter(|_| answered)
+                .map(|answer| PhonePairingAnswer {
+                    enc: answer.request.enc,
+                    sealed: answer.request.sealed.clone(),
+                    certificate: answer.request.device.certificate.clone(),
+                }),
+        }
+    }
+}
+
+/// The device a phone pairing's finish creates, its attributes named as a
+/// `DEVICE` item names them. The certificate's account is the pairing's.
+fn registration_attr(device: &RegisterDevice) -> AttributeValue {
+    let certificate = &device.certificate;
+    let mut map = HashMap::from([
+        ("id".to_owned(), s(certificate.device_id.to_string())),
+        ("dxk".to_owned(), b(certificate.dxk.as_bytes().to_vec())),
+        ("created".to_owned(), n(certificate.created)),
+        ("platform".to_owned(), s(platform_name(device.platform))),
+        ("chord_version".to_owned(), s(&device.chord_version)),
+        ("label".to_owned(), b(device.label.0.clone())),
+    ]);
+    map.extend(signing_key_attrs("dsk", &certificate.dsk));
+    map.extend(signature_attrs("signature", &certificate.signature));
+    AttributeValue::M(map)
+}
+
+fn registration_from(account: Id, map: &Item) -> Result<RegisterDevice> {
+    Ok(RegisterDevice {
+        certificate: DeviceCertificate {
+            account_id: account,
+            device_id: map.id("id")?,
+            dsk: map.signing_key("dsk")?,
+            dxk: map.fixed("dxk")?,
+            created: map.num("created")?,
+            signature: map.signature("signature")?,
+        },
+        platform: platform_from(map.str("platform")?),
+        chord_version: map.str("chord_version")?.to_owned(),
+        label: Bytes(map.bytes("label")?),
+    })
+}
+
+/// How long a device ticket works.
+pub const TICKET_TTL: u64 = 60;
+
+/// A `TICKET` item, under the SHA-256 of the ticket, which the issuer reads
+/// and deletes.
+pub fn ticket_item(hash: &Sha256, account: &Id, device: &Id, now: u64) -> Item {
+    let mut item = key(format!("TICKET#{hash}"), TICKET);
+    item.insert("account_id".into(), s(account.to_string()));
+    item.insert("device_id".into(), s(device.to_string()));
+    item.insert("created".into(), n(now));
+    item.insert("ttl".into(), n(now + TICKET_TTL));
+    item
 }
 
 pub fn transcript_sk(session: &Id) -> String {
@@ -1610,6 +1921,93 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_pairing_reads_back_in_every_state() {
+        let account = Id::from([1; 16]);
+        let mut pairing = StoredPhonePairing {
+            id: Id::from([2; 16]),
+            account,
+            desktop: Id::from([3; 16]),
+            generation: 4,
+            commitment: Fixed::from([5; 32]),
+            xwing: Fixed::from([6; 1216]),
+            state: PhonePairingState::Open,
+            created: 1000,
+            join: None,
+            reveal: None,
+            answer: None,
+            ttl: 0,
+        };
+        let check = |pairing: &StoredPhonePairing, expires: u64| {
+            let item = pairing.to_item();
+            assert_eq!(&StoredPhonePairing::from_item(&item).unwrap(), pairing);
+            assert_eq!(pairing.expires(), expires);
+            assert_eq!(pairing.ttl, expires + 3600);
+            assert_eq!(pairing.state_at(expires - 1), pairing.state);
+        };
+        pairing.enter(PhonePairingState::Open, 1000);
+        check(&pairing, 1300);
+        assert_eq!(pairing.state_at(1300), PhonePairingState::Expired);
+
+        let join = JoinPhonePairing {
+            xwing: Fixed::from([7; 1216]),
+            enc: Fixed::from([8; 1120]),
+            poll_hash: Fixed::from([9; 32]),
+            sealed: Bytes(vec![10; 50]),
+        };
+        pairing.join = Some((join, 1200));
+        pairing.enter(PhonePairingState::Joined, 1200);
+        check(&pairing, 1500);
+        assert_eq!(pairing.state_at(1500), PhonePairingState::Expired);
+
+        pairing.reveal = Some(Bytes(vec![11; 200]));
+        pairing.enter(PhonePairingState::Revealed, 1400);
+        check(&pairing, 1500);
+
+        pairing.answer = Some(StoredPhoneAnswer {
+            request: AnswerPhonePairing {
+                enc: Fixed::from([12; 1120]),
+                sealed: Bytes(vec![13; 60]),
+                device: RegisterDevice {
+                    certificate: DeviceCertificate {
+                        account_id: account,
+                        device_id: Id::from([14; 16]),
+                        dsk: SigningPublicKey {
+                            ed25519: Fixed::from([15; 32]),
+                            ml_dsa_65: Fixed::from([16; 1952]),
+                        },
+                        dxk: Fixed::from([17; 1216]),
+                        created: 1450,
+                        signature: HybridSignature {
+                            ed25519: Fixed::from([18; 64]),
+                            ml_dsa_65: Fixed::from([19; 3309]),
+                        },
+                    },
+                    platform: Platform::Ios,
+                    chord_version: "1.0.0".into(),
+                    label: Bytes(vec![20]),
+                },
+            },
+            epoch: 2,
+            at: 1450,
+        });
+        pairing.enter(PhonePairingState::Answered, 1450);
+        check(&pairing, 2050);
+
+        // A cancelled pairing ends when it is cancelled and stays cancelled.
+        pairing.enter(PhonePairingState::Cancelled, 1600);
+        check(&pairing, 1600);
+        assert_eq!(pairing.state_at(9999), PhonePairingState::Cancelled);
+
+        // An answered pairing that lost a part of its messages is malformed.
+        pairing.state = PhonePairingState::Answered;
+        for part in ["join", "reveal", "answer"] {
+            let mut item = pairing.to_item();
+            item.remove(part);
+            assert!(StoredPhonePairing::from_item(&item).is_err(), "{part}");
+        }
+    }
+
+    #[test]
     fn a_device_reads_back() {
         let device = StoredDevice {
             id: Id::from([2; 16]),
@@ -1633,6 +2031,7 @@ mod tests {
                 enc: Fixed::from([7; 1120]),
                 ciphertext: Fixed::from([8; 32]),
             }),
+            added_by: Some(Id::from([5; 16])),
         };
         let item = device.to_item(&Id::from([1; 16]));
         assert_eq!(item.str("platform").unwrap(), "linux");

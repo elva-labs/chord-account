@@ -93,6 +93,17 @@ impl ApiError {
         )
     }
 
+    /// The answer to a device ticket request whose time is too far from
+    /// `now`, the API's own.
+    pub fn clock_skew(now: u64) -> Self {
+        let mut error = Self::new(
+            ErrorCode::ClockSkew,
+            "The time is more than two minutes from the server's.",
+        );
+        error.body.time = Some(now);
+        error
+    }
+
     /// A failure that is the server's, logged with its cause and answered
     /// without it.
     pub fn internal(cause: impl std::fmt::Display) -> Self {

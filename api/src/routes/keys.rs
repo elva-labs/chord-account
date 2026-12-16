@@ -107,17 +107,36 @@ pub async fn create(ctx: &Context<'_>) -> Result<Response> {
     Response::json(201, &device.to_wire(account, true))
 }
 
-/// Checks a registration names the caller's account and device and is
-/// signed by `aspk`.
+/// Checks a registration is of a machine, names the caller's account and
+/// device and is signed by `aspk`.
 pub fn check_registration(
     ctx: &Context<'_>,
     registration: &RegisterDevice,
     aspk: &SigningPublicKey,
 ) -> Result<()> {
-    let certificate = &registration.certificate;
-    if certificate.account_id != ctx.account() || certificate.device_id != ctx.caller.device_id() {
+    if store::is_phone(registration.platform) {
         return Err(ApiError::bad_request(
-            "The certificate does not name this account and device.",
+            "A phone joins the account through a phone pairing.",
+        ));
+    }
+    let certificate = &registration.certificate;
+    if certificate.device_id != ctx.caller.device_id() {
+        return Err(ApiError::bad_request(
+            "The certificate does not name this device.",
+        ));
+    }
+    check_certificate(&ctx.account(), certificate, aspk)
+}
+
+/// Checks a certificate names the account and is signed by `aspk`.
+pub fn check_certificate(
+    account: &Id,
+    certificate: &DeviceCertificate,
+    aspk: &SigningPublicKey,
+) -> Result<()> {
+    if certificate.account_id != *account {
+        return Err(ApiError::bad_request(
+            "The certificate does not name this account.",
         ));
     }
     if !signing::certificate_verifies(certificate, aspk) {
@@ -358,7 +377,7 @@ fn keys_exist() -> ApiError {
     ApiError::new(ErrorCode::KeysExist, "The account has keys already.")
 }
 
-fn no_keys() -> ApiError {
+pub fn no_keys() -> ApiError {
     ApiError::new(ErrorCode::NoKeys, "The account has no keys yet.")
 }
 
