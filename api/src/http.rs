@@ -55,8 +55,29 @@ struct Jwt {
     claims: HashMap<String, Value>,
 }
 
-/// The client a machine without a browser signs in as.
-pub const REMOTE_CLIENT: &str = "chord-remote";
+/// The client a token was issued to, which decides what the API refuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Client {
+    /// `chord-desktop`.
+    Desktop,
+    /// `chord-remote`, a machine without a browser.
+    Remote,
+    /// `chord-phone`.
+    Phone,
+    /// A client the API does not know, or none named.
+    Other,
+}
+
+impl Client {
+    fn from_claim(claim: Option<&Value>) -> Self {
+        match claim.and_then(Value::as_str) {
+            Some("chord-desktop") => Self::Desktop,
+            Some("chord-remote") => Self::Remote,
+            Some("chord-phone") => Self::Phone,
+            _ => Self::Other,
+        }
+    }
+}
 
 /// The token's claims the API acts on, as the JWT authorizer passed them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,8 +87,7 @@ pub struct Claims {
     /// The device id.
     pub did: Id,
     pub auth_time: u64,
-    /// Whether the token was issued to `chord-remote`.
-    pub remote: bool,
+    pub client: Client,
 }
 
 #[derive(Debug)]
@@ -133,7 +153,7 @@ impl Request {
             sub: id("sub")?,
             did: id("did")?,
             auth_time,
-            remote: matches!(self.claims.get("client_id"), Some(Value::String(client)) if client == REMOTE_CLIENT),
+            client: Client::from_claim(self.claims.get("client_id")),
         })
     }
 

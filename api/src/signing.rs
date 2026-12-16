@@ -1,6 +1,6 @@
 //! The signatures the API checks: a device certificate against the ASPK, a
 //! rotation statement against the ASPK it replaces, and a removal statement
-//! against the DSK of the device that made it. Each carries an Ed25519
+//! and a device ticket request against the DSK of the device that made it. Each carries an Ed25519
 //! and an ML-DSA-65 signature over the same bytes, and verifies only when
 //! both do.
 
