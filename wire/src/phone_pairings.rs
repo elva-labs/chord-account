@@ -72,8 +72,8 @@ pub struct RevealPhonePairing {
 pub struct AnswerPhonePairing {
     /// The encapsulation to the phone's one-time key.
     pub enc: Encapsulated,
-    /// The account key and the profile, sealed to the phone: the 24-byte
-    /// nonce, the ciphertext and the 16-byte tag.
+    /// The account key, its newest epoch and the profile, sealed to the
+    /// phone: the 24-byte nonce, the ciphertext and the 16-byte tag.
     pub sealed: Bytes,
     /// The device the phone's finish creates, with the certificate the
     /// desktop signed for it.
