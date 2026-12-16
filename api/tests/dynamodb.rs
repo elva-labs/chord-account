@@ -103,10 +103,31 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
     let config = Config::from_lookup(|name| env.get(name).cloned()).expect("the config reads");
 
     let id = Id::from([0xA0; 16]);
-    // The `META` item as the issuer writes it when it creates an account.
+    put_meta(&db, &table, id).await;
+
+    let bucket = Memory::default();
+    let relay = Connections::default();
+    Some(Account {
+        app: App {
+            db,
+            storage: Storage::Memory(bucket.clone()),
+            relay: Relay::Memory(relay.clone()),
+            keys: Keys::fixed(include_str!("vectors/relay/jwks.json")),
+            config,
+            clock: Clock::fixed(NOW),
+        },
+        bucket,
+        relay,
+        id,
+        aspk: HybridKey::from_seeds([7; 32], [0x17; 32]),
+    })
+}
+
+/// Writes the `META` item as the issuer writes it when it creates an account.
+async fn put_meta(db: &aws_sdk_dynamodb::Client, table: &str, id: Id) {
     let number = |value: u64| AttributeValue::N(value.to_string());
     db.put_item()
-        .table_name(&table)
+        .table_name(table)
         .item("pk", AttributeValue::S(format!("ACCOUNT#{id}")))
         .item("sk", AttributeValue::S("META".into()))
         .item("created", number(NOW - 3600))
@@ -128,23 +149,6 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
         .send()
         .await
         .expect("the META item is written");
-
-    let bucket = Memory::default();
-    let relay = Connections::default();
-    Some(Account {
-        app: App {
-            db,
-            storage: Storage::Memory(bucket.clone()),
-            relay: Relay::Memory(relay.clone()),
-            keys: Keys::fixed(include_str!("vectors/relay/jwks.json")),
-            config,
-            clock: Clock::fixed(NOW),
-        },
-        bucket,
-        relay,
-        id,
-        aspk: HybridKey::from_seeds([7; 32], [0x17; 32]),
-    })
 }
 
 async fn create_table(db: &aws_sdk_dynamodb::Client, table: &str) {
@@ -3950,7 +3954,8 @@ async fn deletions_limited_per_github_user() {
 
 /// Runs a step once, as the first transaction with a condition check is
 /// about to be sent: in the sweep, between its reads of a due upload and the
-/// transaction that deletes what the upload was begun for.
+/// transaction that deletes what the upload was begun for, and in a phone
+/// pairing's cancel, between its read of the pairing and its write.
 struct Between(Mutex<Option<Box<dyn FnOnce() + Send>>>);
 
 impl std::fmt::Debug for Between {
@@ -3985,6 +3990,33 @@ impl Intercept for Between {
     }
 }
 
+impl Account {
+    /// The app with the request of `event` made between its reads and its
+    /// first transaction with a condition check, and the status that request
+    /// is answered with. It needs a runtime of several threads.
+    fn with_between(&self, event: Value) -> (App, Arc<AtomicU16>) {
+        let status = Arc::new(AtomicU16::new(0));
+        let request = {
+            let app = self.app.clone();
+            let status = status.clone();
+            move || {
+                let response = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(handle(&app, event))
+                });
+                let code = response["statusCode"].as_u64().expect("a status");
+                status.store(code as u16, Ordering::SeqCst);
+            }
+        };
+        let between = Between(Mutex::new(Some(Box::new(request))));
+        let db = self.app.db.config().to_builder().interceptor(between);
+        let app = App {
+            db: aws_sdk_dynamodb::Client::from_conf(db.build()),
+            ..self.app.clone()
+        };
+        (app, status)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_between_the_sweeps_read_and_its_transaction() {
     let Some(account) = account(&[]).await else {
@@ -4002,37 +4034,13 @@ async fn a_commit_between_the_sweeps_read_and_its_transaction() {
 
     // The sweep reads the upload as due and its segment as begun, and the
     // commit lands before the sweep's transaction, which it cancels.
-    let status = Arc::new(AtomicU16::new(0));
-    let commit = {
-        let app = account.app.clone();
-        let event = account.event(
-            a,
-            "POST",
-            &format!("/v1/transcripts/{session}/segments/1/commit"),
-            None,
-        );
-        let status = status.clone();
-        move || {
-            let response = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(handle(&app, event))
-            });
-            let code = response["statusCode"].as_u64().expect("a status");
-            status.store(code as u16, Ordering::SeqCst);
-        }
-    };
-    let between = Between(Mutex::new(Some(Box::new(commit))));
-    let sweeper = App {
-        db: aws_sdk_dynamodb::Client::from_conf(
-            account
-                .app
-                .db
-                .config()
-                .to_builder()
-                .interceptor(between)
-                .build(),
-        ),
-        ..account.app.clone()
-    };
+    let commit = account.event(
+        a,
+        "POST",
+        &format!("/v1/transcripts/{session}/segments/1/commit"),
+        None,
+    );
+    let (sweeper, status) = account.with_between(commit);
     let swept = sweep(&sweeper, Budget::default()).await;
     assert_eq!(status.load(Ordering::SeqCst), 200);
     assert_eq!(
@@ -5278,6 +5286,63 @@ async fn a_cancelled_phone_pairing() {
         .error(404, ErrorCode::NotFound);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_and_a_cancel_at_once() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let join = phone_join(POLL_SECRET);
+
+    // The cancel ends the pairing whichever is first, and the phone reads
+    // that when its join was taken.
+    for n in 0..5 {
+        let pairing = device(60 + n);
+        account.open_phone(a, pairing).await.ok::<PhonePairing>(201);
+        let (joined, cancelled) = tokio::join!(
+            account.join_phone(pairing, &join),
+            account.cancel_phone(a, pairing)
+        );
+        let cancelled: PhonePairing = cancelled.ok(200);
+        assert_eq!(cancelled.state, PhonePairingState::Cancelled);
+        let polled = account.poll_phone(pairing, POLL_SECRET).await;
+        if joined.status == 204 {
+            let status: PhonePairingStatus = polled.ok(200);
+            assert_eq!(status.state, PhonePairingState::Cancelled);
+        } else {
+            joined.error(409, ErrorCode::PairingClosed);
+            polled.error(404, ErrorCode::NotFound);
+        }
+        let read = account.read_phone(a, pairing).await;
+        assert_eq!(read.state, PhonePairingState::Cancelled);
+    }
+
+    // A join that lands after the cancel read the pairing as open is kept.
+    let pairing = device(70);
+    account.open_phone(a, pairing).await.ok::<PhonePairing>(201);
+    let event = account.tokenless_event(
+        "POST",
+        &format!("/v1/phone-pairings/{pairing}/join"),
+        Some(serde_json::to_value(&join).unwrap()),
+    );
+    let (app, joined) = account.with_between(event);
+    let cancel = account.event(
+        a,
+        "POST",
+        &format!("/v1/phone-pairings/{pairing}/cancel"),
+        None,
+    );
+    let response = handle(&app, cancel).await;
+    assert_eq!(joined.load(Ordering::SeqCst), 204);
+    assert_eq!(response["statusCode"], 200, "{response}");
+    let read = account.read_phone(a, pairing).await;
+    assert_eq!(read.state, PhonePairingState::Cancelled);
+    assert_eq!(read.join, Some(join));
+    let status: PhonePairingStatus = account.poll_phone(pairing, POLL_SECRET).await.ok(200);
+    assert_eq!(status.state, PhonePairingState::Cancelled);
+}
+
 #[tokio::test]
 async fn the_desktops_messages_sent_again() {
     let Some(account) = account(&[("CHORD_LIMIT_DEVICES", "2")]).await else {
@@ -5389,6 +5454,54 @@ async fn a_phone_pairing_is_its_desktops() {
         .answer(event)
         .await
         .error(401, ErrorCode::Unauthorized);
+}
+
+#[tokio::test]
+async fn a_phone_pairing_is_its_accounts() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    // A second account on the same table, whose desktop has the same device
+    // id, so that only the account tells the two apart.
+    let other = Account {
+        app: account.app.clone(),
+        bucket: account.bucket.clone(),
+        relay: account.relay.clone(),
+        id: Id::from([0xB0; 16]),
+        aspk: HybridKey::from_seeds([8; 32], [0x18; 32]),
+    };
+    put_meta(&other.app.db, &other.app.config.table, other.id).await;
+    let (a, pairing) = (device(1), device(60));
+    account.first_machine(a).await;
+    other.first_machine(a).await;
+    account.open_phone(a, pairing).await.ok::<PhonePairing>(201);
+    account
+        .join_phone(pairing, &phone_join(POLL_SECRET))
+        .await
+        .ok::<Value>(204);
+
+    let before = account.phone_item(pairing).await;
+    let refused = |answer: Answer| {
+        answer.error(404, ErrorCode::NotFound);
+    };
+    let path = format!("/v1/phone-pairings/{pairing}");
+    refused(other.get(a, &path).await);
+    refused(other.reveal_phone(a, pairing, &phone_reveal()).await);
+    let answer = other.phone_answer(device(3));
+    refused(other.answer_phone(a, pairing, &answer).await);
+    refused(other.cancel_phone(a, pairing).await);
+    // Nor can it open one over it.
+    other
+        .open_phone(a, pairing)
+        .await
+        .error(409, ErrorCode::PairingClosed);
+    assert_eq!(account.phone_item(pairing).await, before);
+
+    // The account's own desktop goes on.
+    account
+        .reveal_phone(a, pairing, &phone_reveal())
+        .await
+        .ok::<PhonePairing>(200);
 }
 
 #[tokio::test]
