@@ -172,6 +172,15 @@ internal sealed class MainStack : Stack
                 ["ForAllValues:StringEquals"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { "DEVICECODE" } },
                 ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
             });
+        // Redeems a device ticket: the API writes it, and the issuer reads it as it deletes it.
+        issuer.Allow(
+            new[] { "dynamodb:DeleteItem", "dynamodb:GetItem" },
+            new[] { storage.AccountTable.TableArn },
+            new Dictionary<string, object>
+            {
+                ["ForAllValues:StringLike"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { "TICKET#*" } },
+                ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
+            });
         // What the OpenIddict stores call while serving requests. The issuer neither sets the table up nor prunes it,
         // which are the only callers of DescribeTable, DescribeTimeToLive and Scan.
         issuer.Allow(
