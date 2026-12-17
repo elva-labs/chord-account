@@ -1,10 +1,11 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using Amazon.DynamoDBv2;
 using Amazon.DynamoDBv2.Model;
 
 namespace Chord.Account.Issuer;
 
-/// <summary>What the issuer reads and writes in the account table: <c>LINK</c>, <c>META</c> and <c>REVOKED</c>.</summary>
+/// <summary>What the issuer reads and writes in the account table: <c>LINK</c>, <c>META</c>, <c>REVOKED</c> and <c>TICKET</c>.</summary>
 internal sealed class AccountStore(IssuerSettings settings, IAmazonDynamoDB client, TimeProvider time)
 {
     private const int Attempts = 3;
@@ -71,6 +72,43 @@ internal sealed class AccountStore(IssuerSettings settings, IAmazonDynamoDB clie
         var revoked = response.Responses[1].Item;
         return revoked is not { Count: > 0 } || (Number(revoked, "ttl") is { } ttl && ttl <= Ids.Seconds(time.GetUtcNow()));
     }
+
+    /// <summary>
+    /// Deletes the ticket's item and returns what it held, so that a ticket is redeemed once. Returns null when there
+    /// is no such ticket, or its time has passed.
+    /// </summary>
+    public async Task<DeviceTicket?> TakeTicketAsync(byte[] ticket, CancellationToken cancellationToken)
+    {
+        Dictionary<string, AttributeValue> item;
+        try
+        {
+            var response = await client.DeleteItemAsync(new DeleteItemRequest
+            {
+                TableName = settings.AccountTable,
+                Key = Key(TicketKey(ticket), "TICKET"),
+                ConditionExpression = "attribute_exists(pk)",
+                ReturnValues = ReturnValue.ALL_OLD,
+            }, cancellationToken);
+            item = response.Attributes;
+        }
+        catch (ConditionalCheckFailedException)
+        {
+            return null;
+        }
+
+        if (Number(item, "ttl") is not { } expires || expires <= Ids.Seconds(time.GetUtcNow())
+            || Number(item, "created") is not { } created
+            || !item.TryGetValue("account_id", out var account) || account.S is not { Length: > 0 } accountId
+            || !item.TryGetValue("device_id", out var device) || device.S is not { Length: > 0 } deviceId)
+        {
+            return null;
+        }
+
+        return new DeviceTicket(accountId, deviceId, created);
+    }
+
+    /// <summary>The partition of a ticket's item: the base64url SHA-256 of the ticket's bytes.</summary>
+    public static string TicketKey(byte[] ticket) => "TICKET#" + System.Buffers.Text.Base64Url.EncodeToString(SHA256.HashData(ticket));
 
     private async Task<string?> FindAsync(string githubHash, CancellationToken cancellationToken)
     {
@@ -189,3 +227,6 @@ internal sealed class AccountStore(IssuerSettings settings, IAmazonDynamoDB clie
     private static long? Number(Dictionary<string, AttributeValue> item, string name) =>
         item.TryGetValue(name, out var value) && long.TryParse(value.N, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number) ? number : null;
 }
+
+/// <summary>A redeemed ticket: whose token it is for, and when the ticket was drawn.</summary>
+internal sealed record DeviceTicket(string AccountId, string DeviceId, long Created);

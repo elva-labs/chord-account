@@ -227,6 +227,7 @@ Its role allows:
 | --- | --- |
 | `dynamodb:GetItem`, `PutItem`, `UpdateItem` | The account table: every item in the partitions whose `pk` begins `ACCOUNT#`, `GITHUB#` or `POLL#`, or is `DEVICECODE`, whatever its sort key. |
 | `dynamodb:DeleteItem` | The account table: the `DEVICECODE` partition alone. |
+| `dynamodb:GetItem`, `DeleteItem` | The account table: the items whose `pk` begins `TICKET#`, the device tickets the API draws. |
 | `dynamodb:BatchGetItem`, `BatchWriteItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The OpenIddict table. |
 | `dynamodb:Query` | The OpenIddict table's two indexes. |
 | `dynamodb:PutItem`, `Scan` | The key ring's table. |
@@ -263,6 +264,7 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_LIMIT_WRITES_PER_HOUR` | Record writes and deletes an hour: 1200. |
 | `CHORD_LIMIT_SEGMENTS_PER_HOUR` | Segments begun an hour: 240. |
 | `CHORD_LIMIT_PAIRINGS_PER_HOUR` | Pairings started an hour: 5. |
+| `CHORD_LIMIT_PHONE_PAIRINGS_PER_HOUR` | Phone pairings opened an hour: 10. |
 | `CHORD_LIMIT_ROTATIONS_PER_HOUR` | Rotations of the account key an hour: 5. |
 | `CHORD_LIMIT_RESETS_PER_HOUR` | Resets an hour: 2. |
 | `CHORD_LIMIT_DELETIONS_PER_HOUR` | Account deletions an hour by one GitHub user: 2. |

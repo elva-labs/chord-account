@@ -91,17 +91,29 @@ internal static partial class Checks
             var rate = rule!["Statement"]!["RateBasedStatement"]!;
             return $"{Text(rule["Name"])} {rate["Limit"]} {rate["EvaluationWindowSec"]} {Text(rate["AggregateKeyType"])}";
         });
-        Require(limits.SequenceEqual(new[] { "machine 10 300 IP", "sign-in 100 300 IP", "api 1500 300 IP" }), "the rate limits hold");
-        var matches = Descendants(acl).OfType<JsonObject>().Where(node => node.ContainsKey("PositionalConstraint")).ToList();
+        Require(limits.SequenceEqual(new[] { "machine 10 300 IP", "sign-in 100 300 IP", "phone 600 300 IP", "api 1500 300 IP" }), "the rate limits hold");
+        var matches = Descendants(acl).OfType<JsonObject>()
+            .Where(node => node.ContainsKey("PositionalConstraint") || node.ContainsKey("RegexString"))
+            .ToList();
+        // The expression is held to the routes that take no token, and leaves the desktop's side of a phone pairing.
+        var phone = new Regex(Text(matches.Single(node => node.ContainsKey("RegexString"))["RegexString"]));
         Require(
-            matches.Count == 5 && matches.All(node => node["TextTransformations"]!.ToJsonString()
+            MainStack.OpenRoutes.All(route => phone.IsMatch(route.Path))
+                && new[]
+                {
+                    "/v1/phone-pairings", "/v1/phone-pairings/{id}", "/v1/phone-pairings/{id}/reveal",
+                    "/v1/phone-pairings/{id}/answer", "/v1/phone-pairings/{id}/cancel", "/v1/pairings/{id}/finish",
+                }.All(path => !phone.IsMatch(path)),
+            "the phone limit is on the routes that take no token alone");
+        Require(
+            matches.Count == 6 && matches.All(node => node["TextTransformations"]!.ToJsonString()
                 == """[{"Priority":0,"Type":"URL_DECODE"},{"Priority":1,"Type":"NORMALIZE_PATH"},{"Priority":2,"Type":"LOWERCASE"}]"""),
             "every limit matches its paths decoded, normalized and in any case");
         var sampled = Descendants(acl).OfType<JsonObject>()
             .Where(node => node.ContainsKey("SampledRequestsEnabled"))
             .ToList();
         Require(
-            sampled.Count == 4 && sampled.All(node => !node["SampledRequestsEnabled"]!.GetValue<bool>()),
+            sampled.Count == 5 && sampled.All(node => !node["SampledRequestsEnabled"]!.GetValue<bool>()),
             "no request is sampled");
         Require(!edge.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");
         Require(edge.OfType("AWS::CertificateManager::Certificate").Count() == 1, "there is one certificate");
@@ -286,10 +298,18 @@ internal static partial class Checks
                         == """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*","GITHUB#*","POLL#*","DEVICECODE"]}"""
                         + ""","Null":{"dynamodb:LeadingKeys":"false"}}""",
                     "the issuer reaches every item in the account, link and poll partitions and the approved device codes, whatever the sort key");
+                var deletes = statements
+                    .Where(statement => Many(statement["Action"]).Any(a => Render(a) == "dynamodb:DeleteItem")
+                        && Many(statement["Resource"]).Any(r => Render(r) == "StorageAccountTableV2"))
+                    .Select(statement => statement["Condition"]?.ToJsonString() ?? "")
+                    .Order(StringComparer.Ordinal);
                 Require(
-                    Condition("dynamodb:DeleteItem", "StorageAccountTableV2")
-                        == """{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["DEVICECODE"]},"Null":{"dynamodb:LeadingKeys":"false"}}""",
-                    "the issuer deletes only the records of approved device codes in the account table");
+                    deletes.SequenceEqual(new[]
+                    {
+                        """{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["DEVICECODE"]},"Null":{"dynamodb:LeadingKeys":"false"}}""",
+                        """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["TICKET#*"]},"Null":{"dynamodb:LeadingKeys":"false"}}""",
+                    }),
+                    "the issuer deletes only the records of approved device codes and device tickets in the account table");
             }
             else if (name == "DeviceCodePrune")
             {
@@ -397,12 +417,31 @@ internal static partial class Checks
 
         var routes = main.OfType("AWS::ApiGatewayV2::Route").Select(route => route.Resource["Properties"]!).ToList();
         var sync = routes.Where(route => Render(route["ApiId"]) == "SyncHttpApi").ToList();
+        var open = sync.Where(route => Text(route["AuthorizationType"]) != "JWT").ToList();
+        // Spelled out here, so that a route is opened twice.
         Require(
-            sync.Count > 0 && sync.All(route =>
-                Text(route["RouteKey"]).Contains(" /v1/")
-                && Text(route["AuthorizationType"]) == "JWT"
-                && route["AuthorizationScopes"]?.ToJsonString() == $"""["{MainStack.Scope}"]"""),
-            "every sync route is under /v1/ and needs a token with the scope");
+            open.Select(route => Text(route["RouteKey"])).Order(StringComparer.Ordinal).SequenceEqual(new[]
+            {
+                "GET /v1/phone-pairings/{id}/offer", "POST /v1/device-tickets", "POST /v1/phone-pairings/{id}/finish",
+                "POST /v1/phone-pairings/{id}/join", "POST /v1/phone-pairings/{id}/poll",
+            })
+                && open.All(route => Text(route["AuthorizationType"]) == "NONE" && route["AuthorizerId"] is null),
+            "only the phone's side of a phone pairing and the device ticket take no token");
+        Require(
+            sync.Except(open).Select(route => Text(route["RouteKey"])).SequenceEqual(new[] { "ANY /v1/{proxy+}" })
+                && sync.Except(open).All(route =>
+                    route["AuthorizationScopes"]?.ToJsonString() == $"""["{MainStack.Scope}"]"""),
+            "every other sync route is under /v1/ and needs a token with the scope");
+        // API Gateway may call the function only for the routes a permission names.
+        var permitted = main.OfType("AWS::Lambda::Permission")
+            .Select(permission => permission.Resource["Properties"]!)
+            .Where(permission => Render(permission["FunctionName"]) == "ApiFunction")
+            .Select(permission => Render(permission["SourceArn"]))
+            .ToList();
+        Require(
+            sync.All(route => permitted.Any(arn =>
+                arn.EndsWith($"/*/*{Text(route["RouteKey"]).Split(' ')[1]}", StringComparison.Ordinal))),
+            $"API Gateway may call the API on every route, and may on: {string.Join(", ", permitted)}");
         Require(
             routes.Except(sync).All(route => !Text(route["RouteKey"]).Contains(" /v1")),
             "no other API routes /v1");

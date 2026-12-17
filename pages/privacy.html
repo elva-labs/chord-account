@@ -32,11 +32,14 @@
         <li>How much you store, and account settings such as how long transcripts are kept.</li>
         <li>The public half of your account signing key, your encryption keys in a locked form that needs your account key to open, and signed statements of key changes.</li>
       </ul>
-      <h3>Your machines</h3>
+      <h3>Your machines and phones</h3>
       <ul>
-        <li>For each machine: a random id, its public keys and their signature, its operating system (macOS, Linux or Windows), its Chord version, when it was registered and when it was last seen.</li>
-        <li>The machine's name is encrypted.</li>
+        <li>For each machine or phone: a random id, its public keys and their signature, its operating system (macOS, Linux, Windows, Android or iOS), its Chord version, when it was registered and when it was last seen.</li>
+        <li>Its name is encrypted. A phone's name starts as its model.</li>
+        <li>For a phone: which computer added it, and when it last asked for a sign-in token.</li>
         <li>While a new machine is being added: its id, operating system and Chord version, which machine answered, the messages the two exchange, the state of the request and its times.</li>
+        <li>While a phone is being added: which computer is adding it, the messages the two exchange (the parts that hold the phone's name, your account key, your GitHub login and your picture's address are encrypted), the phone's operating system, Chord version, id and public keys, the state of the request and its times.</li>
+        <li>For a minute after a phone asks for a sign-in token: a checksum of the single-use ticket it was given, with your account id, the phone's id and times.</li>
       </ul>
       <h3>What you sync</h3>
       <ul>
@@ -47,11 +50,12 @@
       </ul>
 
       <h2>What the server stores and cannot read</h2>
-      <p>The contents of your settings, agents, session details, project names and repository addresses, notes, transcripts, images and machine names are stored only as ciphertext. The server sees how large each one is.</p>
+      <p>The contents of your settings, agents, session details, project names and repository addresses, notes, transcripts, images and the names of machines and phones are stored only as ciphertext. The server sees how large each one is.</p>
 
       <h2>What passes through and is not kept</h2>
       <ul>
         <li><strong>Your GitHub login and picture.</strong> When you sign in, the server asks GitHub for your numeric id, login and picture address, then revokes its access straight away. The login and picture address go into a short-lived sign-in cookie and into the sign-in token Chord receives, so Chord can show who is signed in. They are not written to the database or the logs. Your browser or Chord may load the picture from GitHub.</li>
+        <li><strong>A phone.</strong> A phone does not sign in with GitHub. The computer that adds it sends it your account key, GitHub login and picture address, encrypted so that only the phone can read them. The phone keeps your account key on it, and removing the phone does not erase that key until the phone next reaches the server.</li>
         <li><strong>Your email address.</strong> The server does not ask GitHub for it.</li>
         <li><strong>IP addresses.</strong> The network in front of the service sees the address of each request and uses it to limit how many requests one address can make. It is not written to the database or the logs.</li>
       </ul>
@@ -68,12 +72,14 @@
 
       <h2>How long it is kept</h2>
       <ul>
-        <li>Your account, keys, machines and synced data: until you remove them, reset or delete the account, or a limit or retention setting removes transcripts.</li>
+        <li>Your account, keys, machines, phones and synced data: until you remove them, reset or delete the account, or a limit or retention setting removes transcripts.</li>
         <li>Earlier versions of a changed or deleted record: 30 days.</li>
         <li>The marker that a record was deleted, without its contents: 90 days.</li>
         <li>The list of recent changes: 90 days.</li>
-        <li>The mark that a machine was removed: 31 days.</li>
+        <li>The mark that a machine or a phone was removed: 31 days.</li>
         <li>A request to add a machine: a day after it closes.</li>
+        <li>A request to add a phone: deleted once the phone is added, otherwise an hour after it ends.</li>
+        <li>The ticket for a phone's sign-in token: one minute.</li>
         <li>An upload that was never finished: about a day.</li>
         <li>Request counts: two hours.</li>
       </ul>
@@ -81,10 +87,10 @@
 
       <h2>Deleting your account</h2>
       <p>You delete the account from Chord, after signing in again. The link to your GitHub account, the account and its keys are removed at once. Everything else it synced is removed within the hour. There is no grace period. Records of sign-in tokens are left to expire; they name only the random account id and cannot be used once the account is gone. Signing in later with the same GitHub account makes a new, empty account.</p>
-      <p>Your machines keep their own local copies, which deleting the account does not touch.</p>
+      <p>Your machines and phones keep their own local copies, which deleting the account does not touch.</p>
 
       <h2>Exporting your data</h2>
-      <p>Chord makes the export on your machine, the only place your data can be read: a file with your settings, notes and transcripts, and the facts about your account that the server returns to Chord. The server has no export of its own. Three things it holds are not in the export: the hash of your GitHub id, the hourly request counts and the marks of removed machines. <mark class="todo">[how to ask for these]</mark></p>
+      <p>Chord makes the export on your machine, the only place your data can be read: a file with your settings, notes and transcripts, and the facts about your account that the server returns to Chord. The server has no export of its own. Some things it holds are not in the export: the hash of your GitHub id, the hourly request counts, the marks of removed machines and phones, requests to add a machine or a phone, and when a phone last asked for a sign-in token. <mark class="todo">[how to ask for these]</mark></p>
 
       <h2>Your rights</h2>
       <p><mark class="todo">[legal basis for processing, your rights to access, correct, delete, restrict, object and move your data, how to use them, and the authority you can complain to]</mark></p>

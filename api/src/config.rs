@@ -19,6 +19,7 @@ pub struct AccountLimits {
     pub writes_per_hour: u64,
     pub segments_per_hour: u64,
     pub pairings_per_hour: u64,
+    pub phone_pairings_per_hour: u64,
     pub rotations_per_hour: u64,
     pub resets_per_hour: u64,
     /// Removal statements taken for devices that are not registered.
@@ -42,6 +43,7 @@ impl Default for AccountLimits {
             writes_per_hour: 1_200,
             segments_per_hour: 240,
             pairings_per_hour: 5,
+            phone_pairings_per_hour: 10,
             rotations_per_hour: 5,
             resets_per_hour: 2,
             unregistered_removals_per_hour: 2,
@@ -73,6 +75,9 @@ pub const MAX_DEVICES: u32 = 24;
 
 /// A request body is at most 1 MiB.
 pub const REQUEST_BYTES: usize = 1 << 20;
+
+/// A request body on a route that takes no token is at most 16 KiB.
+pub const OPEN_REQUEST_BYTES: usize = 16 << 10;
 
 /// The items one page of a listing reads at most.
 pub const READ_ITEMS: usize = 4_000;
@@ -187,6 +192,10 @@ impl Config {
             writes_per_hour: number("CHORD_LIMIT_WRITES_PER_HOUR", defaults.writes_per_hour)?,
             segments_per_hour: number("CHORD_LIMIT_SEGMENTS_PER_HOUR", defaults.segments_per_hour)?,
             pairings_per_hour: number("CHORD_LIMIT_PAIRINGS_PER_HOUR", defaults.pairings_per_hour)?,
+            phone_pairings_per_hour: number(
+                "CHORD_LIMIT_PHONE_PAIRINGS_PER_HOUR",
+                defaults.phone_pairings_per_hour,
+            )?,
             rotations_per_hour: number(
                 "CHORD_LIMIT_ROTATIONS_PER_HOUR",
                 defaults.rotations_per_hour,
@@ -310,6 +319,7 @@ mod tests {
         assert_eq!(config.limits, AccountLimits::default());
         assert_eq!(config.limits.total_record_bytes, 4_294_967_296);
         assert_eq!(config.limits.total_asset_bytes, 268_435_456);
+        assert_eq!(config.limits.phone_pairings_per_hour, 10);
         assert_eq!(config.limits.resets_per_hour, 2);
         assert_eq!(config.limits.unregistered_removals_per_hour, 2);
         assert_eq!(config.limits.deletions_per_hour, 2);
@@ -325,6 +335,7 @@ mod tests {
             ("CHORD_LIMIT_RECORDS", "7"),
             ("CHORD_LIMIT_DEVICES", "3"),
             ("CHORD_LIMIT_PAIRINGS_PER_HOUR", "2"),
+            ("CHORD_LIMIT_PHONE_PAIRINGS_PER_HOUR", "6"),
             ("CHORD_LIMIT_ROTATIONS_PER_HOUR", "4"),
             ("CHORD_LIMIT_RESETS_PER_HOUR", "9"),
             ("CHORD_LIMIT_DELETIONS_PER_HOUR", "3"),
@@ -335,6 +346,7 @@ mod tests {
         assert_eq!(config.limits.records, 7);
         assert_eq!(config.limits.devices, 3);
         assert_eq!(config.limits.pairings_per_hour, 2);
+        assert_eq!(config.limits.phone_pairings_per_hour, 6);
         assert_eq!(config.limits.rotations_per_hour, 4);
         assert_eq!(config.limits.resets_per_hour, 9);
         assert_eq!(config.limits.deletions_per_hour, 3);

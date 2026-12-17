@@ -1,23 +1,25 @@
 //! The hourly counters: record writes, segments and assets begun, pairings
-//! started, rotations, resets and removal statements taken for devices that
-//! are not registered, per account, and account deletions per GitHub user.
+//! started, phone pairings opened, rotations, resets and removal statements
+//! taken for devices that are not registered, per account, and account
+//! deletions per GitHub user.
 
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
-use aws_sdk_dynamodb::types::{ReturnValue, TransactWriteItem, Update};
+use aws_sdk_dynamodb::types::ReturnValue;
 use chord_account_wire::Id;
 
 use crate::App;
 use crate::error::{ApiError, Result};
-use crate::feed::Write;
+use crate::feed::{self, Write};
 use crate::store::{self, Expr};
 
 pub const WRITES: &str = "writes";
 pub const PAIRINGS: &str = "pairings";
+pub const PHONE_PAIRINGS: &str = "phone-pairings";
 pub const ROTATIONS: &str = "rotations";
 pub const RESETS: &str = "resets";
 pub const SEGMENTS: &str = "segments";
 pub const DELETES: &str = "deletes";
-pub const UNREGISTERED_REMOVALS: &str = "unregistered_removals";
+pub const UNREGISTERED_REMOVALS: &str = "unregistered-removals";
 
 const HOUR: u64 = 3600;
 
@@ -40,21 +42,14 @@ pub fn count_in<T>(
     let now = app.clock.now();
     let hour = now / HOUR;
     let (expression, condition, expr) = increment(hour, limit);
-    let update = Update::builder()
-        .table_name(&app.config.table)
-        .set_key(Some(store::key(
-            store::pk(account),
-            store::rate_sk(counter, hour),
-        )))
-        .update_expression(expression)
-        .condition_expression(condition)
-        .set_expression_attribute_names(expr.names())
-        .set_expression_attribute_values(expr.values())
-        .build()?;
-    write.guard(
-        TransactWriteItem::builder().update(update).build(),
-        ApiError::rate_limited((hour + 1) * HOUR - now),
-    );
+    let update = feed::update_if(
+        app,
+        store::key(store::pk(account), store::rate_sk(counter, hour)),
+        expression,
+        condition,
+        expr,
+    )?;
+    write.guard(update, ApiError::rate_limited((hour + 1) * HOUR - now));
     Ok(())
 }
 

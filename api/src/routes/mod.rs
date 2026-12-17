@@ -8,17 +8,19 @@ mod devices;
 mod history;
 mod keys;
 mod pairings;
+mod phone_pairings;
 mod records;
 mod relay;
+mod tickets;
 pub(crate) mod transcripts;
 
 use chord_account_wire::{CHORD_VERSION_HEADER, Id};
 
 use crate::App;
 use crate::auth::{self, Caller};
-use crate::config::REQUEST_BYTES;
+use crate::config::{OPEN_REQUEST_BYTES, REQUEST_BYTES};
 use crate::error::{ApiError, Result};
-use crate::http::{Request, Response, same_secret};
+use crate::http::{Client, Request, Response, same_secret};
 use crate::version;
 
 /// What a request gives every endpoint beyond its body.
@@ -56,11 +58,15 @@ pub fn check_size(what: &str, len: usize, max: usize) -> Result<()> {
     Ok(())
 }
 
-/// Whether an endpoint needs the caller's device to be registered.
+/// What an endpoint needs of its caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Needs {
+    /// A token of a registered device.
     Device,
     Token,
+    /// No token. API Gateway checks none on these routes, and one that comes
+    /// with the request is not read.
+    Nothing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +98,16 @@ enum Endpoint {
     AnswerPairing,
     DeclinePairing,
     FinishPairing,
+    OpenPhonePairing,
+    GetPhonePairing,
+    RevealPhonePairing,
+    AnswerPhonePairing,
+    CancelPhonePairing,
+    OfferPhonePairing,
+    JoinPhonePairing,
+    PollPhonePairing,
+    FinishPhonePairing,
+    CreateTicket,
     ListTranscripts,
     GetTranscript,
     DeleteTranscript,
@@ -118,14 +134,36 @@ impl Endpoint {
             | Self::StartPairing
             | Self::GetPairing
             | Self::FinishPairing => Needs::Token,
+            Self::OfferPhonePairing
+            | Self::JoinPhonePairing
+            | Self::PollPhonePairing
+            | Self::FinishPhonePairing
+            | Self::CreateTicket => Needs::Nothing,
             _ => Needs::Device,
         }
     }
 
-    /// Whether the endpoint takes a token issued to `chord-remote`, which
-    /// neither resets nor deletes the account, nor makes its keys.
-    fn takes_remote(self) -> bool {
-        !matches!(self, Self::Reset | Self::DeleteAccount | Self::PutKeys)
+    /// Whether the endpoint refuses a token issued to `client`. A phone is
+    /// added by `chord-desktop` alone, so opening a phone pairing is refused
+    /// to a client the API does not know too.
+    fn refuses(self, client: Client) -> bool {
+        match client {
+            Client::Desktop => false,
+            Client::Remote => matches!(
+                self,
+                Self::Reset | Self::DeleteAccount | Self::PutKeys | Self::OpenPhonePairing
+            ),
+            Client::Phone => matches!(
+                self,
+                Self::Reset
+                    | Self::DeleteAccount
+                    | Self::PutKeys
+                    | Self::RotateKeys
+                    | Self::RegisterDevice
+                    | Self::OpenPhonePairing
+            ),
+            Client::Other => self == Self::OpenPhonePairing,
+        }
     }
 }
 
@@ -160,6 +198,16 @@ fn route(method: &str, segments: &[&str]) -> Option<Endpoint> {
         ("POST", ["pairings", _, "answer"]) => AnswerPairing,
         ("POST", ["pairings", _, "decline"]) => DeclinePairing,
         ("POST", ["pairings", _, "finish"]) => FinishPairing,
+        ("POST", ["phone-pairings"]) => OpenPhonePairing,
+        ("GET", ["phone-pairings", _]) => GetPhonePairing,
+        ("POST", ["phone-pairings", _, "reveal"]) => RevealPhonePairing,
+        ("POST", ["phone-pairings", _, "answer"]) => AnswerPhonePairing,
+        ("POST", ["phone-pairings", _, "cancel"]) => CancelPhonePairing,
+        ("GET", ["phone-pairings", _, "offer"]) => OfferPhonePairing,
+        ("POST", ["phone-pairings", _, "join"]) => JoinPhonePairing,
+        ("POST", ["phone-pairings", _, "poll"]) => PollPhonePairing,
+        ("POST", ["phone-pairings", _, "finish"]) => FinishPhonePairing,
+        ("POST", ["device-tickets"]) => CreateTicket,
         ("GET", ["transcripts"]) => ListTranscripts,
         ("POST", ["transcripts", "evict"]) => EvictTranscripts,
         ("GET", ["transcripts", _]) => GetTranscript,
@@ -212,8 +260,11 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         .unwrap_or_default();
     let endpoint = route(&request.method, &segments)
         .ok_or_else(|| ApiError::not_found("There is no such endpoint."))?;
+    if endpoint.needs() == Needs::Nothing {
+        return answer_open(app, request, endpoint, &segments).await;
+    }
     let caller = auth::authenticate(app, request.claims()?).await?;
-    if caller.claims.remote && !endpoint.takes_remote() {
+    if endpoint.refuses(caller.claims.client) {
         return Err(ApiError::client_not_allowed());
     }
     if endpoint.needs() == Needs::Device {
@@ -255,6 +306,13 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         AnswerPairing => pairings::answer(&context, parse_id(path[1])?).await,
         DeclinePairing => pairings::decline(&context, parse_id(path[1])?).await,
         FinishPairing => pairings::finish(&context, parse_id(path[1])?).await,
+        OpenPhonePairing => phone_pairings::open(&context).await,
+        GetPhonePairing => phone_pairings::get(&context, parse_id(path[1])?).await,
+        RevealPhonePairing => phone_pairings::reveal(&context, parse_id(path[1])?).await,
+        AnswerPhonePairing => phone_pairings::answer(&context, parse_id(path[1])?).await,
+        CancelPhonePairing => phone_pairings::cancel(&context, parse_id(path[1])?).await,
+        OfferPhonePairing | JoinPhonePairing | PollPhonePairing | FinishPhonePairing
+        | CreateTicket => Err(ApiError::internal("a route without a token took one")),
         ListTranscripts => transcripts::list(&context).await,
         GetTranscript => transcripts::get(&context, parse_id(path[1])?).await,
         DeleteTranscript => transcripts::delete(&context, parse_id(path[1])?).await,
@@ -272,6 +330,28 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         GetAsset => assets::get(&context, parse_id(path[1])?).await,
         DeleteAsset => assets::delete(&context, parse_id(path[1])?).await,
         GetRelay => relay::get(&context),
+    }
+}
+
+/// Answers a request on a route that takes no token.
+async fn answer_open(
+    app: &App,
+    request: &Request,
+    endpoint: Endpoint,
+    path: &[&str],
+) -> Result<Response> {
+    if request.body.len() > OPEN_REQUEST_BYTES {
+        return Err(ApiError::too_large("The request body is over 16 KiB."));
+    }
+    match endpoint {
+        Endpoint::OfferPhonePairing => phone_pairings::offer(app, parse_id(path[1])?).await,
+        Endpoint::JoinPhonePairing => phone_pairings::join(app, request, parse_id(path[1])?).await,
+        Endpoint::PollPhonePairing => phone_pairings::poll(app, request, parse_id(path[1])?).await,
+        Endpoint::FinishPhonePairing => {
+            phone_pairings::finish(app, request, parse_id(path[1])?).await
+        }
+        Endpoint::CreateTicket => tickets::create(app, request).await,
+        _ => Err(ApiError::unauthorized()),
     }
 }
 
@@ -329,6 +409,13 @@ mod tests {
             Some(Endpoint::ListRemovals)
         );
         assert_eq!(route("GET", &["relay"]), Some(Endpoint::GetRelay));
+        assert_eq!(
+            route("GET", &["phone-pairings", "p", "offer"]),
+            Some(Endpoint::OfferPhonePairing)
+        );
+        assert_eq!(route("POST", &["phone-pairings", "p", "offer"]), None);
+        assert_eq!(route("GET", &["phone-pairings"]), None);
+        assert_eq!(route("GET", &["device-tickets"]), None);
         assert_eq!(route("PUT", &["assets", "a"]), None);
         assert_eq!(route("PATCH", &["account"]), None);
         assert_eq!(route("GET", &["records", "note"]), None);
@@ -363,8 +450,22 @@ mod tests {
             Endpoint::BeginAsset,
             Endpoint::DeleteAsset,
             Endpoint::GetRelay,
+            Endpoint::OpenPhonePairing,
+            Endpoint::GetPhonePairing,
+            Endpoint::RevealPhonePairing,
+            Endpoint::AnswerPhonePairing,
+            Endpoint::CancelPhonePairing,
         ] {
             assert_eq!(endpoint.needs(), Needs::Device, "{endpoint:?}");
+        }
+        for endpoint in [
+            Endpoint::OfferPhonePairing,
+            Endpoint::JoinPhonePairing,
+            Endpoint::PollPhonePairing,
+            Endpoint::FinishPhonePairing,
+            Endpoint::CreateTicket,
+        ] {
+            assert_eq!(endpoint.needs(), Needs::Nothing, "{endpoint:?}");
         }
     }
 

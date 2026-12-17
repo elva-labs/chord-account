@@ -38,7 +38,21 @@ internal sealed class MainStack : Stack
         ["CHORD_LIMIT_WRITES_PER_HOUR"] = 1_200,
         ["CHORD_LIMIT_SEGMENTS_PER_HOUR"] = 240,
         ["CHORD_LIMIT_PAIRINGS_PER_HOUR"] = 5,
+        ["CHORD_LIMIT_PHONE_PAIRINGS_PER_HOUR"] = 10,
         ["CHORD_LIMIT_ROTATIONS_PER_HOUR"] = 5,
+    };
+
+    /// <summary>
+    /// The sync API's routes that take no token: the phone's side of a phone pairing and the device ticket. API
+    /// Gateway prefers them to the route for every other path, which checks one.
+    /// </summary>
+    internal static readonly (HttpMethod Method, string Path)[] OpenRoutes =
+    {
+        (HttpMethod.GET, "/v1/phone-pairings/{id}/offer"),
+        (HttpMethod.POST, "/v1/phone-pairings/{id}/join"),
+        (HttpMethod.POST, "/v1/phone-pairings/{id}/poll"),
+        (HttpMethod.POST, "/v1/phone-pairings/{id}/finish"),
+        (HttpMethod.POST, "/v1/device-tickets"),
     };
 
     public MainStack(Construct scope, string id, Settings settings, EdgeStack edge, IStackProps props)
@@ -70,17 +84,22 @@ internal sealed class MainStack : Stack
         });
 
         var syncHttp = NewHttpApi("SyncHttpApi", "Chord account: the sync API");
+        var sync = new HttpLambdaIntegration("Sync", api.Function);
         syncHttp.AddRoutes(new AddRoutesOptions
         {
             Path = "/v1/{proxy+}",
             Methods = new[] { HttpMethod.ANY },
-            Integration = new HttpLambdaIntegration("Sync", api.Function),
+            Integration = sync,
             Authorizer = new HttpJwtAuthorizer("Tokens", issuerUrl, new HttpJwtAuthorizerProps
             {
                 JwtAudience = new[] { Audience },
             }),
             AuthorizationScopes = new[] { Scope },
         });
+        foreach (var (method, path) in OpenRoutes)
+        {
+            syncHttp.AddRoutes(new AddRoutesOptions { Path = path, Methods = new[] { method }, Integration = sync });
+        }
 
         _ = new Rule(this, "Sweep", new RuleProps
         {
@@ -170,6 +189,15 @@ internal sealed class MainStack : Stack
             new Dictionary<string, object>
             {
                 ["ForAllValues:StringEquals"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { "DEVICECODE" } },
+                ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
+            });
+        // Redeems a device ticket: the API writes it, and the issuer reads it as it deletes it.
+        issuer.Allow(
+            new[] { "dynamodb:DeleteItem", "dynamodb:GetItem" },
+            new[] { storage.AccountTable.TableArn },
+            new Dictionary<string, object>
+            {
+                ["ForAllValues:StringLike"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { "TICKET#*" } },
                 ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
             });
         // What the OpenIddict stores call while serving requests. The issuer neither sets the table up nor prunes it,
