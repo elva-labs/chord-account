@@ -265,7 +265,7 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_LIMIT_SEGMENTS_PER_HOUR` | Segments begun an hour: 240. |
 | `CHORD_LIMIT_PAIRINGS_PER_HOUR` | Pairings started an hour: 5. |
 | `CHORD_LIMIT_PHONE_PAIRINGS_PER_HOUR` | Phone pairings opened an hour: 10. |
-| `CHORD_LIMIT_LABELS_PER_HOUR` | Device labels written an hour: 120. |
+| `CHORD_LIMIT_LABELS_PER_HOUR` | Device labels written an hour, by registering again included: 120. |
 | `CHORD_LIMIT_ROTATIONS_PER_HOUR` | Rotations of the account key an hour: 5. |
 | `CHORD_LIMIT_RESETS_PER_HOUR` | Resets an hour: 2. |
 | `CHORD_LIMIT_DELETIONS_PER_HOUR` | Account deletions an hour by one GitHub user: 2. |

@@ -2761,6 +2761,14 @@ async fn labels_are_counted_by_the_hour() {
             .error(429, ErrorCode::RateLimited);
         assert!(limited.retry_after.is_some_and(|seconds| seconds <= 3600));
     }
+    // Registering again writes the label too, while a device new to the
+    // account is not held up.
+    account
+        .send(b, "POST", "/v1/devices", account.registration(b))
+        .await
+        .error(429, ErrorCode::RateLimited);
+    account.register(device(4)).await;
+    assert_eq!(account.counted("labels").await, 2);
     // A Chord version alone is still taken.
     let report = UpdateDevice {
         chord_version: Some("1.5.0".into()),
@@ -2775,6 +2783,8 @@ async fn labels_are_counted_by_the_hour() {
         .rename(a, b, b"three")
         .await
         .ok::<chord_account_wire::Device>(200);
+    account.register(b).await;
+    assert_eq!(account.counted("labels").await, 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

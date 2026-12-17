@@ -87,7 +87,9 @@ pub async fn list_removals(ctx: &Context<'_>) -> Result<Response> {
 }
 
 /// Registers the caller's device with a certificate signed by the account's
-/// key. A device that registers again keeps its sealed key and its place.
+/// key. A device that registers again keeps its sealed key and its place,
+/// and counts as writing its label, which one sign-in could otherwise do
+/// without end.
 pub async fn register(ctx: &Context<'_>) -> Result<Response> {
     let registration: RegisterDevice = ctx.request.json()?;
     check_size("The label", registration.label.0.len(), LABEL_BYTES)?;
@@ -124,6 +126,7 @@ pub async fn register(ctx: &Context<'_>) -> Result<Response> {
             Some(existing) => {
                 registered.sealed = existing.sealed.clone();
                 registered.registered = existing.registered;
+                count_label(ctx, &mut write)?;
                 write.meta = MetaUpdate::default().add("devices_version", 1);
             }
             None => {

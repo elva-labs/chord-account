@@ -20,7 +20,8 @@ pub struct AccountLimits {
     pub segments_per_hour: u64,
     pub pairings_per_hour: u64,
     pub phone_pairings_per_hour: u64,
-    /// Device labels written, by a rename or under a new epoch.
+    /// Device labels written, by a rename, under a new epoch or by a device
+    /// that registers again.
     pub labels_per_hour: u64,
     pub rotations_per_hour: u64,
     pub resets_per_hour: u64,
