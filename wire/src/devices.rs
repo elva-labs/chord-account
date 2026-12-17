@@ -55,7 +55,9 @@ pub struct RegisterDevice {
     pub label: Bytes,
 }
 
-/// `PATCH /v1/devices/me`. Absent fields stay as they are.
+/// `PATCH /v1/devices/me` and `PATCH /v1/devices/<id>`. Absent fields stay
+/// as they are. Of another device than the caller's, only the label can be
+/// changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateDevice {
@@ -88,7 +90,8 @@ pub struct Device {
 pub struct DeviceList {
     #[serde(default)]
     pub devices: Vec<Device>,
-    /// How many times a device has registered or been removed.
+    /// Goes up each time a device registers, devices are removed, a label is
+    /// written or the keys are rotated.
     #[serde(default)]
     pub version: u64,
     /// The head of the account's removal log.

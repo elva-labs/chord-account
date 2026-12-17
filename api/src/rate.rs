@@ -1,7 +1,7 @@
 //! The hourly counters: record writes, segments and assets begun, pairings
-//! started, phone pairings opened, rotations, resets and removal statements
-//! taken for devices that are not registered, per account, and account
-//! deletions per GitHub user.
+//! started, phone pairings opened, device labels written, rotations, resets
+//! and removal statements taken for devices that are not registered, per
+//! account, and account deletions per GitHub user.
 
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::ReturnValue;
@@ -15,6 +15,7 @@ use crate::store::{self, Expr};
 pub const WRITES: &str = "writes";
 pub const PAIRINGS: &str = "pairings";
 pub const PHONE_PAIRINGS: &str = "phone-pairings";
+pub const LABELS: &str = "labels";
 pub const ROTATIONS: &str = "rotations";
 pub const RESETS: &str = "resets";
 pub const SEGMENTS: &str = "segments";

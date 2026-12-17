@@ -2445,6 +2445,311 @@ async fn a_device_and_its_sizes() {
     account.register(c).await;
 }
 
+/// An update that gives a device `label`.
+fn named(label: &[u8]) -> UpdateDevice {
+    UpdateDevice {
+        chord_version: None,
+        label: Some(Bytes::from(label.to_vec())),
+    }
+}
+
+impl Account {
+    async fn rename(&self, by: Id, device: Id, label: &[u8]) -> Answer {
+        self.send(by, "PATCH", &format!("/v1/devices/{device}"), named(label))
+            .await
+    }
+
+    /// The label the device list gives `device`.
+    async fn label(&self, reader: Id, device: Id) -> Bytes {
+        let list: DeviceList = self.get(reader, "/v1/devices").await.ok(200);
+        let listed = list.devices.into_iter().find(|one| one.id == device);
+        listed.expect("the device is listed").label
+    }
+
+    /// The devices version and the feed position.
+    async fn position(&self) -> (String, String) {
+        let meta = self.item(&self.pk(), "META").await.expect("META");
+        let number = |name: &str| meta[name].as_n().expect("a number").clone();
+        (number("devices_version"), number("feed"))
+    }
+}
+
+#[tokio::test]
+async fn a_device_renames_another() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.register(c).await;
+    let before: DeviceList = account.get(c, "/v1/devices").await.ok(200);
+    let since = account
+        .get(c, "/v1/changes?since=0")
+        .await
+        .ok::<Changes>(200)
+        .next_since;
+
+    let renamed: chord_account_wire::Device = account.rename(a, b, b"studio").await.ok(200);
+    assert_eq!(renamed.id, b);
+    assert_eq!(renamed.label, Bytes::from(b"studio".to_vec()));
+    assert!(!renamed.current);
+
+    // Nothing but the label of the one device changed.
+    let after: DeviceList = account.get(c, "/v1/devices").await.ok(200);
+    let mut expected = before.clone();
+    expected.version += 1;
+    for listed in &mut expected.devices {
+        if listed.id == b {
+            listed.label = Bytes::from(b"studio".to_vec());
+        }
+    }
+    assert_eq!(after, expected);
+
+    // The others learn of it from the feed, once.
+    let changes: Changes = account
+        .get(c, &format!("/v1/changes?since={since}"))
+        .await
+        .ok(200);
+    assert!(
+        matches!(
+            &changes.changes[..],
+            [Change::Device { device_id, removed: false, .. }] if *device_id == b
+        ),
+        "{changes:?}"
+    );
+
+    // The renamed device is still one of the account's, and a machine
+    // signed in with `chord-remote` renames another too.
+    account.get(b, "/v1/records").await.ok::<Value>(200);
+    account
+        .call_as(
+            "chord-remote",
+            b,
+            "PATCH",
+            &format!("/v1/devices/{a}"),
+            Some(serde_json::to_value(named(b"laptop")).unwrap()),
+        )
+        .await
+        .ok::<chord_account_wire::Device>(200);
+    assert_eq!(account.label(c, a).await, Bytes::from(b"laptop".to_vec()));
+}
+
+#[tokio::test]
+async fn a_device_renames_itself() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.register(b).await;
+    let (version, feed) = account.position().await;
+
+    // A Chord version alone tells the others nothing.
+    let report = UpdateDevice {
+        chord_version: Some("1.5.0".into()),
+        label: None,
+    };
+    let updated: chord_account_wire::Device = account
+        .send(a, "PATCH", "/v1/devices/me", report.clone())
+        .await
+        .ok(200);
+    assert_eq!(updated.chord_version, "1.5.0");
+    assert_eq!(account.position().await, (version, feed.clone()));
+
+    // A label does, by `me` and by the device's own id.
+    for (path, label) in [
+        ("/v1/devices/me".to_owned(), b"one"),
+        (format!("/v1/devices/{a}"), b"two"),
+    ] {
+        let since = account.position().await.1;
+        let version = account.position().await.0;
+        let updated: chord_account_wire::Device =
+            account.send(a, "PATCH", &path, named(label)).await.ok(200);
+        assert!(updated.current);
+        assert_eq!(updated.label, Bytes::from(label.to_vec()));
+        assert_eq!(updated.chord_version, "1.5.0");
+        let moved = account.position().await.0;
+        assert_eq!(
+            moved.parse::<u64>().unwrap(),
+            version.parse::<u64>().unwrap() + 1
+        );
+        let changes: Changes = account
+            .get(b, &format!("/v1/changes?since={since}"))
+            .await
+            .ok(200);
+        assert!(
+            matches!(
+                &changes.changes[..],
+                [Change::Device { device_id, removed: false, .. }] if *device_id == a
+            ),
+            "{changes:?}"
+        );
+    }
+    // The device's own id takes its Chord version too.
+    account
+        .send(a, "PATCH", &format!("/v1/devices/{a}"), report)
+        .await
+        .ok::<chord_account_wire::Device>(200);
+}
+
+#[tokio::test]
+async fn renames_that_are_refused() {
+    let Some(mut account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, gone, unknown) = (device(1), device(2), device(3), device(4));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.register(gone).await;
+    let removed = account
+        .call(a, "DELETE", &format!("/v1/devices/{gone}"), None)
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    let before = account.position().await;
+    let label = account.label(a, b).await;
+
+    // A device that was removed, one that never was, and no id at all.
+    for id in [gone.to_string(), unknown.to_string(), "x".to_owned()] {
+        account
+            .send(a, "PATCH", &format!("/v1/devices/{id}"), named(b"a name"))
+            .await
+            .error(404, ErrorCode::NotFound);
+    }
+    // By a removed device, and by one that is not registered.
+    account
+        .rename(gone, b, b"a name")
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+    account
+        .rename(unknown, b, b"a name")
+        .await
+        .error(403, ErrorCode::DeviceRequired);
+
+    // A label is held to the same checks by either path.
+    let path = format!("/v1/devices/{b}");
+    for path in ["/v1/devices/me", &path] {
+        account
+            .send(a, "PATCH", path, named(&[1; 1025]))
+            .await
+            .error(413, ErrorCode::TooLarge);
+        for label in [json!("not base64!"), json!(7)] {
+            account
+                .send(a, "PATCH", path, json!({ "label": label }))
+                .await
+                .error(400, ErrorCode::BadRequest);
+        }
+    }
+    // Another device's Chord version is its own to report, and an update
+    // of another device without a label changes nothing.
+    for update in [
+        json!({"chord_version": "9.0.0"}),
+        json!({"chord_version": "9.0.0", "label": Bytes::from(b"a name".to_vec())}),
+        json!({}),
+    ] {
+        account
+            .send(a, "PATCH", &path, update)
+            .await
+            .error(400, ErrorCode::BadRequest);
+    }
+    assert_eq!(account.position().await, before);
+    assert_eq!(account.label(a, b).await, label);
+
+    // Another account in the same table, whose device names `b` by its id.
+    let (first, other) = (account.id, Id::from([0xB0; 16]));
+    put_meta(&account.app.db, &account.app.config.table, other).await;
+    account.id = other;
+    let stranger = device(5);
+    account.first_machine(stranger).await;
+    let there = account.position().await;
+    account
+        .rename(stranger, b, b"stolen")
+        .await
+        .error(404, ErrorCode::NotFound);
+    assert_eq!(account.position().await, there);
+    assert!(
+        account
+            .item(&account.pk(), &format!("DEVICE#{b}"))
+            .await
+            .is_none()
+    );
+    account.id = first;
+    assert_eq!(account.position().await, before);
+    assert_eq!(account.label(a, b).await, label);
+}
+
+#[tokio::test]
+async fn labels_are_counted_by_the_hour() {
+    let Some(account) = account(&[("CHORD_LIMIT_LABELS_PER_HOUR", "2")]).await else {
+        return;
+    };
+    let (a, b) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.register(b).await;
+    // One refused for its size is not counted.
+    account
+        .rename(a, b, &[1; 1025])
+        .await
+        .error(413, ErrorCode::TooLarge);
+    account
+        .rename(a, b, b"one")
+        .await
+        .ok::<chord_account_wire::Device>(200);
+    account
+        .send(b, "PATCH", "/v1/devices/me", named(b"two"))
+        .await
+        .ok::<chord_account_wire::Device>(200);
+    // The account's devices share the count, whichever is named.
+    for path in ["/v1/devices/me".to_owned(), format!("/v1/devices/{b}")] {
+        let limited = account
+            .send(a, "PATCH", &path, named(b"three"))
+            .await
+            .error(429, ErrorCode::RateLimited);
+        assert!(limited.retry_after.is_some_and(|seconds| seconds <= 3600));
+    }
+    // A Chord version alone is still taken.
+    let report = UpdateDevice {
+        chord_version: Some("1.5.0".into()),
+        label: None,
+    };
+    account
+        .send(a, "PATCH", "/v1/devices/me", report)
+        .await
+        .ok::<chord_account_wire::Device>(200);
+    account.app.clock.advance(3600);
+    account
+        .rename(a, b, b"three")
+        .await
+        .ok::<chord_account_wire::Device>(200);
+}
+
+#[tokio::test]
+async fn a_rename_and_other_writes_at_once() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.register(b).await;
+    let path = format!("/v1/devices/{b}");
+    let (one, two, removed) = tokio::join!(
+        account.rename(a, b, b"one"),
+        account.put_record(a, "x", 0, b"body".to_vec()),
+        account.call(a, "DELETE", &path, None),
+    );
+    // The rename lands before the removal or is refused after it, and never
+    // brings the device back.
+    assert!(matches!(one.status, 200 | 404), "{}", one.body);
+    two.ok::<WriteResult>(200);
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    assert!(
+        account
+            .item(&account.pk(), &format!("DEVICE#{b}"))
+            .await
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn a_pairing_at_its_edges() {
     let Some(account) = account(&[("CHORD_LIMIT_PAIRINGS_PER_HOUR", "2")]).await else {
