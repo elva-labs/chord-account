@@ -12,6 +12,7 @@ use crate::auth;
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
+use crate::rate;
 use crate::removals;
 use crate::store::{self, Attrs, Expr, Range, StoredDevice};
 
@@ -210,7 +211,8 @@ pub async fn update_me(ctx: &Context<'_>) -> Result<Response> {
 /// A device that is not registered, because it was removed or never
 /// finished registering, is answered as not found, unless the body carries
 /// a statement of its removal by the caller: that statement joins the log
-/// under the same checks, and the device is marked removed again.
+/// under the same checks, within an hourly limit, and the device is marked
+/// removed again.
 pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
     let request: RemoveDevice = ctx.request.json_or_default()?;
     let account = ctx.account();
@@ -261,6 +263,17 @@ pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
             removed: true,
         });
         if !statements.is_empty() {
+            // A statement for any id verifies, and the log is never trimmed,
+            // so those for devices that are not registered are limited.
+            if registered.is_none() {
+                rate::count_in(
+                    &mut write,
+                    ctx.app,
+                    &account,
+                    rate::UNREGISTERED_REMOVALS,
+                    ctx.app.config.limits.unregistered_removals_per_hour,
+                )?;
+            }
             let by = StoredDevice::from_item(&by.ok_or_else(feed::device_removed)?)?;
             let head = removals::check(&account, &meta.removals, &statements, &by)?;
             removals::add(

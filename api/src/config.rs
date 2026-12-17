@@ -21,6 +21,8 @@ pub struct AccountLimits {
     pub pairings_per_hour: u64,
     pub rotations_per_hour: u64,
     pub resets_per_hour: u64,
+    /// Removal statements taken for devices that are not registered.
+    pub unregistered_removals_per_hour: u64,
     /// Account deletions an hour, counted per GitHub user.
     pub deletions_per_hour: u64,
 }
@@ -42,6 +44,7 @@ impl Default for AccountLimits {
             pairings_per_hour: 5,
             rotations_per_hour: 5,
             resets_per_hour: 2,
+            unregistered_removals_per_hour: 2,
             deletions_per_hour: 2,
         }
     }
@@ -189,6 +192,10 @@ impl Config {
                 defaults.rotations_per_hour,
             )?,
             resets_per_hour: number("CHORD_LIMIT_RESETS_PER_HOUR", defaults.resets_per_hour)?,
+            unregistered_removals_per_hour: number(
+                "CHORD_LIMIT_UNREGISTERED_REMOVALS_PER_HOUR",
+                defaults.unregistered_removals_per_hour,
+            )?,
             deletions_per_hour: number(
                 "CHORD_LIMIT_DELETIONS_PER_HOUR",
                 defaults.deletions_per_hour,
@@ -304,6 +311,7 @@ mod tests {
         assert_eq!(config.limits.total_record_bytes, 4_294_967_296);
         assert_eq!(config.limits.total_asset_bytes, 268_435_456);
         assert_eq!(config.limits.resets_per_hour, 2);
+        assert_eq!(config.limits.unregistered_removals_per_hour, 2);
         assert_eq!(config.limits.deletions_per_hour, 2);
         assert_eq!(config.read_items, 4_000);
         assert_eq!(config.min_version, "0.0.0");
@@ -320,6 +328,7 @@ mod tests {
             ("CHORD_LIMIT_ROTATIONS_PER_HOUR", "4"),
             ("CHORD_LIMIT_RESETS_PER_HOUR", "9"),
             ("CHORD_LIMIT_DELETIONS_PER_HOUR", "3"),
+            ("CHORD_LIMIT_UNREGISTERED_REMOVALS_PER_HOUR", "6"),
             ("CHORD_MIN_VERSION", "1.4.0"),
         ])
         .unwrap();
@@ -329,6 +338,7 @@ mod tests {
         assert_eq!(config.limits.rotations_per_hour, 4);
         assert_eq!(config.limits.resets_per_hour, 9);
         assert_eq!(config.limits.deletions_per_hour, 3);
+        assert_eq!(config.limits.unregistered_removals_per_hour, 6);
         assert_eq!(config.min_version, "1.4.0");
     }
 

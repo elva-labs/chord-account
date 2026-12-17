@@ -4841,3 +4841,51 @@ async fn a_kept_removal_of_a_device_already_gone() {
     assert_eq!(count().await, devices);
     assert_eq!(account.relay.ended(), [b.to_string()]);
 }
+
+#[tokio::test]
+async fn kept_removals_of_unregistered_devices_are_limited_an_hour() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.register(b).await;
+    let unseen = |n: u8| Id::from([0xE0 + n; 16]);
+
+    // A statement the log refuses does not count.
+    let ahead = RemovalHead {
+        seq: 1,
+        hash: Fixed::from([0; 32]),
+    };
+    account
+        .remove_device(a, unseen(0), account.removal(a, unseen(0), &ahead))
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+    let mut head = RemovalHead::EMPTY;
+    for n in 1..=2 {
+        let removal = account.removal(a, unseen(n), &head);
+        let taken = account.remove_device(a, unseen(n), removal.clone()).await;
+        assert_eq!(taken.status, 204, "{}", taken.body);
+        head = head_after(&account, &removal);
+    }
+    account
+        .remove_device(a, unseen(3), account.removal(a, unseen(3), &head))
+        .await
+        .error(429, ErrorCode::RateLimited);
+    assert_eq!(account.sort_keys("REMOVAL#").await.len(), 2);
+    assert_eq!(account.head(a).await, head);
+    assert!(account.relay.ended().is_empty());
+
+    // A removal of a registered device is not held by it.
+    let removal = account.removal(a, b, &head);
+    let taken = account.remove_device(a, b, removal.clone()).await;
+    assert_eq!(taken.status, 204, "{}", taken.body);
+    head = head_after(&account, &removal);
+    assert_eq!(account.relay.ended(), [b.to_string()]);
+
+    account.app.clock.advance(3600);
+    let removal = account.removal(a, unseen(3), &head);
+    let taken = account.remove_device(a, unseen(3), removal).await;
+    assert_eq!(taken.status, 204, "{}", taken.body);
+    assert_eq!(account.sort_keys("REMOVAL#").await.len(), 4);
+}
