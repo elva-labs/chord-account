@@ -193,19 +193,23 @@ fn set_fields(update: &UpdateDevice) -> (String, Expr) {
     (format!("SET {}", sets.join(", ")), expr)
 }
 
+/// Counts a label in the write that makes it.
+fn count_label<T>(ctx: &Context<'_>, write: &mut Write<T>) -> Result<()> {
+    rate::count_in(
+        write,
+        ctx.app,
+        &ctx.account(),
+        rate::LABELS,
+        ctx.app.config.limits.labels_per_hour,
+    )
+}
+
 /// Writes an update that carries a label, within the hourly limit. The
 /// device is looked up in the caller's account, so one of another account
 /// is not found.
 async fn rename(ctx: &Context<'_>, device: &Id, update: &UpdateDevice) -> Result<StoredDevice> {
     let account = ctx.account();
     let caller = ctx.caller.device_id();
-    rate::count(
-        ctx.app,
-        &account,
-        rate::LABELS,
-        ctx.app.config.limits.labels_per_hour,
-    )
-    .await?;
     let gone = || {
         if *device == caller {
             feed::device_removed()
@@ -227,6 +231,7 @@ async fn rename(ctx: &Context<'_>, device: &Id, update: &UpdateDevice) -> Result
         if *device != caller {
             write.needs_device(ctx.app, &account, &caller)?;
         }
+        count_label(ctx, &mut write)?;
         let (expression, expr) = set_fields(update);
         write.guard(
             feed::update_existing(ctx.app, key, expression, expr)?,

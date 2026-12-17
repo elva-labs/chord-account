@@ -2733,11 +2733,18 @@ async fn labels_are_counted_by_the_hour() {
     let (a, b) = (device(1), device(2));
     account.first_machine(a).await;
     account.register(b).await;
-    // One refused for its size is not counted.
+    // One refused for its size or for its device is not counted.
     account
         .rename(a, b, &[1; 1025])
         .await
         .error(413, ErrorCode::TooLarge);
+    for _ in 0..3 {
+        account
+            .rename(a, device(3), b"a name")
+            .await
+            .error(404, ErrorCode::NotFound);
+    }
+    assert_eq!(account.counted("labels").await, 0);
     account
         .rename(a, b, b"one")
         .await
@@ -2770,31 +2777,67 @@ async fn labels_are_counted_by_the_hour() {
         .ok::<chord_account_wire::Device>(200);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_rename_and_other_writes_at_once() {
     let Some(account) = account(&[]).await else {
         return;
     };
-    let (a, b) = (device(1), device(2));
+    let (a, b, c) = (device(1), device(2), device(3));
     account.first_machine(a).await;
     account.register(b).await;
-    let path = format!("/v1/devices/{b}");
-    let (one, two, removed) = tokio::join!(
-        account.rename(a, b, b"one"),
-        account.put_record(a, "x", 0, b"body".to_vec()),
-        account.call(a, "DELETE", &path, None),
-    );
-    // The rename lands before the removal or is refused after it, and never
-    // brings the device back.
-    assert!(matches!(one.status, 200 | 404), "{}", one.body);
-    two.ok::<WriteResult>(200);
-    assert_eq!(removed.status, 204, "{}", removed.body);
-    assert!(
-        account
-            .item(&account.pk(), &format!("DEVICE#{b}"))
-            .await
-            .is_none()
-    );
+    account.register(c).await;
+    let rename = |device: Id| {
+        let body = serde_json::to_value(named(b"renamed")).unwrap();
+        account.event(a, "PATCH", &format!("/v1/devices/{device}"), Some(body))
+    };
+    let gone = async |device: Id| {
+        let sk = format!("DEVICE#{device}");
+        account.item(&account.pk(), &sk).await.is_none()
+    };
+
+    // Another write lands after the rename read the account: the rename is
+    // made again, and counts once.
+    let settings = serde_json::to_value(AccountSettings {
+        transcript_retention_days: Some(30),
+    })
+    .unwrap();
+    let event = account.event(b, "PUT", "/v1/account/settings", Some(settings));
+    let (app, status) = account.with_between(event);
+    let renamed = handle(&app, rename(b)).await;
+    assert_eq!(status.load(Ordering::SeqCst), 200);
+    assert_eq!(renamed["statusCode"], 200, "{renamed}");
+    assert_eq!(account.counted("labels").await, 1);
+
+    // The device is removed there: the rename is refused and not counted.
+    let event = account.event(a, "DELETE", &format!("/v1/devices/{b}"), None);
+    let (app, status) = account.with_between(event);
+    let refused = handle(&app, rename(b)).await;
+    assert_eq!(status.load(Ordering::SeqCst), 204);
+    assert_eq!(refused["statusCode"], 404, "{refused}");
+    assert!(gone(b).await);
+
+    // The device's item goes with the feed left where it was, so nothing but
+    // the rename's own condition on the item refuses it.
+    let before = account.position().await;
+    let delete = {
+        let app = account.app.clone();
+        let pk = account.pk();
+        async move || {
+            app.db
+                .delete_item()
+                .table_name(&app.config.table)
+                .key("pk", AttributeValue::S(pk))
+                .key("sk", AttributeValue::S(format!("DEVICE#{c}")))
+                .send()
+                .await
+                .expect("the item is deleted");
+        }
+    };
+    let refused = handle(&account.between(delete), rename(c)).await;
+    assert_eq!(refused["statusCode"], 404, "{refused}");
+    assert!(gone(c).await);
+    assert_eq!(account.position().await, before);
+    assert_eq!(account.counted("labels").await, 1);
 }
 
 #[tokio::test]
@@ -4307,7 +4350,8 @@ async fn deletions_limited_per_github_user() {
 /// Runs a step once, as the first transaction with a condition check is
 /// about to be sent: in the sweep, between its reads of a due upload and the
 /// transaction that deletes what the upload was begun for, and in a phone
-/// pairing's cancel, between its read of the pairing and its write.
+/// pairing's cancel and a rename of another device, between the read of what
+/// each changes and its write.
 struct Between(Mutex<Option<Box<dyn FnOnce() + Send>>>);
 
 impl std::fmt::Debug for Between {
@@ -4348,24 +4392,29 @@ impl Account {
     /// is answered with. It needs a runtime of several threads.
     fn with_between(&self, event: Value) -> (App, Arc<AtomicU16>) {
         let status = Arc::new(AtomicU16::new(0));
-        let request = {
+        let app = self.between({
             let app = self.app.clone();
             let status = status.clone();
-            move || {
-                let response = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(handle(&app, event))
-                });
+            async move || {
+                let response = handle(&app, event).await;
                 let code = response["statusCode"].as_u64().expect("a status");
                 status.store(code as u16, Ordering::SeqCst);
             }
-        };
-        let between = Between(Mutex::new(Some(Box::new(request))));
+        });
+        (app, status)
+    }
+
+    /// The app with `step` run between its reads and its first transaction
+    /// with a condition check. It needs a runtime of several threads.
+    fn between(&self, step: impl AsyncFnOnce() + Send + 'static) -> App {
+        let between = Between(Mutex::new(Some(Box::new(move || {
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(step()));
+        }))));
         let db = self.app.db.config().to_builder().interceptor(between);
-        let app = App {
+        App {
             db: aws_sdk_dynamodb::Client::from_conf(db.build()),
             ..self.app.clone()
-        };
-        (app, status)
+        }
     }
 }
 
