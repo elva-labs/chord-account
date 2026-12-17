@@ -20,6 +20,9 @@ pub struct AccountLimits {
     pub segments_per_hour: u64,
     pub pairings_per_hour: u64,
     pub phone_pairings_per_hour: u64,
+    /// Device labels written, by a rename, under a new epoch or by a device
+    /// that registers again.
+    pub labels_per_hour: u64,
     pub rotations_per_hour: u64,
     pub resets_per_hour: u64,
     /// Removal statements taken for devices that are not registered.
@@ -44,6 +47,7 @@ impl Default for AccountLimits {
             segments_per_hour: 240,
             pairings_per_hour: 5,
             phone_pairings_per_hour: 10,
+            labels_per_hour: 120,
             rotations_per_hour: 5,
             resets_per_hour: 2,
             unregistered_removals_per_hour: 2,
@@ -196,6 +200,7 @@ impl Config {
                 "CHORD_LIMIT_PHONE_PAIRINGS_PER_HOUR",
                 defaults.phone_pairings_per_hour,
             )?,
+            labels_per_hour: number("CHORD_LIMIT_LABELS_PER_HOUR", defaults.labels_per_hour)?,
             rotations_per_hour: number(
                 "CHORD_LIMIT_ROTATIONS_PER_HOUR",
                 defaults.rotations_per_hour,
@@ -320,6 +325,7 @@ mod tests {
         assert_eq!(config.limits.total_record_bytes, 4_294_967_296);
         assert_eq!(config.limits.total_asset_bytes, 268_435_456);
         assert_eq!(config.limits.phone_pairings_per_hour, 10);
+        assert_eq!(config.limits.labels_per_hour, 120);
         assert_eq!(config.limits.resets_per_hour, 2);
         assert_eq!(config.limits.unregistered_removals_per_hour, 2);
         assert_eq!(config.limits.deletions_per_hour, 2);
@@ -336,6 +342,7 @@ mod tests {
             ("CHORD_LIMIT_DEVICES", "3"),
             ("CHORD_LIMIT_PAIRINGS_PER_HOUR", "2"),
             ("CHORD_LIMIT_PHONE_PAIRINGS_PER_HOUR", "6"),
+            ("CHORD_LIMIT_LABELS_PER_HOUR", "8"),
             ("CHORD_LIMIT_ROTATIONS_PER_HOUR", "4"),
             ("CHORD_LIMIT_RESETS_PER_HOUR", "9"),
             ("CHORD_LIMIT_DELETIONS_PER_HOUR", "3"),
@@ -347,6 +354,7 @@ mod tests {
         assert_eq!(config.limits.devices, 3);
         assert_eq!(config.limits.pairings_per_hour, 2);
         assert_eq!(config.limits.phone_pairings_per_hour, 6);
+        assert_eq!(config.limits.labels_per_hour, 8);
         assert_eq!(config.limits.rotations_per_hour, 4);
         assert_eq!(config.limits.resets_per_hour, 9);
         assert_eq!(config.limits.deletions_per_hour, 3);

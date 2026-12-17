@@ -152,13 +152,6 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
     let account = ctx.account();
     let caller = ctx.caller.device_id();
     let statement = &request.statement;
-    rate::count(
-        ctx.app,
-        &account,
-        rate::ROTATIONS,
-        ctx.app.config.limits.rotations_per_hour,
-    )
-    .await?;
     let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
         let keys = store::load_keys(ctx.app, &account)
             .await?
@@ -190,6 +183,13 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
         }
 
         let mut write = Write::new(());
+        rate::count_in(
+            &mut write,
+            ctx.app,
+            &account,
+            rate::ROTATIONS,
+            ctx.app.config.limits.rotations_per_hour,
+        )?;
         let new_keys = StoredKeys {
             aspk: statement.aspk.clone(),
             keyring: request.keyring.clone(),

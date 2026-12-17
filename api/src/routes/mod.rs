@@ -83,6 +83,7 @@ enum Endpoint {
     ListDevices,
     ListRemovals,
     RegisterDevice,
+    UpdateMe,
     UpdateDevice,
     RemoveMe,
     RemoveDevice,
@@ -182,7 +183,8 @@ fn route(method: &str, segments: &[&str]) -> Option<Endpoint> {
         ("GET", ["devices"]) => ListDevices,
         ("GET", ["devices", "removals"]) => ListRemovals,
         ("POST", ["devices"]) => RegisterDevice,
-        ("PATCH", ["devices", "me"]) => UpdateDevice,
+        ("PATCH", ["devices", "me"]) => UpdateMe,
+        ("PATCH", ["devices", _]) => UpdateDevice,
         ("DELETE", ["devices", "me"]) => RemoveMe,
         ("GET", ["devices", "me", "sealed-key"]) => SealedKey,
         ("DELETE", ["devices", _]) => RemoveDevice,
@@ -291,7 +293,8 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         ListDevices => devices::list(&context).await,
         ListRemovals => devices::list_removals(&context).await,
         RegisterDevice => devices::register(&context).await,
-        UpdateDevice => devices::update_me(&context).await,
+        UpdateMe => devices::update(&context, context.caller.device_id()).await,
+        UpdateDevice => devices::update(&context, parse_id(path[1])?).await,
         RemoveMe => devices::remove(&context, context.caller.device_id()).await,
         RemoveDevice => devices::remove(&context, parse_id(path[1])?).await,
         ListRecords => records::list(&context).await,
@@ -384,6 +387,11 @@ mod tests {
             route("DELETE", &["devices", "me"]),
             Some(Endpoint::RemoveMe)
         );
+        assert_eq!(route("PATCH", &["devices", "me"]), Some(Endpoint::UpdateMe));
+        assert_eq!(
+            route("PATCH", &["devices", "AAAAAAAAAAAAAAAAAAAAAA"]),
+            Some(Endpoint::UpdateDevice)
+        );
         assert_eq!(
             route("DELETE", &["devices", "AAAAAAAAAAAAAAAAAAAAAA"]),
             Some(Endpoint::RemoveDevice)
@@ -439,6 +447,8 @@ mod tests {
         for endpoint in [
             Endpoint::DeleteAccount,
             Endpoint::RotateKeys,
+            Endpoint::UpdateMe,
+            Endpoint::UpdateDevice,
             Endpoint::ListRemovals,
             Endpoint::ListRecords,
             Endpoint::Changes,

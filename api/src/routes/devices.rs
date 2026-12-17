@@ -87,7 +87,9 @@ pub async fn list_removals(ctx: &Context<'_>) -> Result<Response> {
 }
 
 /// Registers the caller's device with a certificate signed by the account's
-/// key. A device that registers again keeps its sealed key and its place.
+/// key. A device that registers again keeps its sealed key and its place,
+/// and counts as writing its label, which one sign-in could otherwise do
+/// without end.
 pub async fn register(ctx: &Context<'_>) -> Result<Response> {
     let registration: RegisterDevice = ctx.request.json()?;
     check_size("The label", registration.label.0.len(), LABEL_BYTES)?;
@@ -124,6 +126,7 @@ pub async fn register(ctx: &Context<'_>) -> Result<Response> {
             Some(existing) => {
                 registered.sealed = existing.sealed.clone();
                 registered.registered = existing.registered;
+                count_label(ctx, &mut write)?;
                 write.meta = MetaUpdate::default().add("devices_version", 1);
             }
             None => {
@@ -148,39 +151,120 @@ pub async fn register(ctx: &Context<'_>) -> Result<Response> {
     Response::json(201, &committed.value.to_wire(account, true))
 }
 
-/// Writes the caller's Chord version and label, which change nothing other
-/// machines act on, so the feed is left alone.
-pub async fn update_me(ctx: &Context<'_>) -> Result<Response> {
+/// Writes the label of any of the account's devices, or the Chord version of
+/// the caller's own. A label is a change other devices show, so it moves the
+/// devices version and the feed; a Chord version alone changes nothing they
+/// act on and moves neither.
+pub async fn update(ctx: &Context<'_>, device: Id) -> Result<Response> {
     let update: UpdateDevice = ctx.request.json()?;
-    let account = ctx.account();
-    let mut expr = Expr::default();
-    let pk = expr.name("pk");
-    let mut sets = Vec::new();
+    let own = device == ctx.caller.device_id();
     if let Some(version) = &update.chord_version {
         check_size("The Chord version", version.len(), VERSION_BYTES)?;
+    }
+    if let Some(label) = &update.label {
+        check_size("The label", label.0.len(), LABEL_BYTES)?;
+    }
+    if !own && (update.chord_version.is_some() || update.label.is_none()) {
+        return Err(ApiError::bad_request(
+            "The label is all that can be changed of another device.",
+        ));
+    }
+    let updated = if update.label.is_some() {
+        rename(ctx, &device, &update).await?
+    } else if update.chord_version.is_some() {
+        report_version(ctx, &update).await?
+    } else {
+        ctx.caller.device()?.clone()
+    };
+    Response::ok(&updated.to_wire(ctx.account(), own))
+}
+
+/// The update expression that writes the fields `update` carries.
+fn set_fields(update: &UpdateDevice) -> (String, Expr) {
+    let mut expr = Expr::default();
+    let mut sets = Vec::new();
+    if let Some(version) = &update.chord_version {
         let name = expr.name("chord_version");
         let value = expr.value(store::s(version));
         sets.push(format!("{name} = {value}"));
     }
     if let Some(label) = &update.label {
-        check_size("The label", label.0.len(), LABEL_BYTES)?;
         let name = expr.name("label");
         let value = expr.value(store::b(label.0.clone()));
         sets.push(format!("{name} = {value}"));
     }
-    if sets.is_empty() {
-        return Response::ok(&ctx.caller.device()?.to_wire(account, true));
-    }
+    (format!("SET {}", sets.join(", ")), expr)
+}
+
+/// Counts a label in the write that makes it.
+fn count_label<T>(ctx: &Context<'_>, write: &mut Write<T>) -> Result<()> {
+    rate::count_in(
+        write,
+        ctx.app,
+        &ctx.account(),
+        rate::LABELS,
+        ctx.app.config.limits.labels_per_hour,
+    )
+}
+
+/// Writes an update that carries a label, within the hourly limit. The
+/// device is looked up in the caller's account, so one of another account
+/// is not found.
+async fn rename(ctx: &Context<'_>, device: &Id, update: &UpdateDevice) -> Result<StoredDevice> {
+    let account = ctx.account();
+    let caller = ctx.caller.device_id();
+    let gone = || {
+        if *device == caller {
+            feed::device_removed()
+        } else {
+            ApiError::not_found("There is no such device.")
+        }
+    };
+    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |_| {
+        let key = store::key(store::pk(&account), store::device_sk(device));
+        let item = store::get(ctx.app, key.clone()).await?.ok_or_else(gone)?;
+        let mut updated = StoredDevice::from_item(&item)?;
+        if let Some(version) = &update.chord_version {
+            updated.chord_version.clone_from(version);
+        }
+        if let Some(label) = &update.label {
+            updated.label.clone_from(label);
+        }
+        let mut write = Write::new(updated);
+        if *device != caller {
+            write.needs_device(ctx.app, &account, &caller)?;
+        }
+        count_label(ctx, &mut write)?;
+        let (expression, expr) = set_fields(update);
+        write.guard(
+            feed::update_existing(ctx.app, key, expression, expr)?,
+            gone(),
+        );
+        write.meta = MetaUpdate::default().add("devices_version", 1);
+        write.changes.push(FeedChange::Device {
+            id: *device,
+            removed: false,
+        });
+        Ok(write)
+    })
+    .await?;
+    Ok(committed.value)
+}
+
+/// Writes the Chord version the caller's device runs.
+async fn report_version(ctx: &Context<'_>, update: &UpdateDevice) -> Result<StoredDevice> {
+    let (expression, mut expr) = set_fields(update);
+    let pk = expr.name("pk");
     let result = ctx
         .app
         .db
         .update_item()
         .table_name(&ctx.app.config.table)
         .set_key(Some(store::key(
-            store::pk(&account),
+            store::pk(&ctx.account()),
             store::device_sk(&ctx.caller.device_id()),
         )))
-        .update_expression(format!("SET {}", sets.join(", ")))
+        .update_expression(expression)
         .condition_expression(format!("attribute_exists({pk})"))
         .set_expression_attribute_names(expr.names())
         .set_expression_attribute_values(expr.values())
@@ -192,7 +276,7 @@ pub async fn update_me(ctx: &Context<'_>) -> Result<Response> {
             let item = output
                 .attributes
                 .ok_or_else(|| ApiError::internal("the update returned no device"))?;
-            Response::ok(&StoredDevice::from_item(&item)?.to_wire(account, true))
+            StoredDevice::from_item(&item)
         }
         Err(error)
             if matches!(

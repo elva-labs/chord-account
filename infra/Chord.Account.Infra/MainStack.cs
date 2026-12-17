@@ -39,6 +39,7 @@ internal sealed class MainStack : Stack
         ["CHORD_LIMIT_SEGMENTS_PER_HOUR"] = 240,
         ["CHORD_LIMIT_PAIRINGS_PER_HOUR"] = 5,
         ["CHORD_LIMIT_PHONE_PAIRINGS_PER_HOUR"] = 10,
+        ["CHORD_LIMIT_LABELS_PER_HOUR"] = 120,
         ["CHORD_LIMIT_ROTATIONS_PER_HOUR"] = 5,
     };
 
