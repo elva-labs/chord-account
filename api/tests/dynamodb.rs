@@ -4725,7 +4725,19 @@ async fn a_kept_removal_of_a_device_already_gone() {
         .call(c, "DELETE", &format!("/v1/devices/{b}"), None)
         .await;
     assert_eq!(removed.status, 204, "{}", removed.body);
+    assert_eq!(account.relay.ended(), [b.to_string()]);
     let before: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+    let count = async || -> String {
+        let meta = account.item(&account.pk(), "META").await.expect("META");
+        meta["devices"].as_n().expect("a count").clone()
+    };
+    let devices = count().await;
+    assert_eq!(devices, "2");
+    let since = account
+        .get(a, "/v1/changes?since=0")
+        .await
+        .ok::<Changes>(200)
+        .next_since;
 
     // Without a statement there is nothing to remove.
     account
@@ -4741,6 +4753,15 @@ async fn a_kept_removal_of_a_device_already_gone() {
     account
         .remove_device(
             c,
+            b,
+            account.removal_signed_by(c, a, b, &RemovalHead::EMPTY),
+        )
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // Sent by the device it names as its remover, but signed by another.
+    account
+        .remove_device(
+            a,
             b,
             account.removal_signed_by(c, a, b, &RemovalHead::EMPTY),
         )
@@ -4770,6 +4791,21 @@ async fn a_kept_removal_of_a_device_already_gone() {
     assert_eq!(after.removals, head_after(&account, &kept));
     assert_eq!(after.version, before.version);
     assert_eq!(after.devices, before.devices);
+    assert_eq!(count().await, devices);
+    // Other machines learn of it from the feed, and no connection to the
+    // relay is ended for a device that was not registered.
+    let changes: Changes = account
+        .get(a, &format!("/v1/changes?since={since}"))
+        .await
+        .ok(200);
+    assert!(
+        matches!(
+            &changes.changes[..],
+            [Change::Device { device_id, removed: true, .. }] if *device_id == b
+        ),
+        "{changes:?}"
+    );
+    assert_eq!(account.relay.ended(), [b.to_string()]);
     let page = account.removals(c, "").await;
     let [listed] = &page.removals[..] else {
         panic!("one statement: {page:?}");
@@ -4802,4 +4838,6 @@ async fn a_kept_removal_of_a_device_already_gone() {
         .await
         .error(401, ErrorCode::DeviceRevoked);
     assert!(!account.registered(joiner).await);
+    assert_eq!(count().await, devices);
+    assert_eq!(account.relay.ended(), [b.to_string()]);
 }

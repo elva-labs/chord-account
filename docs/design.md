@@ -1003,7 +1003,7 @@ Before the keys exist a host refuses an `open` with a `close` whose counter is 0
 
 When a device is removed, by any of the ways [Signing out](#signing-out), [The next machine](#the-next-machine) and [A new account key](#a-new-account-key) describe, by a reset or by deleting the account, four things end its use of the relay, the fastest first:
 
-1. The API, once the removal commits, calls IoT's `DeleteConnection` for the device's client id. The device sees its connection close within a second, and its next connect is refused at step 5 of the authorizer. A call that fails is logged and left to the next two.
+1. The API, once the removal commits, calls IoT's `DeleteConnection` for the device's client id, but only when the removal deleted the device's `DEVICE` item: a client id is the bare device id, so a statement taken for a device no longer registered (see [Signed removals](#signed-removals)) ends no connection. The device sees its connection close within a second, and its next connect is refused at step 5 of the authorizer. A call that fails is logged and left to the next two.
 2. Hosts read the change on the feed, which a nudge prompts, and close the device's sessions with reason 8 and refuse new ones. A host that holds the device's signed removal does so whatever the device list says.
 3. The authorizer refuses it at the connection's next refresh, within about ten minutes.
 4. Its tokens stop working at the API at once and its refresh token at the next refresh, as for any removal.
