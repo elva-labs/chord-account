@@ -207,6 +207,10 @@ pub async fn update_me(ctx: &Context<'_>) -> Result<Response> {
 
 /// Removes a device and marks it removed, so its tokens stop working. A
 /// removal statement in the body joins the removal log in the same write.
+/// A device that is not registered, because it was removed or never
+/// finished registering, is answered as not found, unless the body carries
+/// a statement of its removal by the caller: that statement joins the log
+/// under the same checks, and the device is marked removed again.
 pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
     let request: RemoveDevice = ctx.request.json_or_default()?;
     let account = ctx.account();
@@ -223,16 +227,16 @@ pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
     feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
         let pk = store::pk(&account);
         let key = store::key(&pk, store::device_sk(&device));
-        let Some(removed) = store::get(ctx.app, key.clone()).await? else {
-            return Err(if device == caller {
-                feed::device_removed()
-            } else {
-                ApiError::not_found("There is no such device.")
-            });
-        };
+        let registered = store::get(ctx.app, key.clone()).await?;
+        if device == caller && registered.is_none() {
+            return Err(feed::device_removed());
+        }
+        if registered.is_none() && statements.is_empty() {
+            return Err(ApiError::not_found("There is no such device."));
+        }
         let mut write = Write::new(());
         let by = if device == caller {
-            Some(removed)
+            registered.clone()
         } else {
             write.needs_device(ctx.app, &account, &caller)?;
             if statements.is_empty() {
@@ -241,14 +245,16 @@ pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
                 store::get(ctx.app, store::key(&pk, store::device_sk(&caller))).await?
             }
         };
-        write.items.push(feed::delete_existing(ctx.app, key)?);
         write.items.push(feed::put(
             ctx.app,
             store::revoked_item(&account, &device, ctx.now()),
         )?);
-        write.meta = MetaUpdate::default()
-            .add("devices", -1)
-            .add("devices_version", 1);
+        if registered.is_some() {
+            write.items.push(feed::delete_existing(ctx.app, key)?);
+            write.meta = MetaUpdate::default()
+                .add("devices", -1)
+                .add("devices_version", 1);
+        }
         write.changes.push(FeedChange::Device {
             id: device,
             removed: true,
