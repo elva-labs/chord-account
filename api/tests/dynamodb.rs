@@ -6213,3 +6213,184 @@ async fn routes_without_a_token() {
         .await
         .ok::<PhonePairingOffer>(200);
 }
+
+#[tokio::test]
+async fn a_kept_removal_of_a_device_already_gone() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, c, joiner) = (device(1), device(2), device(3), device(4));
+    account.first_machine(a).await;
+    account.register(b).await;
+    account.register(c).await;
+    // `a` signs and keeps a removal of `b`, which goes before the statement
+    // reaches the account.
+    let kept = account.removal(a, b, &RemovalHead::EMPTY);
+    let removed = account
+        .call(c, "DELETE", &format!("/v1/devices/{b}"), None)
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    assert_eq!(account.relay.ended(), [b.to_string()]);
+    let before: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+    let count = async || -> String {
+        let meta = account.item(&account.pk(), "META").await.expect("META");
+        meta["devices"].as_n().expect("a count").clone()
+    };
+    let devices = count().await;
+    assert_eq!(devices, "2");
+    let since = account
+        .get(a, "/v1/changes?since=0")
+        .await
+        .ok::<Changes>(200)
+        .next_since;
+
+    // Without a statement there is nothing to remove.
+    account
+        .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
+        .await
+        .error(404, ErrorCode::NotFound);
+    // Sent by another device than the one that made it, or signed as that
+    // device by another.
+    account
+        .remove_device(c, b, kept.clone())
+        .await
+        .error(400, ErrorCode::BadRequest);
+    account
+        .remove_device(
+            c,
+            b,
+            account.removal_signed_by(c, a, b, &RemovalHead::EMPTY),
+        )
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // Sent by the device it names as its remover, but signed by another.
+    account
+        .remove_device(
+            a,
+            b,
+            account.removal_signed_by(c, a, b, &RemovalHead::EMPTY),
+        )
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // Of another device than the one the request names.
+    account
+        .remove_device(a, joiner, kept.clone())
+        .await
+        .error(400, ErrorCode::BadRequest);
+    // Not continuing the log.
+    let ahead = RemovalHead {
+        seq: 1,
+        hash: Fixed::from([0; 32]),
+    };
+    account
+        .remove_device(a, b, account.removal(a, b, &ahead))
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+    assert_eq!(account.head(a).await, RemovalHead::EMPTY);
+    assert!(account.sort_keys("REMOVAL#").await.is_empty());
+
+    // From the device that made it, after the head it was signed after.
+    let taken = account.remove_device(a, b, kept.clone()).await;
+    assert_eq!(taken.status, 204, "{}", taken.body);
+    let after: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+    assert_eq!(after.removals, head_after(&account, &kept));
+    assert_eq!(after.version, before.version);
+    assert_eq!(after.devices, before.devices);
+    assert_eq!(count().await, devices);
+    // Other machines learn of it from the feed, and no connection to the
+    // relay is ended for a device that was not registered.
+    let changes: Changes = account
+        .get(a, &format!("/v1/changes?since={since}"))
+        .await
+        .ok(200);
+    assert!(
+        matches!(
+            &changes.changes[..],
+            [Change::Device { device_id, removed: true, .. }] if *device_id == b
+        ),
+        "{changes:?}"
+    );
+    assert_eq!(account.relay.ended(), [b.to_string()]);
+    let page = account.removals(c, "").await;
+    let [listed] = &page.removals[..] else {
+        panic!("one statement: {page:?}");
+    };
+    assert_eq!(listed.removed, b);
+    assert_eq!(listed.by, a);
+    assert!(
+        account
+            .item(&account.pk(), &format!("REVOKED#{b}"))
+            .await
+            .is_some()
+    );
+
+    // Sent again, it no longer continues the log.
+    account
+        .remove_device(a, b, kept.clone())
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+    assert_eq!(account.sort_keys("REMOVAL#").await.len(), 1);
+    assert_eq!(account.head(c).await, head_after(&account, &kept));
+
+    // A device that never registered, such as the joining one of a pairing
+    // that expired after "Not me", is marked removed with its statement.
+    let removal = account.removal(a, joiner, &head_after(&account, &kept));
+    let taken = account.remove_device(a, joiner, removal.clone()).await;
+    assert_eq!(taken.status, 204, "{}", taken.body);
+    assert_eq!(account.head(a).await, head_after(&account, &removal));
+    account
+        .send(joiner, "POST", "/v1/devices", account.registration(joiner))
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+    assert!(!account.registered(joiner).await);
+    assert_eq!(count().await, devices);
+    assert_eq!(account.relay.ended(), [b.to_string()]);
+}
+
+#[tokio::test]
+async fn kept_removals_of_unregistered_devices_are_limited_an_hour() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.register(b).await;
+    let unseen = |n: u8| Id::from([0xE0 + n; 16]);
+
+    // A statement the log refuses does not count.
+    let ahead = RemovalHead {
+        seq: 1,
+        hash: Fixed::from([0; 32]),
+    };
+    account
+        .remove_device(a, unseen(0), account.removal(a, unseen(0), &ahead))
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+    let mut head = RemovalHead::EMPTY;
+    for n in 1..=2 {
+        let removal = account.removal(a, unseen(n), &head);
+        let taken = account.remove_device(a, unseen(n), removal.clone()).await;
+        assert_eq!(taken.status, 204, "{}", taken.body);
+        head = head_after(&account, &removal);
+    }
+    account
+        .remove_device(a, unseen(3), account.removal(a, unseen(3), &head))
+        .await
+        .error(429, ErrorCode::RateLimited);
+    assert_eq!(account.sort_keys("REMOVAL#").await.len(), 2);
+    assert_eq!(account.head(a).await, head);
+    assert!(account.relay.ended().is_empty());
+
+    // A removal of a registered device is not held by it.
+    let removal = account.removal(a, b, &head);
+    let taken = account.remove_device(a, b, removal.clone()).await;
+    assert_eq!(taken.status, 204, "{}", taken.body);
+    head = head_after(&account, &removal);
+    assert_eq!(account.relay.ended(), [b.to_string()]);
+
+    account.app.clock.advance(3600);
+    let removal = account.removal(a, unseen(3), &head);
+    let taken = account.remove_device(a, unseen(3), removal).await;
+    assert_eq!(taken.status, 204, "{}", taken.body);
+    assert_eq!(account.sort_keys("REMOVAL#").await.len(), 4);
+}

@@ -12,6 +12,7 @@ use crate::auth;
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
+use crate::rate;
 use crate::removals;
 use crate::store::{self, Attrs, Expr, Range, StoredDevice};
 
@@ -207,6 +208,11 @@ pub async fn update_me(ctx: &Context<'_>) -> Result<Response> {
 
 /// Removes a device and marks it removed, so its tokens stop working. A
 /// removal statement in the body joins the removal log in the same write.
+/// A device that is not registered, because it was removed or never
+/// finished registering, is answered as not found, unless the body carries
+/// a statement of its removal by the caller: that statement joins the log
+/// under the same checks, within an hourly limit, and the device is marked
+/// removed again.
 pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
     let request: RemoveDevice = ctx.request.json_or_default()?;
     let account = ctx.account();
@@ -220,19 +226,20 @@ pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
             "The removal is of another device than the one removed.",
         ));
     }
-    feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
+    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
         let pk = store::pk(&account);
         let key = store::key(&pk, store::device_sk(&device));
-        let Some(removed) = store::get(ctx.app, key.clone()).await? else {
-            return Err(if device == caller {
-                feed::device_removed()
-            } else {
-                ApiError::not_found("There is no such device.")
-            });
-        };
-        let mut write = Write::new(());
+        let registered = store::get(ctx.app, key.clone()).await?;
+        if device == caller && registered.is_none() {
+            return Err(feed::device_removed());
+        }
+        if registered.is_none() && statements.is_empty() {
+            return Err(ApiError::not_found("There is no such device."));
+        }
+        // The value is whether the write deletes a registered device.
+        let mut write = Write::new(registered.is_some());
         let by = if device == caller {
-            Some(removed)
+            registered.clone()
         } else {
             write.needs_device(ctx.app, &account, &caller)?;
             if statements.is_empty() {
@@ -241,19 +248,32 @@ pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
                 store::get(ctx.app, store::key(&pk, store::device_sk(&caller))).await?
             }
         };
-        write.items.push(feed::delete_existing(ctx.app, key)?);
         write.items.push(feed::put(
             ctx.app,
             store::revoked_item(&account, &device, ctx.now()),
         )?);
-        write.meta = MetaUpdate::default()
-            .add("devices", -1)
-            .add("devices_version", 1);
+        if registered.is_some() {
+            write.items.push(feed::delete_existing(ctx.app, key)?);
+            write.meta = MetaUpdate::default()
+                .add("devices", -1)
+                .add("devices_version", 1);
+        }
         write.changes.push(FeedChange::Device {
             id: device,
             removed: true,
         });
         if !statements.is_empty() {
+            // A statement for any id verifies, and the log is never trimmed,
+            // so those for devices that are not registered are limited.
+            if registered.is_none() {
+                rate::count_in(
+                    &mut write,
+                    ctx.app,
+                    &account,
+                    rate::UNREGISTERED_REMOVALS,
+                    ctx.app.config.limits.unregistered_removals_per_hour,
+                )?;
+            }
             let by = StoredDevice::from_item(&by.ok_or_else(feed::device_removed)?)?;
             let head = removals::check(&account, &meta.removals, &statements, &by)?;
             removals::add(
@@ -269,6 +289,10 @@ pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
         Ok(write)
     })
     .await?;
-    ctx.app.relay.end(&[device]).await;
+    // The relay's client id is the bare device id, so only a device this
+    // write deleted from the account is ended there.
+    if committed.value {
+        ctx.app.relay.end(&[device]).await;
+    }
     Ok(Response::no_content())
 }
