@@ -881,37 +881,73 @@ async fn rotations_are_counted_by_the_hour() {
     let Some(account) = account(&[("CHORD_LIMIT_ROTATIONS_PER_HOUR", "1")]).await else {
         return;
     };
-    let a = device(1);
+    let (a, b) = (device(1), device(2));
     account.first_machine(a).await;
-    let new_aspk = HybridKey::from_seeds([8; 32], [0x18; 32]);
-    let rotation = || RotateKeys {
+    account.register(b).await;
+    let second = HybridKey::from_seeds([8; 32], [0x18; 32]);
+    let third = HybridKey::from_seeds([9; 32], [0x19; 32]);
+    // A rotation from `epoch` that keeps both devices.
+    let rotation = |old: &HybridKey, new: &HybridKey, epoch: u32, devices_version| RotateKeys {
         statement: support::statement(
-            &account.aspk,
-            &new_aspk,
+            old,
+            new,
             account.id,
-            1,
+            epoch,
             account.app.clock.now(),
             [9; 32],
         ),
-        keyring: keyring(2),
-        certificates: vec![account.certificate(&new_aspk, a)],
-        sealed: Vec::new(),
-        devices_version: 0,
+        keyring: keyring(epoch + 1),
+        certificates: vec![account.certificate(new, a), account.certificate(new, b)],
+        sealed: vec![SealedKeyFor {
+            device_id: b,
+            key: SealedAccountKey {
+                epoch: epoch + 1,
+                enc: Fixed::from([3; 1120]),
+                ciphertext: Fixed::from([4; 32]),
+            },
+        }],
+        devices_version,
     };
-    // A refused rotation counts as well.
-    account
-        .send(a, "POST", "/v1/account/keys/rotate", rotation())
+    let rotate = async |request: RotateKeys| {
+        account
+            .send(a, "POST", "/v1/account/keys/rotate", request)
+            .await
+    };
+    let version = async || {
+        account
+            .get(a, "/v1/devices")
+            .await
+            .ok::<DeviceList>(200)
+            .version
+    };
+
+    // Refused each time a device is renamed after the list was read, and
+    // made with the list read again: a refusal uses none of the limit.
+    for label in [b"one", b"two"] {
+        let read = version().await;
+        account
+            .rename(b, b, label)
+            .await
+            .ok::<chord_account_wire::Device>(200);
+        rotate(rotation(&account.aspk, &second, 1, read))
+            .await
+            .error(409, ErrorCode::DevicesChanged);
+    }
+    assert_eq!(account.counted("rotations").await, 0);
+    rotate(rotation(&account.aspk, &second, 1, version().await))
         .await
-        .error(409, ErrorCode::DevicesChanged);
-    account
-        .send(a, "POST", "/v1/account/keys/rotate", rotation())
+        .ok::<AccountKeys>(200);
+    assert_eq!(account.counted("rotations").await, 1);
+
+    rotate(rotation(&second, &third, 2, version().await))
         .await
         .error(429, ErrorCode::RateLimited);
+    let keys: AccountKeys = account.get(a, "/v1/account/keys").await.ok(200);
+    assert_eq!(keys.keyring.latest, 2);
     account.app.clock.advance(3600);
-    account
-        .send(a, "POST", "/v1/account/keys/rotate", rotation())
+    rotate(rotation(&second, &third, 2, version().await))
         .await
-        .error(409, ErrorCode::DevicesChanged);
+        .ok::<AccountKeys>(200);
 }
 
 #[tokio::test]
@@ -2464,6 +2500,17 @@ impl Account {
         let list: DeviceList = self.get(reader, "/v1/devices").await.ok(200);
         let listed = list.devices.into_iter().find(|one| one.id == device);
         listed.expect("the device is listed").label
+    }
+
+    /// What `counter` holds this hour.
+    async fn counted(&self, counter: &str) -> u64 {
+        let hour = self.app.clock.now() / 3600;
+        let item = self
+            .item(&self.pk(), &format!("RATE#{counter}#{hour:020}"))
+            .await;
+        item.map_or(0, |item| {
+            item["count"].as_n().expect("a number").parse().unwrap()
+        })
     }
 
     /// The devices version and the feed position.
