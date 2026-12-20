@@ -35,7 +35,7 @@ wire/          the shared request, response and record types (Rust, used by Chor
 api/           the sync API, one Lambda function (Rust)
 issuer/        the OpenID Connect issuer, one Lambda function (.NET)
 issuer-tests/  its tests
-infra/         the CDK app that deploys everything (C#)
+infra/         the CDK app that deploys everything on AWS (C#), and in google/ the OpenTofu module for what Google holds
 pages/         the static pages the browser sees during sign-in, and the legal pages
 build/         scripts CI runs to build the functions
 ops/           scripts the operations workflows run: blocking an account from the relay, and the relay probe

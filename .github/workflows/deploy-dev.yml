@@ -2,7 +2,8 @@ name: Deploy dev
 
 # Deploys the branch it is started from to the dev stage, which has an AWS account of its own, at the domain the dev
 # environment names. It is only ever started by hand. docs/deploy.md says what the stage has of its own. Once the stacks
-# are deployed, it runs the Relay probe against them.
+# are deployed, it applies infra/google, which is what Google holds for the push proof, and runs the Relay probe against
+# them.
 
 on:
   workflow_dispatch:
@@ -66,6 +67,7 @@ jobs:
     # concurrency.
     env:
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
       ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
       GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
       RELAY_ACCOUNTS: ${{ vars.RELAY_ACCOUNTS }}
@@ -119,6 +121,7 @@ jobs:
           npx cdk deploy "ChordAccountEdge-$STAGE" "ChordAccount-$STAGE" --ci --require-approval never
           -c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "githubClientId=$GH_APP_CLIENT_ID"
           -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL" -c relayProbe=true -c "pushProof=$PUSH_PROOF"
+          -c "deployRole=$AWS_DEPLOY_ROLE_ARN"
       - name: Store the GitHub App client secret
         env:
           CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
@@ -131,6 +134,52 @@ jobs:
           else
             aws secretsmanager put-secret-value --secret-id "$SECRET_ID" --secret-string "$CLIENT_SECRET" >/dev/null
           fi
+
+  google:
+    name: Apply what Google holds
+    needs: deploy
+    runs-on: ubuntu-26.04
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    # The state is in the bucket the main stack holds. Google trusts this environment through the workload identity
+    # provider and the service account the dev environment names, which are not secret.
+    env:
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      GOOGLE_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GOOGLE_WORKLOAD_IDENTITY_PROVIDER }}
+      GOOGLE_SERVICE_ACCOUNT: ${{ vars.GOOGLE_SERVICE_ACCOUNT }}
+    defaults:
+      run:
+        working-directory: infra/google
+    steps:
+      - name: Require the variables
+        run: |
+          for name in AWS_ACCOUNT_ID GOOGLE_WORKLOAD_IDENTITY_PROVIDER GOOGLE_SERVICE_ACCOUNT; do
+            if [ -z "${!name}" ]; then
+              echo "::error::The variable $name is not set on the dev environment."
+              exit 1
+            fi
+          done
+        working-directory: .
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GOOGLE_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GOOGLE_SERVICE_ACCOUNT }}
+      - uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_version: 1.13.12
+      - run: tofu init -input=false -lockfile=readonly -backend-config=backend-dev.hcl
+      - run: tofu plan -input=false -var-file=tfvars-dev.tfvars -out=dev.tfplan
+        env:
+          TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}
+      - run: tofu apply -input=false dev.tfplan
 
   relay:
     name: Probe the relay
