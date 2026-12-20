@@ -60,10 +60,15 @@ pub struct Google {
 impl Google {
     /// The services, on a clock that starts at `now`.
     pub fn start(now: u64) -> Self {
+        Self::start_on(Clock::fixed(now))
+    }
+
+    /// The services, on `clock`, which whoever else holds it moves too.
+    pub fn start_on(clock: Clock) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
         let google = Self {
             state: Arc::default(),
-            clock: Clock::fixed(now),
+            clock,
             url: format!("http://{}", listener.local_addr().expect("an address")),
         };
         let server = google.clone();

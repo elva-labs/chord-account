@@ -9,10 +9,10 @@ use crate::fake_google::{self, EXCHANGE, Google, SEND, later, refusal};
 const ADDRESS: &str = "phone-registration-token";
 
 /// An account whose phone `PHONE` has registered, with a sender that sends
-/// to the stand-in.
+/// to the stand-in, both on the account's clock.
 async fn sending() -> Option<(Account, Google)> {
     let mut account = inbox(&[]).await?;
-    let google = Google::start(NOW);
+    let google = Google::start_on(account.app.clock.clone());
     account.app.push = Some(Arc::new(google.sender()));
     account
         .push(PHONE, &address(ADDRESS))

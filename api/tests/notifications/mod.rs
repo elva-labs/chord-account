@@ -251,6 +251,7 @@ async fn an_event_from_created_to_resolved() {
         return;
     };
     let id = event_id(9);
+    account.push(PHONE, &address("a")).await.ok::<Value>(200);
     // With the queue down, the intent to send stays for the inbox worker.
     account.queue.fail(true);
     let created: Notification = account.create(HOST, id).await.ok(201);
@@ -663,6 +664,7 @@ async fn the_worker_and_what_is_due() {
         return;
     };
     let ids = [1, 2, 3, 4].map(event_id);
+    account.push(PHONE, &address("a")).await.ok::<Value>(200);
     // The queue is down while they are created, so their intents stay.
     account.queue.fail(true);
     for id in ids {
@@ -697,6 +699,7 @@ async fn the_worker_and_what_is_due() {
         keys
     };
     assert!(intents().await.is_empty());
+    assert_eq!(account.queue.take(), [account.message(waiting, PHONE)]);
     // The event itself still waits.
     assert_eq!(account.state(waiting).await, NotificationState::Waiting);
 
@@ -729,18 +732,21 @@ async fn one_event_created_many_times_at_once() {
     let Some(account) = inbox(&[]).await else {
         return;
     };
+    account.push(PHONE, &address("a")).await.ok::<Value>(200);
     for n in 1..=5 {
         // The same request from one machine makes one event, and every
-        // answer is that event.
+        // answer is that event, whose messages are queued once.
         let id = event_id(n);
         let same = || account.create(HOST, id);
         let (a, b, c, d) = tokio::join!(same(), same(), same(), same());
         let answers = [a, b, c, d].map(|answer| answer.ok::<Notification>(201));
         assert!(answers.iter().all(|answer| *answer == answers[0]));
         assert_eq!(account.events_counted().await, u64::from(n));
+        assert_eq!(account.queue.take(), [account.message(id, PHONE)]);
     }
+    // The count and the events stay; the intents went once queued.
     let keys = account.inbox_keys().await;
-    assert_eq!(keys.len(), 1 + 2 * 5, "{keys:?}");
+    assert_eq!(keys.len(), 1 + 5, "{keys:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
