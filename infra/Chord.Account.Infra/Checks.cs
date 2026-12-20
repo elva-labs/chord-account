@@ -76,9 +76,8 @@ internal static partial class Checks
             "NotificationsQueue"));
 
     /// <summary>The bold name the privacy page gives Google among the recipients, as the gate looks for it.</summary>
-    private const string PrivacyNamesGoogle = "<strong>Google</strong>";
-
-    private const string PrivacyPage = "../pages/privacy.html";
+    /// <summary>The opening tag of the privacy page's entry for Google among those who handle the data.</summary>
+    public const string PrivacyGoogleEntry = "<li id=\"recipient-google\">";
 
     public static void Run(CloudAssembly assembly, Settings settings)
     {
@@ -108,7 +107,43 @@ internal static partial class Checks
         Records(main, settings);
         RelayParts(main, settings);
         Push(main, settings);
-        Notifications(main, settings);
+        Notifications(main, settings, DeployedPage(assembly, settings, main, "privacy.html"));
+    }
+
+    /// <summary>
+    /// The text of a page as the stack deploys it: the file in the asset the pages bucket is filled from, or null
+    /// when that asset has no such file.
+    /// </summary>
+    private static string? DeployedPage(CloudAssembly assembly, Settings settings, Template main, string page)
+    {
+        var keys = main.Single("Custom::CDKBucketDeployment")["SourceObjectKeys"]!.AsArray();
+        Require(keys.Count == 1, "the pages bucket is filled from one asset");
+        var hash = Text(keys[0]).EndsWith(".zip", StringComparison.Ordinal) ? Text(keys[0])[..^4] : Text(keys[0]);
+        var manifest = JsonNode.Parse(File.ReadAllText(
+            Path.Combine(assembly.Directory, $"{settings.MainStackName}.assets.json")))!;
+        var source = manifest["files"]?[hash]?["source"];
+        Require(source is not null && Text(source["packaging"]) == "zip",
+            "the pages bucket's asset is a directory in the cloud assembly");
+        var file = Path.Combine(assembly.Directory, Text(source!["path"]), page);
+        return File.Exists(file) ? File.ReadAllText(file) : null;
+    }
+
+    /// <summary>Whether the privacy page has its entry for Google, and the entry names it.</summary>
+    public static bool NamesGoogle(string? privacy)
+    {
+        if (privacy is null)
+        {
+            return false;
+        }
+
+        var start = privacy.IndexOf(PrivacyGoogleEntry, StringComparison.Ordinal);
+        if (start < 0 || privacy.IndexOf(PrivacyGoogleEntry, start + 1, StringComparison.Ordinal) >= 0)
+        {
+            return false;
+        }
+
+        var end = privacy.IndexOf("</li>", start, StringComparison.Ordinal);
+        return end > start && privacy[start..end].Contains("Google", StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -116,14 +151,15 @@ internal static partial class Checks
     /// serves names Google among its recipients. The queues, the sender and the inbox worker are as the design gives
     /// them, and share the notifications' cost tag with their table.
     /// </summary>
-    private static void Notifications(Template main, Settings settings)
+    private static void Notifications(Template main, Settings settings, string? privacy)
     {
         if (settings.NotificationAccounts.Length > 0)
         {
             Require(settings.Firebase is not null,
                 $"notifications are turned on only on a stage with a Firebase project, which '{settings.Stage}' has not");
-            Require(File.Exists(PrivacyPage) && File.ReadAllText(PrivacyPage).Contains(PrivacyNamesGoogle, StringComparison.Ordinal),
-                $"notifications are turned on only once the privacy page names {PrivacyNamesGoogle} as a recipient");
+            Require(NamesGoogle(privacy),
+                "notifications are turned on only once the privacy page the stack deploys has one entry "
+                    + $"{PrivacyGoogleEntry} that names Google among those who handle the data");
         }
 
         var queues = main.OfType("AWS::SQS::Queue").ToList();
