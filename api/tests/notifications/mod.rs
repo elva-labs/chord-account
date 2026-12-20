@@ -10,6 +10,8 @@ use chord_account_wire::{
 
 use super::*;
 
+mod sender;
+
 const MINUTE: u64 = 60;
 const EVENTS: &str = "/v1/notifications";
 const REGISTRATION: &str = "/v1/push/registration";
@@ -77,6 +79,7 @@ impl Account {
             app,
             bucket: self.bucket.clone(),
             relay: self.relay.clone(),
+            queue: self.queue.clone(),
             id,
             aspk: HybridKey::from_seeds([7; 32], [0x17; 32]),
         }
@@ -222,6 +225,18 @@ impl Account {
     }
 }
 
+impl Account {
+    /// A message's body, as it is queued.
+    fn message(&self, event: Id, phone: u8) -> String {
+        json!({
+            "account": self.id.to_string(),
+            "event": event.to_string(),
+            "phone": device(phone).to_string(),
+        })
+        .to_string()
+    }
+}
+
 fn outbox(id: Id) -> String {
     format!("OUTBOX#{id}")
 }
@@ -236,7 +251,10 @@ async fn an_event_from_created_to_resolved() {
         return;
     };
     let id = event_id(9);
+    // With the queue down, the intent to send stays for the inbox worker.
+    account.queue.fail(true);
     let created: Notification = account.create(HOST, id).await.ok(201);
+    account.queue.fail(false);
     let expected = Notification {
         id,
         host: device(HOST),
@@ -246,7 +264,7 @@ async fn an_event_from_created_to_resolved() {
         sealed: None,
     };
     assert_eq!(created, expected);
-    // The event, its count and the intent to send are there together.
+    // The event, its count and the intent to send were written together.
     assert_eq!(
         account.inbox_keys().await,
         ["COUNT".to_owned(), stored(id), outbox(id)]
@@ -633,12 +651,9 @@ async fn an_event_at_its_expiry() {
     );
 
     // The worker deletes the event past its expiry and keeps the new one,
-    // with its count and its intent.
+    // with its count.
     account.work().await;
-    assert_eq!(
-        account.inbox_keys().await,
-        ["COUNT".to_owned(), stored(id), outbox(id)]
-    );
+    assert_eq!(account.inbox_keys().await, ["COUNT".to_owned(), stored(id)]);
     assert_eq!(account.listed().await, [id]);
 }
 
@@ -648,9 +663,12 @@ async fn the_worker_and_what_is_due() {
         return;
     };
     let ids = [1, 2, 3, 4].map(event_id);
+    // The queue is down while they are created, so their intents stay.
+    account.queue.fail(true);
     for id in ids {
         account.create(HOST, id).await.ok::<Notification>(201);
     }
+    account.queue.fail(false);
     let [waiting, seen, resolved, gone] = ids;
     account.phone_sees(PHONE, seen).await.ok::<Value>(204);
     account.resolve(HOST, resolved).await.ok::<Value>(204);
@@ -664,12 +682,13 @@ async fn the_worker_and_what_is_due() {
     account.app.clock.advance(MINUTE - 1);
     assert_eq!(account.work().await["visited"], 0);
     // Then the intents of events that ended are dropped, and the one of the
-    // event that waits stays while its phones may still be woken.
+    // event that waits has its messages queued and goes too, so nothing that
+    // waits is visited again.
     account.app.clock.advance(1);
     let worked = account.work().await;
     assert_eq!(
         (worked["deleted"].clone(), worked["left"].clone()),
-        (json!(3), json!(1)),
+        (json!(4), json!(0)),
         "{worked}"
     );
     let intents = async || {
@@ -677,11 +696,6 @@ async fn the_worker_and_what_is_due() {
         keys.retain(|sk| sk.starts_with("OUTBOX#"));
         keys
     };
-    assert_eq!(intents().await, [outbox(waiting)]);
-    account.app.clock.advance(14 * MINUTE);
-    assert_eq!(account.work().await["left"], 1);
-    account.app.clock.advance(1);
-    assert_eq!(account.work().await["deleted"], 1);
     assert!(intents().await.is_empty());
     // The event itself still waits.
     assert_eq!(account.state(waiting).await, NotificationState::Waiting);
@@ -1228,6 +1242,7 @@ async fn the_stop_switch() {
         account.phone_sees(PHONE, id).await.ok::<Value>(204);
         account.push(PHONE, &address("a")).await.ok::<Value>(200);
     }
+    assert!(account.queue.sent().is_empty());
     // Clearing it sends nothing for the events made meanwhile.
     for (n, cleared) in [(3, Some(AttributeValue::N("0".into()))), (4, None)] {
         account.stop(cleared).await;
@@ -1236,10 +1251,11 @@ async fn the_stop_switch() {
             Some(NotificationsState::On)
         );
         account.create(HOST, event_id(1)).await.ok::<Value>(201);
-        assert_eq!(account.inbox_item(&outbox(event_id(1))).await, None);
+        assert!(account.queue.take().is_empty());
         let id = event_id(n);
         account.create(HOST, id).await.ok::<Notification>(201);
-        assert!(account.inbox_item(&outbox(id)).await.is_some());
+        assert_eq!(account.queue.take(), [account.message(id, PHONE)]);
+        assert_eq!(account.inbox_item(&outbox(id)).await, None);
     }
 }
 

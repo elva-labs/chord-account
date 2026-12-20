@@ -2,16 +2,11 @@
 //! each is sent, how long the access token is kept, and what each refusal
 //! comes to.
 
-use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+mod fake_google;
 
-use aws_credential_types::Credentials;
-use aws_credential_types::provider::SharedCredentialsProvider;
-use chord_account_api::Clock;
-use chord_account_api::push::{
-    PushConfig, PushError, RegistrationToken, Sender, Step, Tokens, http_client, proof,
+use chord_account_api::push::{PushError, Step, proof};
+use fake_google::{
+    AUDIENCE, DEVICE, EXCHANGE, Google, IMPERSONATE, SEND, answer, device, later, refusal,
 };
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
@@ -19,229 +14,6 @@ use sha2::{Digest, Sha256};
 
 /// 2026-12-20T12:00:00Z.
 const NOW: u64 = 1_797_768_000;
-const AUDIENCE: &str = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/pool/providers/aws-lambda";
-const EXCHANGE: &str = "/v1/token";
-const IMPERSONATE: &str = "/v1/projects/-/serviceAccounts/sender@example.com:generateAccessToken";
-const SEND: &str = "/v1/projects/project/messages:send";
-const DEVICE: &str = "device-registration-token";
-
-#[derive(Debug, Clone)]
-struct Received {
-    path: String,
-    headers: HashMap<String, String>,
-    body: Value,
-}
-
-struct Answer {
-    status: u16,
-    headers: String,
-    body: Value,
-}
-
-#[derive(Default)]
-struct State {
-    received: Vec<Received>,
-    /// FCM's next answers. With none left it accepts the message.
-    sends: VecDeque<Answer>,
-    /// The other two services' next refusal, by path.
-    refusals: HashMap<&'static str, Answer>,
-    /// The access tokens given out.
-    issued: u32,
-}
-
-/// Google's three services at one address.
-#[derive(Clone)]
-struct Google {
-    state: Arc<Mutex<State>>,
-    clock: Clock,
-    url: String,
-}
-
-impl Google {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
-        let google = Self {
-            state: Arc::default(),
-            clock: Clock::fixed(NOW),
-            url: format!("http://{}", listener.local_addr().expect("an address")),
-        };
-        let server = google.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                server.serve(stream);
-            }
-        });
-        google
-    }
-
-    fn serve(&self, mut stream: TcpStream) {
-        let mut reader = BufReader::new(stream.try_clone().expect("a stream"));
-        let mut line = String::new();
-        reader.read_line(&mut line).expect("a request line");
-        let mut words = line.split(' ');
-        assert_eq!(words.next(), Some("POST"));
-        let path = words.next().expect("a path").to_owned();
-        let mut headers = HashMap::new();
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).expect("a header");
-            let Some((name, value)) = line.trim_end().split_once(": ") else {
-                break;
-            };
-            headers.insert(name.to_ascii_lowercase(), value.to_owned());
-        }
-        let length = headers["content-length"].parse().expect("a length");
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).expect("the body");
-        let body = serde_json::from_slice(&body).expect("a JSON body");
-
-        let answer = self.answer(Received {
-            path,
-            headers,
-            body,
-        });
-        let body = answer.body.to_string();
-        write!(
-            stream,
-            "HTTP/1.1 {} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{}\r\n{body}",
-            answer.status,
-            body.len(),
-            answer.headers,
-        )
-        .expect("the answer is written");
-    }
-
-    fn answer(&self, request: Received) -> Answer {
-        let mut state = self.state.lock().unwrap();
-        let path = request.path.clone();
-        state.received.push(request);
-        if let Some(refusal) = state.refusals.remove(path.as_str()) {
-            return refusal;
-        }
-        match path.as_str() {
-            EXCHANGE => answer(
-                200,
-                json!({ "access_token": "federated", "expires_in": 3600 }),
-            ),
-            IMPERSONATE => {
-                state.issued += 1;
-                // An hour after the test's start, for each hour it has run.
-                let hour = 13 + (self.clock.now() - NOW) / 3600;
-                answer(
-                    200,
-                    json!({
-                        "accessToken": format!("access-{}", state.issued),
-                        "expireTime": format!("2026-12-20T{hour}:00:00Z"),
-                    }),
-                )
-            }
-            SEND => state.sends.pop_front().unwrap_or_else(|| {
-                answer(
-                    200,
-                    json!({ "name": "projects/project/messages/message-id" }),
-                )
-            }),
-            other => panic!("nothing is at {other}"),
-        }
-    }
-
-    fn fcm_answers(&self, answers: impl IntoIterator<Item = Answer>) {
-        self.state.lock().unwrap().sends.extend(answers);
-    }
-
-    fn refuse(&self, path: &'static str, refusal: Answer) {
-        self.state.lock().unwrap().refusals.insert(path, refusal);
-    }
-
-    fn received(&self, path: &str) -> Vec<Received> {
-        let state = self.state.lock().unwrap();
-        state
-            .received
-            .iter()
-            .filter(|request| request.path == path)
-            .cloned()
-            .collect()
-    }
-
-    fn config(&self) -> PushConfig {
-        PushConfig {
-            project: "project".into(),
-            audience: AUDIENCE.into(),
-            service_account: "sender@example.com".into(),
-            region: "eu-north-1".into(),
-            aws_sts: "https://sts.eu-north-1.amazonaws.com".into(),
-            google_sts: self.url.clone(),
-            iam_credentials: self.url.clone(),
-            fcm: self.url.clone(),
-        }
-    }
-
-    fn tokens(&self) -> Tokens {
-        let credentials = SharedCredentialsProvider::new(Credentials::new(
-            "AKID",
-            "aws-secret",
-            Some("aws-session".into()),
-            None,
-            "test",
-        ));
-        Tokens::new(
-            self.config(),
-            credentials,
-            http_client().expect("a client"),
-            self.clock.clone(),
-        )
-    }
-
-    fn sender(&self) -> Sender {
-        Sender::new(
-            &self.config(),
-            self.tokens(),
-            http_client().expect("a client"),
-            self.clock.clone(),
-        )
-    }
-}
-
-fn answer(status: u16, body: Value) -> Answer {
-    Answer {
-        status,
-        headers: String::new(),
-        body,
-    }
-}
-
-fn later(status: u16, retry_after: Option<&str>) -> Answer {
-    Answer {
-        headers: retry_after.map_or_else(String::new, |value| format!("retry-after: {value}\r\n")),
-        ..answer(status, json!({}))
-    }
-}
-
-/// A refusal as FCM writes it, with its own code when it gives one.
-fn refusal(status: u16, code: &str, fcm: Option<&str>) -> Answer {
-    let details: Vec<Value> = fcm
-        .map(|code| {
-            json!({
-                "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
-                "errorCode": code,
-            })
-        })
-        .into_iter()
-        .collect();
-    answer(
-        status,
-        json!({ "error": {
-            "code": status,
-            "message": format!("{DEVICE} is refused"),
-            "status": code,
-            "details": details,
-        } }),
-    )
-}
-
-fn device() -> RegistrationToken {
-    RegistrationToken::new(DEVICE.into())
-}
 
 fn hmac(key: &[u8], message: &[u8]) -> Vec<u8> {
     let mut block = [0; 64];
@@ -264,7 +36,7 @@ fn hex(bytes: &[u8]) -> String {
 
 #[tokio::test]
 async fn the_subject_token_is_a_signed_request_for_the_roles_identity() {
-    let google = Google::start();
+    let google = Google::start(NOW);
     google.sender().dry_run(&device(), "id").await.unwrap();
 
     let exchange = &google.received(EXCHANGE)[0];
@@ -339,7 +111,7 @@ async fn the_subject_token_is_a_signed_request_for_the_roles_identity() {
 
 #[tokio::test]
 async fn the_exchange_and_the_impersonation_ask_for_what_they_need() {
-    let google = Google::start();
+    let google = Google::start(NOW);
     google.sender().dry_run(&device(), "id").await.unwrap();
 
     let exchange = &google.received(EXCHANGE)[0];
@@ -370,7 +142,7 @@ async fn the_exchange_and_the_impersonation_ask_for_what_they_need() {
 
 #[tokio::test]
 async fn a_message_is_its_id_at_high_priority() {
-    let google = Google::start();
+    let google = Google::start(NOW);
     let sender = google.sender();
     sender.dry_run(&device(), "one").await.unwrap();
     sender.send(&device(), "two").await.unwrap();
@@ -393,8 +165,28 @@ async fn a_message_is_its_id_at_high_priority() {
 }
 
 #[tokio::test]
+async fn a_message_within_a_time_carries_it_as_its_time_to_live() {
+    let google = Google::start(NOW);
+    let sender = google.sender();
+    sender.send_within(&device(), "three", 412).await.unwrap();
+
+    let sent = google.received(SEND);
+    assert_eq!(
+        sent[0].body,
+        json!({
+            "validate_only": false,
+            "message": {
+                "token": DEVICE,
+                "data": { "id": "three" },
+                "android": { "priority": "HIGH", "ttl": "412s" },
+            },
+        })
+    );
+}
+
+#[tokio::test]
 async fn the_access_token_is_kept_until_near_its_expiry() {
-    let google = Google::start();
+    let google = Google::start(NOW);
     let sender = google.sender();
     let bearer = |index: usize| google.received(SEND)[index].headers["authorization"].clone();
 
@@ -413,7 +205,7 @@ async fn the_access_token_is_kept_until_near_its_expiry() {
 
 #[tokio::test]
 async fn sends_at_once_share_one_exchange() {
-    let google = Google::start();
+    let google = Google::start(NOW);
     let sender = google.sender();
     let to = device();
     let (a, b, c) = tokio::join!(
@@ -428,7 +220,7 @@ async fn sends_at_once_share_one_exchange() {
 #[tokio::test]
 async fn a_refused_access_token_is_renewed_once() {
     let unauthenticated = || refusal(401, "UNAUTHENTICATED", None);
-    let google = Google::start();
+    let google = Google::start(NOW);
     let sender = google.sender();
 
     google.fcm_answers([unauthenticated()]);
@@ -452,7 +244,7 @@ async fn a_refused_access_token_is_renewed_once() {
 
 #[tokio::test]
 async fn a_401_about_another_push_service_keeps_the_access_token() {
-    let google = Google::start();
+    let google = Google::start(NOW);
     let sender = google.sender();
     google.fcm_answers([refusal(
         401,
@@ -479,7 +271,7 @@ async fn a_401_about_another_push_service_keeps_the_access_token() {
 
 #[tokio::test]
 async fn forgetting_a_refused_token_keeps_the_one_that_replaced_it() {
-    let google = Google::start();
+    let google = Google::start(NOW);
     let tokens = google.tokens();
     let refused = tokens.get().await.unwrap();
     tokens.forget(&refused).await;
@@ -494,7 +286,7 @@ async fn forgetting_a_refused_token_keeps_the_one_that_replaced_it() {
 
 #[tokio::test]
 async fn a_wait_is_the_one_google_asks_for() {
-    let google = Google::start();
+    let google = Google::start(NOW);
     let sender = google.sender();
     for (status, retry_after, wait) in [
         (429, Some("120"), 120),
@@ -531,7 +323,7 @@ async fn a_wait_is_the_one_google_asks_for() {
         })
     );
 
-    let google = Google::start();
+    let google = Google::start(NOW);
     google.refuse(EXCHANGE, later(503, Some("30")));
     assert_eq!(
         google.sender().dry_run(&device(), "id").await,
@@ -544,7 +336,7 @@ async fn a_wait_is_the_one_google_asks_for() {
 
 #[tokio::test]
 async fn an_unregistered_token_is_told_from_an_invalid_message() {
-    let google = Google::start();
+    let google = Google::start(NOW);
     let sender = google.sender();
     google.fcm_answers([
         refusal(404, "NOT_FOUND", Some("UNREGISTERED")),
@@ -572,7 +364,7 @@ async fn an_unregistered_token_is_told_from_an_invalid_message() {
 
 #[tokio::test]
 async fn a_refusal_before_fcm_names_its_step() {
-    let google = Google::start();
+    let google = Google::start(NOW);
     let sender = google.sender();
     google.refuse(
         EXCHANGE,
@@ -603,7 +395,7 @@ async fn a_refusal_before_fcm_names_its_step() {
 
 #[tokio::test]
 async fn the_proof_delivers_only_when_asked_and_tells_no_secret() {
-    let google = Google::start();
+    let google = Google::start(NOW);
     let sender = google.sender();
     let event = json!({ "registration_token": DEVICE });
     assert_eq!(

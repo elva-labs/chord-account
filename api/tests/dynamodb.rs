@@ -2,6 +2,7 @@
 //! makes a table of its own. Without `AWS_ENDPOINT_URL_DYNAMODB` the tests
 //! do nothing, and fail where `CI` is set.
 
+mod fake_google;
 mod notifications;
 mod support;
 
@@ -18,9 +19,12 @@ use aws_sdk_dynamodb::types::{
     KeyType, Projection, ProjectionType, ScalarAttributeType,
 };
 use base64::Engine as _;
+use chord_account_api::queue::Messages;
 use chord_account_api::relay::Connections;
 use chord_account_api::storage::{Memory, Object};
-use chord_account_api::{App, Budget, Clock, Config, Keys, Relay, Storage, handle, signing, sweep};
+use chord_account_api::{
+    App, Budget, Clock, Config, Keys, Queue, Relay, Storage, handle, signing, sweep,
+};
 use chord_account_wire::{
     AccountKeys, AccountSettings, AnswerPairing, AnswerPhonePairing, Asset, AssetList, BeginAsset,
     BeginSegment, Bytes, Change, Changes, CommitResult, CreateKeys, DeclinePairing,
@@ -51,6 +55,8 @@ struct Account {
     bucket: Memory,
     /// The relay connections the app ended.
     relay: Connections,
+    /// The messages the app queued.
+    queue: Messages,
     id: Id,
     aspk: HybridKey,
 }
@@ -108,17 +114,21 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
 
     let bucket = Memory::default();
     let relay = Connections::default();
+    let queue = Messages::default();
     Some(Account {
         app: App {
             db,
             storage: Storage::Memory(bucket.clone()),
             relay: Relay::Memory(relay.clone()),
             keys: Keys::fixed(include_str!("vectors/relay/jwks.json")),
+            queue: Queue::Memory(queue.clone()),
+            push: None,
             config,
             clock: Clock::fixed(NOW),
         },
         bucket,
         relay,
+        queue,
         id,
         aspk: HybridKey::from_seeds([7; 32], [0x17; 32]),
     })
@@ -5885,6 +5895,7 @@ async fn a_phone_pairing_is_its_accounts() {
         app: account.app.clone(),
         bucket: account.bucket.clone(),
         relay: account.relay.clone(),
+        queue: account.queue.clone(),
         id: Id::from([0xB0; 16]),
         aspk: HybridKey::from_seeds([8; 32], [0x18; 32]),
     };

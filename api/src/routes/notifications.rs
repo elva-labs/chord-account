@@ -56,6 +56,13 @@ pub async fn create(ctx: &Context<'_>) -> Result<Response> {
         let event = StoredEvent::new(request.id, host, place.generation, place.now, sealed);
         if place.put(ctx, &event).await? {
             tracing::info!("notification created");
+            if place.wakes(&event) {
+                // The event is taken whatever happens here: the inbox worker
+                // queues what this leaves.
+                if let Err(error) = inbox::wake(ctx.app, &ctx.account(), &event.id).await {
+                    tracing::warn!(?error, "the messages were not queued");
+                }
+            }
             return Response::json(201, &event.to_wire());
         }
     }
@@ -222,8 +229,8 @@ impl Place {
     /// when it waits and the messages are not stopped. False when something
     /// it was read with has changed.
     ///
-    /// The messages themselves are queued from the `OUTBOX` item, after the
-    /// transaction.
+    /// The messages themselves are queued after the transaction, and the
+    /// `OUTBOX` item deleted once they are.
     async fn put(&self, ctx: &Context<'_>, event: &StoredEvent) -> Result<bool> {
         let table = inbox::table(ctx.app)?;
         let account = ctx.account();
@@ -247,10 +254,16 @@ impl Place {
             event.put(table, &account, self.absent.as_ref())?,
             count.put(table, &account, self.count.as_ref())?,
         ];
-        if event.state == NotificationState::Waiting && !self.stopped {
+        if self.wakes(event) {
             items.push(inbox::outbox_put(table, &account, event)?);
         }
         inbox::commit(ctx.app, items).await
+    }
+
+    /// Whether putting `event` here wakes the phones: it waits, and the
+    /// messages are not stopped.
+    fn wakes(&self, event: &StoredEvent) -> bool {
+        event.state == NotificationState::Waiting && !self.stopped
     }
 }
 

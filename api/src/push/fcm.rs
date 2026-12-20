@@ -1,6 +1,6 @@
 //! One message through FCM's HTTP v1 API. A message carries an id and
-//! nothing else, at high priority, and no notification for the system to
-//! show by itself.
+//! nothing else, at high priority and with a time to live when one is given,
+//! and no notification for the system to show by itself.
 
 use serde_json::json;
 
@@ -46,12 +46,23 @@ impl Sender {
 
     /// Has FCM check the message without delivering it to any device.
     pub async fn dry_run(&self, to: &RegistrationToken, id: &str) -> Result<(), PushError> {
-        self.post(to, id, true).await
+        self.post(to, id, true, None).await
     }
 
-    /// Sends the message.
+    /// Sends the message, which FCM keeps for as long as it decides.
     pub async fn send(&self, to: &RegistrationToken, id: &str) -> Result<(), PushError> {
-        self.post(to, id, false).await
+        self.post(to, id, false, None).await
+    }
+
+    /// Sends the message, which FCM drops when it has not delivered it within
+    /// `ttl` seconds.
+    pub async fn send_within(
+        &self,
+        to: &RegistrationToken,
+        id: &str,
+        ttl: u64,
+    ) -> Result<(), PushError> {
+        self.post(to, id, false, Some(ttl)).await
     }
 
     /// Posts the message, and once more with a new access token when FCM
@@ -62,13 +73,18 @@ impl Sender {
         to: &RegistrationToken,
         id: &str,
         validate_only: bool,
+        ttl: Option<u64>,
     ) -> Result<(), PushError> {
+        let mut android = json!({ "priority": "HIGH" });
+        if let Some(ttl) = ttl {
+            android["ttl"] = json!(format!("{ttl}s"));
+        }
         let body = json!({
             "validate_only": validate_only,
             "message": {
                 "token": to.0,
                 "data": { "id": id },
-                "android": { "priority": "HIGH" },
+                "android": android,
             },
         })
         .to_string();

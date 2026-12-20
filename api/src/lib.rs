@@ -8,6 +8,7 @@ pub mod config;
 pub mod error;
 pub mod http;
 pub mod push;
+pub mod queue;
 pub mod relay;
 pub mod signing;
 pub mod storage;
@@ -20,6 +21,7 @@ mod notifications;
 mod rate;
 mod removals;
 mod routes;
+mod sender;
 mod store;
 mod sweep;
 
@@ -29,7 +31,9 @@ pub use authorizer::Keys;
 pub use clock::Clock;
 pub use config::Config;
 pub use inbox::run as inbox;
+pub use queue::Queue;
 pub use relay::Relay;
+pub use sender::run as send;
 pub use storage::Storage;
 pub use sweep::{Budget, run as sweep};
 
@@ -45,16 +49,23 @@ pub struct App {
     /// The issuer's signing keys, which the relay's authorizer checks
     /// tokens with.
     pub keys: Keys,
+    /// Where messages to phones are queued.
+    pub queue: Queue,
+    /// What sends them to FCM, in the sender's function alone.
+    pub push: Option<std::sync::Arc<push::Sender>>,
     pub config: Config,
     pub clock: Clock,
 }
 
 /// Answers one invocation: IoT's call to the relay's authorizer, the hourly
-/// sweep's event, the inbox worker's event of every minute, or an HTTP API
-/// request.
+/// sweep's event, the inbox worker's event of every minute, messages from
+/// the queue for the sender, or an HTTP API request.
 pub async fn handle(app: &App, event: Value) -> Value {
     if authorizer::is_event(&event) {
         return authorizer::authorize(app, &event).await;
+    }
+    if sender::is_event(&event) {
+        return sender::run(app, &event).await;
     }
     if event.get("source").and_then(Value::as_str) == Some("chord.sweep") {
         return sweep::run(app, sweep::Budget::default()).await;
