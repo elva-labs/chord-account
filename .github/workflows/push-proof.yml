@@ -1,0 +1,105 @@
+name: Push proof
+
+# Runs the push proof on the dev stage: invokes its function, which sends one FCM message as a Google service account
+# through workload identity federation, and prints the answer, which holds the outcome and the step and no secret. The
+# default is a dry run with a made-up registration token, which FCM answers with invalid_argument: Google accepted the
+# AWS role and FCM itself answered. use_secret_token makes the dry run with the registration token held in the dev
+# environment's secret PUSH_PROOF_REGISTRATION_TOKEN, which FCM answers with accepted. deliver sends the message for
+# real, to that token's device. The registration token is never an input: it is read from the secret, written to a file
+# and masked, so it is in no log, input or run metadata. The job fails unless the answer is the expected one for the
+# mode, and says which step refused otherwise. The proof's role and function exist on the dev stage alone, where the
+# variable PUSH_PROOF is true.
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_secret_token:
+        description: Dry run with the registration token of the dev environment's secret, expecting accepted
+        type: boolean
+        default: false
+      deliver:
+        description: Send for real to the secret's registration token, expecting accepted
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: push-proof
+  cancel-in-progress: false
+
+jobs:
+  prove:
+    name: Send through FCM from the dev stage
+    runs-on: ubuntu-26.04
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Assume the proof's role
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/chord-account-push-proof-dev
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+      - name: Invoke the proof
+        env:
+          DELIVER: ${{ inputs.deliver }}
+          USE_SECRET_TOKEN: ${{ inputs.use_secret_token }}
+          SECRET_TOKEN: ${{ (inputs.deliver || inputs.use_secret_token) && secrets.PUSH_PROOF_REGISTRATION_TOKEN || '' }}
+        run: |
+          if [ "$DELIVER" = true ] || [ "$USE_SECRET_TOKEN" = true ]; then
+            if [ -z "$SECRET_TOKEN" ]; then
+              echo "::error::The dev environment has no secret PUSH_PROOF_REGISTRATION_TOKEN."
+              exit 1
+            fi
+            echo "::add-mask::$SECRET_TOKEN"
+            token=$SECRET_TOKEN
+          else
+            token=made-up-registration-token-for-a-dry-run
+          fi
+
+          # The event goes through a file, never through an argument or a log.
+          event="$RUNNER_TEMP/event.json"
+          (umask 077; jq -n --arg token "$token" --arg deliver "$DELIVER" \
+            '{registration_token: $token} + (if $deliver == "true" then {deliver: true} else {} end)' > "$event")
+          trap 'rm -f "$event"' EXIT
+
+          if [ "$DELIVER" = true ]; then
+            mode=deliver
+            expected='{"dry_run":false,"outcome":"accepted"}'
+          elif [ "$USE_SECRET_TOKEN" = true ]; then
+            mode="dry run with the secret's registration token"
+            expected='{"dry_run":true,"outcome":"accepted"}'
+          else
+            mode="dry run with a made-up registration token"
+            expected='{"dry_run":true,"outcome":"invalid_argument"}'
+          fi
+          echo "Mode: $mode"
+
+          answer="$RUNNER_TEMP/answer.json"
+          meta=$(aws lambda invoke --region eu-north-1 --function-name chord-account-push-proof-sender-dev \
+            --cli-binary-format raw-in-base64-out --payload "fileb://$event" "$answer" \
+            --query '{status: StatusCode, error: FunctionError}' --output json)
+          if [ "$(jq -r '.error // empty' <<<"$meta")" != "" ]; then
+            echo "::error::The function failed: $(jq -r .error <<<"$meta")."
+            exit 1
+          fi
+
+          got=$(jq -cS . "$answer")
+          echo "Answer: $got"
+          echo "Expected: $expected"
+          if [ "$got" = "$expected" ]; then
+            echo "Pass."
+            exit 0
+          fi
+          step=$(jq -r '.step // empty' <<<"$got")
+          outcome=$(jq -r '.outcome // empty' <<<"$got")
+          if [ -n "$step" ]; then
+            echo "::error::The outcome was $outcome at the step $step: $got. docs/push-proof.md says what it means."
+          else
+            echo "::error::The outcome was $outcome, not the expected one: $got. docs/push-proof.md says what it means."
+          fi
+          exit 1

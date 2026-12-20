@@ -30,6 +30,7 @@ internal sealed class ServiceFunction : Construct
 
         Function = new Function(this, "Function", new FunctionProps
         {
+            FunctionName = props.FunctionName,
             Description = props.Description,
             Runtime = Runtime.PROVIDED_AL2023,
             Architecture = Architecture.ARM_64,
@@ -66,4 +67,5 @@ internal sealed record ServiceFunctionProps(
     Duration Timeout,
     int? ReservedConcurrency,
     Dictionary<string, string> Environment,
-    string? RoleName = null);
+    string? RoleName = null,
+    string? FunctionName = null);
