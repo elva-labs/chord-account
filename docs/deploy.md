@@ -37,7 +37,7 @@ Its trust policy lets only one environment of this repository assume it, `prod` 
 
 The subject carries the owner's and the repository's numeric ids, because GitHub issues tokens with an immutable subject for a repository created after 15 July 2026; a policy that names them without ids matches nothing, and the role cannot be assumed. `gh api repos/elva-labs/chord-account/actions/oidc/customization/sub` gives the prefix as GitHub sends it, to which `:environment:prod`, or `:environment:dev` in the dev stage's account, is added.
 
-To deploy, it needs only to assume the roles the CDK bootstrap creates, to store the GitHub App's client secret, and to activate the notifications' cost tag, as [The budget](#the-budget) says:
+To deploy, it needs only to assume the roles the CDK bootstrap creates, and to store the GitHub App's client secret:
 
 ```json
 {
@@ -52,11 +52,6 @@ To deploy, it needs only to assume the roles the CDK bootstrap creates, to store
       "Effect": "Allow",
       "Action": ["secretsmanager:DescribeSecret", "secretsmanager:PutSecretValue"],
       "Resource": "arn:aws:secretsmanager:eu-north-1:<account>:secret:chord-account/github-app-client-secret-*"
-    },
-    {
-      "Effect": "Allow",
-      "Action": "ce:UpdateCostAllocationTagsStatus",
-      "Resource": "*"
     }
   ]
 }
@@ -107,6 +102,7 @@ Sign-in uses a GitHub App with no permissions. Its callback URL is `https://<dom
 3. Start the Deploy workflow by hand with the bootstrap option ticked. It bootstraps both regions and then deploys.
 4. Detach `AdministratorAccess` from the deploy role.
 5. Confirm that `https://<domain>/.well-known/openid-configuration` answers.
+6. Once billing lists the tag key `chord-cost`, up to a day after this deploy, activate it as [The budget](#the-budget) says.
 
 A deployment that is to serve needs an issuer that serves its discovery document and signing keys and that refuses a request without the origin secret. API Gateway reads both at the domain when it creates the sync API's authorizer, so the main stack waits until they answer there before creating it; the design's deployment section describes the wait. The authorizer also fetches the signing keys when it authorizes a request and caches them for up to two hours.
 
@@ -152,6 +148,7 @@ It has, of its own:
 - the GitHub OIDC provider, the deploy role, which only the `dev` environment can assume, and the CDK bootstrap;
 - a public hosted zone, whose name is the stage's domain, delegated from the parent domain's zone;
 - the Google side of the Deploy dev workflow's last job, which [the push proof](push-proof.md#what-google-trusts) describes: a workload identity pool and provider that trust the `dev` environment, and a service account it acts as, made once by hand in the Firebase project;
+- the activation of the cost tag `chord-cost`, as [The budget](#the-budget) says;
 - the `dev` environment of the repository, with the variables and the secrets below.
 
 It shares only the GitHub App, which has a callback URL for each domain, since the issuer sends its own in every request to GitHub. The stage has its own client secret of the App, so that either can be revoked alone.
@@ -359,4 +356,4 @@ The Notifications stop workflow, started by hand with the stage and `stop` or `c
 
 ### The budget
 
-The edge stack has a budget of 50 dollars a month on the cost tag `chord-cost` with the value `notifications`, which the notifications table, the queues, the sender, the inbox worker and their log groups carry. It notifies the topic for the budget, which `ALARM_EMAIL` subscribes to, when the month's actual cost passes 80% of it and when its forecast passes all of it. A tag counts only once it is activated as a cost allocation tag in the AWS account's billing settings. After deploying the stacks, both Deploy workflows activate `chord-cost` with `aws ce update-cost-allocation-tags-status`, which changes nothing once it is active. Billing knows a tag key only up to a day after the first resource carrying it exists, and until then refuses it; the step then passes with a notice, and a later deploy activates it. The step fails with a message that says so when the deploy role may not make the call. Cost Explorer takes no narrower resource than `*` for it, and when the AWS account is a member of an organization only the organization's management account can activate tags, so in such an account the step fails on every deploy and the tag is activated in the management account by hand.
+The edge stack has a budget of 50 dollars a month on the cost tag `chord-cost` with the value `notifications`, which the notifications table, the queues, the sender, the inbox worker and their log groups carry. It notifies the topic for the budget, which `ALARM_EMAIL` subscribes to, when the month's actual cost passes 80% of it and when its forecast passes all of it. A tag counts only once it is activated as a cost allocation tag, and until then the budget counts nothing. Activating it is a step made by hand, once for each AWS account, production's and the dev stage's: after the first deploy that tags a resource, and once billing lists the key `chord-cost`, which takes up to a day, activate it in the AWS console under Billing and Cost Management, Cost allocation tags. When the AWS account is a member of an organization, only the organization's management account can activate tags, so it is activated there. No workflow does this, and the deploy role has no permission for it.
