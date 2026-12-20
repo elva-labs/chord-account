@@ -17,6 +17,9 @@ pub const NOTIFICATION_SECONDS: u64 = 24 * 60 * 60;
 /// The [`NotificationContent::version`] this crate describes.
 pub const NOTIFICATION_CONTENT_VERSION: u32 = 1;
 
+/// The most events in a [`NotificationPage`].
+pub const NOTIFICATION_PAGE_EVENTS: usize = 200;
+
 /// The most bytes of a session's token or a request's id in a
 /// [`NotificationContent`].
 pub const NOTIFICATION_TOKEN_BYTES: usize = 256;
@@ -33,7 +36,8 @@ pub const PUSH_ADDRESS_BYTES: usize = 1024;
 /// The [`PushRegistration::address_version`] of an FCM registration token.
 pub const FCM_REGISTRATION_TOKEN: u32 = 1;
 
-/// The [`PushRegistration::address_version`] of a Firebase installation id.
+/// The [`PushRegistration::address_version`] reserved for a Firebase
+/// installation id. No sender takes it.
 pub const FCM_INSTALLATION_ID: u32 = 2;
 
 /// What the service has of notifications, in [`crate::Account`]. A service
@@ -159,7 +163,9 @@ pub struct PushRegistered {
 }
 
 /// `POST /v1/notifications`, made by the machine that runs the session. The
-/// API takes the machine from the token and the times from its own clock.
+/// API takes the machine from the token and the times from its own clock. A
+/// machine that has no answer sends the same bytes again, since an envelope
+/// sealed again is another one, which the API refuses under the same id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateNotification {
     /// The event's id. A request sent again under it makes no second event.
@@ -181,7 +187,8 @@ pub struct Notification {
     pub created: u64,
     pub expires: u64,
     /// The envelope. Present to a phone while the event is waiting, and
-    /// absent from the answer to creating it.
+    /// absent from the answer to creating it. An event whose id was resolved
+    /// before it was created never has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed: Option<Bytes>,
 }
@@ -201,14 +208,16 @@ pub enum NotificationState {
     Unknown,
 }
 
-/// `GET /v1/notifications`.
+/// `GET /v1/notifications?after=<event id>`: at most
+/// [`NOTIFICATION_PAGE_EVENTS`] events, in the order of their ids as text.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationPage {
     #[serde(default)]
     pub notifications: Vec<Notification>,
-    /// The `after` of the next page, absent on the last.
+    /// The `after` of the next page, which is the id of this page's last
+    /// event. Absent on the last page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next: Option<String>,
+    pub next: Option<Id>,
 }
 
 /// The part of a [`NotificationContent`] that is the same in every version.
@@ -236,17 +245,22 @@ pub struct NotificationContent {
     /// another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
-    /// The time of the session's last turn by the host's clock, in
-    /// milliseconds, as a read mark names it.
-    pub turn: u64,
-    /// The request's id on the host, for a question or a permission.
+    /// For [`NotificationKind::Finished`], the time of the turn that ended by
+    /// the host's clock, in milliseconds. Absent for a question or a
+    /// permission, whose turn has not ended: what was seen of a session's
+    /// turns says nothing of its requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
+    /// The request's id on the host, for a question or a permission, at most
+    /// [`NOTIFICATION_TOKEN_BYTES`]. Absent for a finished turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
-    /// The session's title, at most [`NOTIFICATION_TITLE_BYTES`].
-    #[serde(default)]
+    /// The session's title, at most [`NOTIFICATION_TITLE_BYTES`], and empty
+    /// for a session without one.
     pub title: String,
     /// What the session waits for in one line, at most
-    /// [`NOTIFICATION_TEXT_BYTES`].
+    /// [`NOTIFICATION_TEXT_BYTES`]. Absent when there is none, or when no
+    /// phone that wants the event wants the line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// When the host created the event, and when it is no longer shown.

@@ -258,6 +258,8 @@ Chord implements the above with these crates, at these versions or later ones in
 
 The API uses `ed25519-dalek`, with `verify_strict`, and `ml-dsa` to verify certificates, rotation statements, removal statements and device ticket requests as [Signatures](#signatures) describes, and nothing else from this list.
 
+The envelope of a notification has a fixed vector, published as a data file with the wire crate, with the keys, the nonce, the associated data, the plaintext before and after padding and the 4,096 bytes of the envelope in hex. Chord's cryptography is tested against it.
+
 The Chord implementation is published with test vectors: the account key's text form and checksum, every derivation (KEK, both halves of the ASK, both wrap keys, each content key), the Padmé length, the label padding and the notification padding, an envelope of each kind with its associated data, a keyring with an older epoch, a certificate, a rotation statement, a sealed account key, a pairing exchange from code to opened seal, a phone pairing from code and commitment through the digits to the opened answer, a transcript head, a removal log of two statements, and a relay handshake from `open` to the two directions' keys with a sealed `data` frame of each compression. Every randomized step in them, ML-DSA's `rnd` and each X-Wing encapsulation, takes its randomness from the vector. Certificates and statements with one half corrupted, or with a half taken from another valid certificate, are among them and must be refused. Chord also runs known-answer tests against outside sources: the NIST ACVP vectors for ML-DSA-65 key generation, signing and verification, the test vectors of draft-connolly-cfrg-xwing-kem-11 for X-Wing, and those of draft-ietf-hpke-pq for HPKE with X-Wing. The API runs the ACVP vectors for ML-DSA-65 key generation and verification, with and without a context, and tests its verification with certificates, rotation statements and removal statements made from fixed seeds, whose keys and signatures OpenSSL and Python's `cryptography` reproduce.
 
 ## Signing in
@@ -1105,7 +1107,7 @@ An event is one moment at which a session waits for the person. The machine that
 | `permission` | asks to be allowed to do something |
 | `finished` | ended a turn that the person started or answered |
 
-An event belongs to one session, one turn of it and, for a question or a permission, one request. Its id is 16 random bytes drawn when it is created. The host seals the event once and writes the id and the sealed envelope to a store on its disk before it sends them. Every retry, also after a restart, sends those same bytes, so a lost answer makes no second event. Sealing again would draw a new nonce and give other bytes, which the API refuses under the same id. Beside the envelope the store holds what the host needs to know that the event has ended, and neither the title nor the line in clear. The envelope goes from the store when the API has answered, and the rest when the event has ended or expired. A new turn is a new event. Restoring a session, or marking it unread by hand, is not.
+An event belongs to one session. A `finished` event is about one turn that ended, and a `question` or a `permission` about one request, which is made while a turn runs. Its id is 16 random bytes drawn when it is created. The host seals the event once and writes the id and the sealed envelope to a store on its disk before it sends them. Every retry, also after a restart, sends those same bytes, so a lost answer makes no second event. Sealing again would draw a new nonce and give other bytes, which the API refuses under the same id. Beside the envelope the store holds what the host needs to know that the event has ended, and neither the title nor the line in clear. The envelope goes from the store when the API has answered, and the rest when the event has ended or expired. A new turn that ends and a new request are each a new event. Restoring a session, or marking it unread by hand, is not.
 
 The host creates no event when:
 
@@ -1124,7 +1126,12 @@ An event is in one of three states, and moves only forward:
 | `seen` | a phone, or the host for itself and for a device connected to it | the person was shown what waits, at a device they were at |
 | `resolved` | the host | nothing waits any more: the request was answered or is gone, or the session went on |
 
-The host marks events of every kind seen and resolved by the same rules, so how an event ends does not give its kind away by itself. [The quiet rule](#the-quiet-rule) says when the person is at a device. A read mark of a session ends the events of the turns up to the one it names and none after it. Seeing the list of sessions, receiving a notification, or tapping one and not unlocking the app does not make an event seen.
+The host marks events of every kind seen and resolved by the same rules, so how an event ends does not give its kind away by itself. [The quiet rule](#the-quiet-rule) says when the person is at a device. What the person has seen of a session moves forward in two ways that do not depend on each other:
+
+- **By turn.** The host keeps the latest ended turn the person has seen, by the time it gave the turn itself. Seeing a turn marks the `finished` events of that turn and of the ones before it seen, and none after it. An earlier turn named later changes nothing.
+- **By request.** Seeing a request marks the event of that request seen and no other. A turn that was seen says nothing of a request: one asked while a turn runs comes after the last turn that ended, and the person can have seen that turn and not the request.
+
+A request's event is resolved when the request is answered or gone, which it is at the latest when its turn ends. A `finished` event is resolved when the session's next turn starts. Seeing the list of sessions, receiving a notification, or tapping one and not unlocking the app does not make an event seen.
 
 ### The quiet rule
 
@@ -1188,9 +1195,9 @@ The plaintext is:
 | `project` | the id of the project's record |
 | `session` | the session's token, at most 256 bytes |
 | `conversation` | the token of the session where the person answers, at most 256 bytes, when that is another session; absent otherwise |
-| `turn` | the turn the event belongs to: the time of the session's last turn by the host's clock, in milliseconds, as the host gives it in Chord's own protocol and as a read mark names it |
-| `request` | the request's id on the host, at most 256 bytes, for a question or a permission; absent otherwise |
-| `title` | the session's title, at most 256 bytes |
+| `turn` | for `finished`, the turn that ended: its time by the host's clock, in milliseconds, as the host gives the session's last turn in Chord's own protocol. Absent for a question or a permission, whose turn has not ended and has no such time yet |
+| `request` | the request's id on the host, at most 256 bytes, for a question or a permission; absent for `finished` |
+| `title` | the session's title, at most 256 bytes. Always there, and empty for a session without one |
 | `text` | one line saying what the session waits for, at most 640 bytes, absent when there is none. Part of a longer line is cut; a transcript is never put here |
 | `created`, `expires` | the host's time when it created the event, and 24 hours later |
 
@@ -1215,7 +1222,7 @@ A phone that has notifications on registers where messages for it go. There is o
 |---|---|
 | `provider` | the push service, `fcm` |
 | `environment` | `dev` or `production`: which of the operator's projects at the push service the app was built for |
-| `address_version` | what the address is. For `fcm`, 1 is a registration token, sent in the message's `token` field, and 2 a Firebase installation id, sent in its `fid` field |
+| `address_version` | what the address is. For `fcm`, 1 is a registration token, sent in the message's `token` field. 2 is reserved for a Firebase installation id, which no sender takes |
 | `address` | the address as the push service's library gave it, at most 1,024 bytes. Neither the API nor Chord reads anything from it |
 
 The API takes a registration only from a token issued to `chord-phone`, for the device the token names, and only for a provider, an environment and an address version it has a sender for, which it lists in `GET /v1/account`. Nothing in a request for an event names an address or a phone.
@@ -1250,7 +1257,7 @@ Two machines of one account can create events at the same moment. Each transacti
 
 A host sends an event it has no answer for again, the same bytes each time and waiting longer each time, until the API answers, the event is seen or resolved at the host, or an hour has passed. An event refused with `429 rate_limited`, `400 bad_request` or `404 not_found` is dropped and not sent later. A host that signs in again has a new device id, which the envelopes it kept are not bound to, so it drops them.
 
-**Reading.** An event that is `waiting` carries its envelope. One that is `seen` or `resolved` does not, since the API removes the envelope in the write that moves the state. The listing holds every event of the last 24 hours, ordered by id, with `next` the `after` of the next page, at most 200 events and 4 MiB a page.
+**Reading.** An event that is `waiting` carries its envelope. One that is `seen` or `resolved` does not, since the API removes the envelope in the write that moves the state. The listing holds every event of the last 24 hours in the order of their ids as the wire writes them, at most 200 a page, which is about 1.2 MB. `next` is the id of the page's last event when there are more, and is passed back as `after`. The event it names need not be there any more. An `after` that is no id is refused with `400 bad_request`.
 
 **Ending.** Marking an event seen or resolved takes no body and answers 204. A state never moves back: marking a `resolved` event seen, or an event the state it already has, writes nothing and answers 204. An ended event stays without its envelope until it expires, so a phone that shows it learns that it ended.
 
@@ -1593,7 +1600,7 @@ The calls are those of [A phone](#a-phone) and [A phone's tokens](#a-phones-toke
 | `PUT /v1/push/registration` | `PushRegistration`: provider, environment, address version, address | `PushRegistered`: when it was registered, and by when to refresh it |
 | `DELETE /v1/push/registration` | | 204 |
 | `POST /v1/notifications` | `CreateNotification`: id, envelope | `Notification` without its envelope, 201 |
-| `GET /v1/notifications?after=` | | `NotificationPage`: the events of the last 24 hours, the next page's cursor |
+| `GET /v1/notifications?after=<event id>` | | `NotificationPage`: the events of the last 24 hours, and the `after` of the next page |
 | `GET /v1/notifications/<id>` | | `Notification`: id, host, state, created, expires, and the envelope while it is `waiting` |
 | `POST /v1/notifications/<id>/seen` | | 204 |
 | `POST /v1/notifications/<id>/resolve` | | 204 |

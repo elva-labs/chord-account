@@ -2032,7 +2032,7 @@ fn content() -> NotificationContent {
         project: "0f".repeat(16),
         session: "5d7c1f0e-session".into(),
         conversation: Some("9a41b2c3-starter".into()),
-        turn: 1_764_316_799_250,
+        turn: None,
         request: Some("toolu_01".into()),
         title: "Bound the relay's frame queue".into(),
         text: Some("Wants to run cargo test".into()),
@@ -2041,7 +2041,7 @@ fn content() -> NotificationContent {
     }
 }
 
-const CONTENT_JSON: &str = r#"{"version":1,"kind":"permission","host":"AgICAgICAgICAgICAgICAg","project":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","session":"5d7c1f0e-session","conversation":"9a41b2c3-starter","turn":1764316799250,"request":"toolu_01","title":"Bound the relay's frame queue","text":"Wants to run cargo test","created":1764316800,"expires":1764403200}"#;
+const CONTENT_JSON: &str = r#"{"version":1,"kind":"permission","host":"AgICAgICAgICAgICAgICAg","project":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","session":"5d7c1f0e-session","conversation":"9a41b2c3-starter","request":"toolu_01","title":"Bound the relay's frame queue","text":"Wants to run cargo test","created":1764316800,"expires":1764403200}"#;
 
 #[test]
 fn notifications_capability() {
@@ -2150,7 +2150,7 @@ fn notifications() {
     pin(
         &NotificationPage {
             notifications: vec![notification()],
-            next: Some(OTHER.into()),
+            next: Some(id(3)),
         },
         &format!(
             r#"{{"notifications":[{}],"next":"{OTHER}"}}"#,
@@ -2159,6 +2159,15 @@ fn notifications() {
     );
     pin(&NotificationPage::default(), r#"{"notifications":[]}"#);
     reads("{}", &NotificationPage::default());
+    // The cursor is an event's id and nothing else.
+    assert!(serde_json::from_str::<NotificationPage>(r#"{"next":"page 2"}"#).is_err());
+    // A full page stays far below the 6 MB of a Lambda response.
+    let largest = Notification {
+        sealed: Some(Bytes(vec![0; NOTIFICATION_ENVELOPE_BYTES])),
+        ..notification()
+    };
+    let bytes = serde_json::to_vec(&largest).unwrap().len() * NOTIFICATION_PAGE_EVENTS;
+    assert!(bytes < 1_200_000, "{bytes}");
     assert_eq!(
         NOTIFICATION_SECONDS,
         notification().expires - notification().created
@@ -2172,16 +2181,28 @@ fn notification_content() {
         &NotificationContentVersion { version: 1 },
         r#"{"version":1}"#,
     );
-    let bare = NotificationContent {
+    // A finished turn is named by its time, and a request by its id.
+    let finished = NotificationContent {
         kind: NotificationKind::Finished,
         conversation: None,
+        turn: Some(1_764_316_799_250),
         request: None,
         title: String::new(),
         text: None,
         ..content()
     };
-    let required = r#"{"version":1,"kind":"finished","host":"AgICAgICAgICAgICAgICAg","project":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","session":"5d7c1f0e-session","turn":1764316799250,"created":1764316800,"expires":1764403200}"#;
-    reads(required, &bare);
+    let required = r#"{"version":1,"kind":"finished","host":"AgICAgICAgICAgICAgICAg","project":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","session":"5d7c1f0e-session","turn":1764316799250,"title":"","created":1764316800,"expires":1764403200}"#;
+    pin(&finished, required);
+    let untitled = required.replace(r#""title":"","#, "");
+    assert!(serde_json::from_str::<NotificationContent>(&untitled).is_err());
+    let bare = required.replace(r#""turn":1764316799250,"#, "");
+    reads(
+        &bare,
+        &NotificationContent {
+            turn: None,
+            ..finished.clone()
+        },
+    );
     for (kind, json) in [
         (NotificationKind::Question, r#""question""#),
         (NotificationKind::Permission, r#""permission""#),
@@ -2212,7 +2233,7 @@ fn the_largest_notification_content_fits_its_envelope() {
         project: "p".repeat(43),
         session: token(),
         conversation: Some(token()),
-        turn: u64::MAX,
+        turn: Some(u64::MAX),
         request: Some(token()),
         title: "\\".repeat(NOTIFICATION_TITLE_BYTES),
         text: Some("\"".repeat(NOTIFICATION_TEXT_BYTES)),
@@ -2221,6 +2242,59 @@ fn the_largest_notification_content_fits_its_envelope() {
     };
     let json = serde_json::to_vec(&largest).unwrap();
     assert!(json.len() < NOTIFICATION_PADDED_BYTES, "{}", json.len());
+}
+
+/// The fixed vector of a sealed notification. This crate has no cryptography,
+/// so what is checked here is everything about it but the seal.
+#[test]
+fn the_notification_vector_has_the_form_the_design_gives() {
+    let vector: Value = serde_json::from_str(include_str!("notification-vector.json")).unwrap();
+    let hex = |name: &str| -> Vec<u8> {
+        let text = vector[name].as_str().unwrap();
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    };
+    let lp = |bytes: &[u8]| {
+        let length = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+        [&length[..], bytes].concat()
+    };
+    let epoch = u32::try_from(vector["epoch"].as_u64().unwrap())
+        .unwrap()
+        .to_be_bytes();
+
+    let json = hex("content");
+    let sealed: NotificationContent = serde_json::from_slice(&json).unwrap();
+    assert_eq!(
+        sealed,
+        NotificationContent {
+            host: id(0xd1),
+            ..content()
+        }
+    );
+    assert_eq!(serde_json::to_vec(&sealed).unwrap(), json, "field order");
+    assert_eq!(hex("host"), [0xd1; 16]);
+
+    let mut padded = [&json[..], &[0x80]].concat();
+    padded.resize(NOTIFICATION_PADDED_BYTES, 0);
+    assert_eq!(hex("padded"), padded);
+
+    let envelope = hex("envelope");
+    assert_eq!(envelope.len(), NOTIFICATION_ENVELOPE_BYTES);
+    assert!(envelope.starts_with(&[&[1], &epoch[..], &hex("nonce")].concat()));
+    assert_eq!(
+        hex("associated_data"),
+        [
+            vec![1],
+            lp(b"chord notification v1"),
+            lp(&hex("account")),
+            lp(&hex("event")),
+            lp(&hex("host")),
+            epoch.to_vec(),
+        ]
+        .concat()
+    );
 }
 
 /// `Account` as the wire crate 0.4.0 has it.
