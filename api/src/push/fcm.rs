@@ -55,7 +55,8 @@ impl Sender {
     }
 
     /// Posts the message, and once more with a new access token when FCM
-    /// refuses the one it was given.
+    /// refuses the one it was given. A 401 can also be about the credentials
+    /// of a push service behind FCM, which a new token does not change.
     async fn post(
         &self,
         to: &RegistrationToken,
@@ -73,7 +74,13 @@ impl Sender {
         .to_string();
         let token = self.tokens.get().await?;
         let mut answer = self.attempt(token.secret(), &body).await;
-        if let Err(PushError::Refused { status: 401, .. }) = answer {
+        if let Err(PushError::Refused {
+            status: 401,
+            ref code,
+            ..
+        }) = answer
+            && code.as_deref() != Some("THIRD_PARTY_AUTH_ERROR")
+        {
             self.tokens.forget(&token).await;
             let renewed = self.tokens.get().await?;
             answer = self.attempt(renewed.secret(), &body).await;

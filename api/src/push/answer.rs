@@ -9,8 +9,9 @@ use super::{PushError, Step};
 /// How long to wait after a 429 that does not say. FCM's documentation asks
 /// for at least a minute.
 const QUOTA_WAIT: u64 = 60;
-/// How long to wait after a 503 that does not say.
-const UNAVAILABLE_WAIT: u64 = 10;
+/// How long to wait after a 500 or a 503 that does not say. FCM's
+/// documentation asks for at least ten seconds before any retry.
+const FAILURE_WAIT: u64 = 10;
 
 /// Sends `request` and returns the body of a success, or what the refusal
 /// means.
@@ -36,7 +37,7 @@ pub async fn read(
     }
     let default = match status.as_u16() {
         429 => Some(QUOTA_WAIT),
-        503 => Some(UNAVAILABLE_WAIT),
+        500 | 503 => Some(FAILURE_WAIT),
         _ => None,
     };
     if let Some(default) = default {

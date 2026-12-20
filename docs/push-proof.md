@@ -47,13 +47,13 @@ gcloud projects add-iam-policy-binding "$PROJECT" \
   --role="projects/$PROJECT/roles/fcmMessageSender" --condition=None
 ```
 
-Create the workload identity pool, and in it a provider that accepts the one role of the one AWS account:
+Create the workload identity pool, and in it a provider that accepts the one role of the one AWS account. Check both ids before running this: neither can be changed later, and the id of a deleted pool or provider cannot be used again for 30 days.
 
 ```sh
 gcloud iam workload-identity-pools create chord-account --project="$PROJECT" \
   --location=global --display-name="Chord account"
 
-gcloud iam workload-identity-pools providers create-aws aws --project="$PROJECT" \
+gcloud iam workload-identity-pools providers create-aws aws-lambda --project="$PROJECT" \
   --location=global --workload-identity-pool=chord-account \
   --account-id="$DEV_AWS_ACCOUNT_ID" \
   --attribute-mapping="google.subject=assertion.arn.extract('assumed-role/{role}/')" \
@@ -62,7 +62,9 @@ gcloud iam workload-identity-pools providers create-aws aws --project="$PROJECT"
 
 The subject is the role's name rather than the whole ARN, because the ARN ends in the function's name, which changes when the function is replaced, and because Google allows a subject 127 bytes, which the ARN can exceed.
 
-Let that role, and nothing else in the pool, act as the service account:
+**The pool is for this one provider alone and must never get another.** The grant below names a subject of the pool, whichever provider it came through, so a second provider that gave the same subject could act as the service account too. Anything else that needs federation gets a pool of its own.
+
+Let that role act as the service account:
 
 ```sh
 gcloud iam service-accounts add-iam-policy-binding "$SENDER" --project="$PROJECT" \
@@ -115,7 +117,7 @@ Any other answer says what failed:
 | `refused` at `send` with `PERMISSION_DENIED` | The service account lacks the custom role, or the FCM API is off. |
 | `refused` at `send` with `SENDER_ID_MISMATCH` | The registration token belongs to another Firebase project. |
 | `unregistered` | FCM no longer knows the registration token. |
-| `later` | Google asks to wait until `at`, in seconds since 1970. |
+| `later` | Google is over a limit, unavailable or failed for the moment (429, 503 or 500). Wait at least until `at`, in seconds since 1970, and longer each time it happens again. |
 | `unreachable`, `unreadable` | A call to Google got no answer in five seconds, or one that does not read. |
 | `credentials` | The function has no usable AWS credentials. |
 | `bad_event` | The event is not as above. |
@@ -134,4 +136,4 @@ Any other answer says what failed:
 
 ## Removing it
 
-Set `PUSH_PROOF` to `false` and deploy the dev stage. On Google's side, `gcloud iam workload-identity-pools delete chord-account --project=chord-dev-30fd8 --location=global` ends the AWS role's access.
+Set `PUSH_PROOF` to `false` and deploy the dev stage. On Google's side, `gcloud iam workload-identity-pools delete chord-account --project=chord-dev-30fd8 --location=global` ends the AWS role's access. For 30 days the pool can be restored with `gcloud iam workload-identity-pools undelete`, and until they have passed its id cannot be used for a new one.

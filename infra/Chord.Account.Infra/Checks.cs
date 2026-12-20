@@ -102,12 +102,25 @@ internal static partial class Checks
             Text(role["RoleName"]) == $"chord-account-push-sender-{settings.Stage}"
                 && trust["Principal"]!.ToJsonString() == """{"Service":"lambda.amazonaws.com"}""",
             "the push sender's role has the name Google trusts, and is for Lambda alone");
+        // Spelled out here, so that a change to what Google is asked with is made twice.
+        var variables = main.Named("PushProofSenderFunction")["Properties"]!["Environment"]!["Variables"]!.AsObject();
+        Require(
+            variables.Select(variable => $"{variable.Key}={variable.Value!.ToJsonString()}").Order(StringComparer.Ordinal)
+                .SequenceEqual(new[]
+                {
+                    "CHORD_PUSH_AUDIENCE=\"//iam.googleapis.com/projects/93345804309/locations/global/"
+                        + "workloadIdentityPools/chord-account/providers/aws-lambda\"",
+                    "CHORD_PUSH_PROJECT=\"chord-dev-30fd8\"",
+                    "CHORD_PUSH_SERVICE_ACCOUNT=\"fcm-sender@chord-dev-30fd8.iam.gserviceaccount.com\"",
+                    "RUST_LOG=\"warn\"",
+                }),
+            "the push proof is given the dev stage's Firebase project, provider and service account, and nothing else");
         Require(
             !main.OfType("AWS::Lambda::Url").Any()
                 && !main.OfType("AWS::Lambda::EventSourceMapping").Any()
-                && !main.OfType("AWS::Lambda::Permission").Any(permission =>
-                    Render(permission.Resource["Properties"]!["FunctionName"]) == "PushProofSenderFunction"),
-            "nothing is let invoke the push proof");
+                && main.OfType("AWS::Lambda::Permission").All(permission =>
+                    IsFunctionOtherThan(main, "PushProofSenderFunction", permission.Resource["Properties"]!["FunctionName"])),
+            "nothing is let invoke the push proof, and every permission refers to the function it is for");
     }
 
     private static void Edge(Template edge, Settings settings)
@@ -705,6 +718,22 @@ internal static partial class Checks
             string.Join(Text(join[0]), join[1]!.AsArray().Select(Render)),
         _ => Text(node),
     };
+
+    /// <summary>
+    /// Whether a value is a plain reference to a function of the template that is not the one named. A name or an ARN
+    /// written out or joined, an alias and a version are not, since which function they stand for is not certain.
+    /// </summary>
+    private static bool IsFunctionOtherThan(Template template, string name, JsonNode? node)
+    {
+        var id = node switch
+        {
+            JsonObject { Count: 1 } o when o["Ref"] is { } reference => Text(reference),
+            JsonObject { Count: 1 } o when o["Fn::GetAtt"] is JsonArray { Count: 2 } attribute
+                && Text(attribute[1]) == "Arn" => Text(attribute[0]),
+            _ => "",
+        };
+        return Text(template.Resources[id]?["Type"]) == "AWS::Lambda::Function" && Short(id) != name;
+    }
 
     /// <summary>
     /// Whether a principal is exactly the root of the stack's own account: a bare string, written either as a literal

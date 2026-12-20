@@ -19,8 +19,7 @@ use sha2::{Digest, Sha256};
 
 /// 2026-12-20T12:00:00Z.
 const NOW: u64 = 1_797_768_000;
-const AUDIENCE: &str =
-    "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/pool/providers/aws";
+const AUDIENCE: &str = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/pool/providers/aws-lambda";
 const EXCHANGE: &str = "/v1/token";
 const IMPERSONATE: &str = "/v1/projects/-/serviceAccounts/sender@example.com:generateAccessToken";
 const SEND: &str = "/v1/projects/project/messages:send";
@@ -164,8 +163,8 @@ impl Google {
             .collect()
     }
 
-    fn sender(&self) -> Sender {
-        let config = PushConfig {
+    fn config(&self) -> PushConfig {
+        PushConfig {
             project: "project".into(),
             audience: AUDIENCE.into(),
             service_account: "sender@example.com".into(),
@@ -174,7 +173,10 @@ impl Google {
             google_sts: self.url.clone(),
             iam_credentials: self.url.clone(),
             fcm: self.url.clone(),
-        };
+        }
+    }
+
+    fn tokens(&self) -> Tokens {
         let credentials = SharedCredentialsProvider::new(Credentials::new(
             "AKID",
             "aws-secret",
@@ -182,14 +184,21 @@ impl Google {
             None,
             "test",
         ));
-        let http = http_client().expect("a client");
-        let tokens = Tokens::new(
-            config.clone(),
+        Tokens::new(
+            self.config(),
             credentials,
-            http.clone(),
+            http_client().expect("a client"),
             self.clock.clone(),
-        );
-        Sender::new(&config, tokens, http, self.clock.clone())
+        )
+    }
+
+    fn sender(&self) -> Sender {
+        Sender::new(
+            &self.config(),
+            self.tokens(),
+            http_client().expect("a client"),
+            self.clock.clone(),
+        )
     }
 }
 
@@ -442,6 +451,48 @@ async fn a_refused_access_token_is_renewed_once() {
 }
 
 #[tokio::test]
+async fn a_401_about_another_push_service_keeps_the_access_token() {
+    let google = Google::start();
+    let sender = google.sender();
+    google.fcm_answers([refusal(
+        401,
+        "UNAUTHENTICATED",
+        Some("THIRD_PARTY_AUTH_ERROR"),
+    )]);
+    assert_eq!(
+        sender.dry_run(&device(), "id").await,
+        Err(PushError::Refused {
+            step: Step::Send,
+            status: 401,
+            code: Some("THIRD_PARTY_AUTH_ERROR".into()),
+        })
+    );
+    assert_eq!(google.received(SEND).len(), 1);
+
+    sender.dry_run(&device(), "id").await.unwrap();
+    assert_eq!(
+        google.received(SEND)[1].headers["authorization"],
+        "Bearer access-1"
+    );
+    assert_eq!(google.received(EXCHANGE).len(), 1);
+}
+
+#[tokio::test]
+async fn forgetting_a_refused_token_keeps_the_one_that_replaced_it() {
+    let google = Google::start();
+    let tokens = google.tokens();
+    let refused = tokens.get().await.unwrap();
+    tokens.forget(&refused).await;
+    let newer = tokens.get().await.unwrap();
+    assert!(newer != refused);
+
+    // A second send that was refused with the same token.
+    tokens.forget(&refused).await;
+    assert!(tokens.get().await.unwrap() == newer);
+    assert_eq!(google.received(EXCHANGE).len(), 2);
+}
+
+#[tokio::test]
 async fn a_wait_is_the_one_google_asks_for() {
     let google = Google::start();
     let sender = google.sender();
@@ -453,6 +504,8 @@ async fn a_wait_is_the_one_google_asks_for() {
         (503, Some("Sun, 20 Dec 2026 11:00:00 GMT"), 0),
         (429, None, 60),
         (503, None, 10),
+        (500, None, 10),
+        (500, Some("30"), 30),
         (503, Some("soon"), 10),
     ] {
         let before = google.received(SEND).len();
@@ -467,6 +520,16 @@ async fn a_wait_is_the_one_google_asks_for() {
         );
         assert_eq!(google.received(SEND).len(), before + 1);
     }
+
+    // As FCM writes its own failure.
+    google.fcm_answers([refusal(500, "INTERNAL", Some("INTERNAL"))]);
+    assert_eq!(
+        sender.send(&device(), "id").await,
+        Err(PushError::Later {
+            step: Step::Send,
+            at: NOW + 10,
+        })
+    );
 
     let google = Google::start();
     google.refuse(EXCHANGE, later(503, Some("30")));

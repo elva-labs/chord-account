@@ -16,7 +16,7 @@ internal sealed class PushProof : Construct
     public const string Project = "chord-dev-30fd8";
 
     public const string Audience =
-        "//iam.googleapis.com/projects/93345804309/locations/global/workloadIdentityPools/chord-account/providers/aws";
+        "//iam.googleapis.com/projects/93345804309/locations/global/workloadIdentityPools/chord-account/providers/aws-lambda";
 
     public const string ServiceAccount = $"fcm-sender@{Project}.iam.gserviceaccount.com";
 

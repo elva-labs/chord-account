@@ -57,8 +57,10 @@ pub enum PushError {
     /// malformed, but so may anything else in the message, so this alone is
     /// no reason to forget it.
     InvalidArgument,
-    /// Google asks for nothing more before `at`, in seconds since 1970.
-    /// Waiting is the caller's, since a function is billed while it sleeps.
+    /// Google is over a limit, unavailable or failed for the moment, and is
+    /// to be asked nothing more before `at`, in seconds since 1970. Waiting
+    /// is the caller's, since a function is billed while it sleeps, and so is
+    /// waiting longer each time the same message comes back with this.
     Later { step: Step, at: u64 },
     /// Any other refusal, with the code Google names.
     Refused {
