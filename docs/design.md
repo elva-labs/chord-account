@@ -1093,7 +1093,7 @@ The authorizer reserves a concurrency of 10 when the deployment reserves concurr
 
 A phone can tell the person that a session waits for them while Chord on the phone is closed. The machine that runs the session decides that something waits, seals a short description of it and leaves it with the API. The service then wakes the account's phones through Firebase Cloud Messaging (FCM) with a message that holds a random id and nothing else. Each phone fetches the sealed description with its own token, opens it in memory, and shows a notification.
 
-The service and Google learn that something happened and when. Neither learns what, in which session or in which project; [The privacy contract](#the-privacy-contract) lists exactly what each of them gets.
+The service and Google learn that something happened and when. Neither is sent what, in which session or in which project. The service can still often tell the session from the timing of what else the machine sends; [The privacy contract](#the-privacy-contract) lists exactly what each of them gets and can work out.
 
 ### Events
 
@@ -1105,7 +1105,7 @@ An event is one moment at which a session waits for the person. The machine that
 | `permission` | asks to be allowed to do something |
 | `finished` | ended a turn that the person started or answered |
 
-An event belongs to one session, one turn of it and, for a question or a permission, one request. Its id is 16 random bytes drawn when it is created. The host writes the event to a store on its disk before it sends it, and sends it under the same id until the API has taken it, so a lost answer or a restart makes no second event. A new turn is a new event. Restoring a session, or marking it unread by hand, is not.
+An event belongs to one session, one turn of it and, for a question or a permission, one request. Its id is 16 random bytes drawn when it is created. The host seals the event once and writes the id and the sealed envelope to a store on its disk before it sends them. Every retry, also after a restart, sends those same bytes, so a lost answer makes no second event. Sealing again would draw a new nonce and give other bytes, which the API refuses under the same id. Beside the envelope the store holds what the host needs to know that the event has ended, and neither the title nor the line in clear. The envelope goes from the store when the API has answered, and the rest when the event has ended or expired. A new turn is a new event. Restoring a session, or marking it unread by hand, is not.
 
 The host creates no event when:
 
@@ -1121,10 +1121,10 @@ An event is in one of three states, and moves only forward:
 | State | Reached by | Means |
 |---|---|---|
 | `waiting` | creating it | nobody has seen it |
-| `seen` | any registered device | the person has had the conversation open at it, on that device |
-| `resolved` | the host | nothing waits any more: the request was answered or is gone, the finished turn was read, or the session went on |
+| `seen` | a phone, or the host for itself and for a device connected to it | the person was shown what waits, at a device they were at |
+| `resolved` | the host | nothing waits any more: the request was answered or is gone, or the session went on |
 
-The host resolves events of every kind, so how an event ends does not give its kind away by itself. A read mark of a session ends the events of the turns up to the one it names and none after it. Seeing the list of sessions, receiving a notification, or tapping one and not unlocking the app does not make an event seen.
+The host marks events of every kind seen and resolved by the same rules, so how an event ends does not give its kind away by itself. [The quiet rule](#the-quiet-rule) says when the person is at a device. A read mark of a session ends the events of the turns up to the one it names and none after it. Seeing the list of sessions, receiving a notification, or tapping one and not unlocking the app does not make an event seen.
 
 ### The quiet rule
 
@@ -1133,14 +1133,40 @@ No device claims an event, and no device is chosen to sound. An event is held ba
 | Reason | Decided by | When |
 |---|---|---|
 | The computer is in use: its keyboard or pointer was used in the last three minutes | the host | before it creates the event |
-| The conversation is open and the person has seen the event there | the host, for a window of its own and for a device connected to it | before it creates the event |
+| The person is at another device with the conversation open, and was shown there what waits | the host, from what that device reports | before it creates the event |
 | The event was seen or resolved after it was created | the sender | before each message to FCM |
 | The event was seen or resolved after the message left | the phone | when it fetches the event, before it shows anything |
 | The phone does not want events of this kind, machine or project | the phone | when it has opened the event |
 
 The host knows when the computer was last used from the operating system's idle time. It keeps that to itself: neither the time nor the fact that an event was held back is sent to the service. A machine with no screen has no such time and is never in use. The rule is the same for every phone and has no switch.
 
-A device that has the conversation open tells the host so through Chord's own protocol, with a report that runs out unless it is repeated. The report holds only while the conversation is visible and the app is unlocked. When there is one, the host waits at most five seconds for that device to say the event was seen, and then creates the event.
+**The person is at a device** when the conversation is visible in Chord there, Chord is unlocked and in front, and the device had input in the last three minutes. All three are needed, for holding an event back and for marking one seen:
+
+| Device | In front | Input |
+|---|---|---|
+| a computer | the window that shows the conversation has the focus, and the computer is not locked | its keyboard or pointer, by the operating system's idle time. Where the system gives none, input to Chord's own window |
+| a phone | Chord is on the screen, the screen is on and the app's lock is open | a touch in Chord |
+
+A conversation that is only left open is not enough. A screen that never locks therefore stops holding events back three minutes after the person left it, and what happens after that wakes the phones. The other side of it is that someone who reads for longer than that without touching the device can be told of something in front of them.
+
+A window of the host's own needs no rule of its own before an event is created, since the input it asks for already holds the event back by the first row of the table above. Once the event exists, the host marks it seen when the person is at such a window.
+
+Another device tells the host with two messages of Chord's own protocol. They go from the device to the host and never to the service. Their shapes are part of that protocol and are described with it, in Chord's repository. What they have to carry is this:
+
+| Message | Carries | Sent |
+|---|---|---|
+| the open report | the token of the session whose conversation is open, and whether it is open or closed | when the person comes to be at the device with the conversation open, every 10 seconds while that lasts, and once as closed when it ends |
+| the seen report | the session's token, and the turn or the request's id that was shown. It names no event, since at this point there can be none | when the person is at the device and the turn or the request is shown, also when it was shown before and they come back to it |
+
+An open report runs out 30 seconds after the host received it, by the host's clock, so a device that lost its connection holds nothing back after that.
+
+When something starts to wait and the computer is not in use, the host looks for an open report that has not run out, of the conversation in which the person answers. Without one it creates the event at once. With one it waits for the first of these, at most five seconds in all:
+
+- a seen report that names the turn or the request: the event is held back;
+- the last such open report is closed or runs out: the host creates the event;
+- five seconds have passed: the host creates the event.
+
+After the wait it does not ask the quiet rule again. The one thing that still keeps it from creating the event is that nothing waits any more, because the request was answered or the session went on. A seen report that comes after the event was created makes the host mark it seen at the service, under the event's id, which only the host and the phones know.
 
 An event that was held back is never created later. When the person leaves the computer a minute after a turn ended, no phone tells them of that turn; the list of sessions shows it.
 
@@ -1167,6 +1193,13 @@ The plaintext is:
 | `title` | the session's title, at most 256 bytes |
 | `text` | one line saying what the session waits for, at most 640 bytes, absent when there is none. Part of a longer line is cut; a transcript is never put here |
 | `created`, `expires` | the host's time when it created the event, and 24 hours later |
+
+The line is the field that tells the most, since it can quote a command, a path or a question. It may be in an event on these conditions and nowhere else in what the service keeps:
+
+- It is sealed in the event's envelope, under the epoch key as the rest of the event is, and is at most 640 bytes.
+- It is removed, with the envelope, in the same write that marks the event seen or resolved, and is gone within 24 hours at most. The table it is in has no point-in-time recovery, no backup and no stream.
+- It is never in a record, in the change feed or in the history.
+- The host leaves it out when no phone that wants the event has `text` on among [its choices](#a-phones-choices).
 
 The host leaves control characters out of the text fields and cuts the title and the line at a character boundary. With every field at its limit the JSON still fits. The names of the machine and the project are not in it, since the phone has them from the device list and the project's record.
 
@@ -1204,20 +1237,45 @@ The API derives the account and the calling device from the token, as everywhere
 | `POST /v1/notifications` | a computer: `chord-desktop` or `chord-remote` | creates an event, with the caller as its host |
 | `GET /v1/notifications` | a phone | lists the account's events |
 | `GET /v1/notifications/<id>` | a phone | reads one |
-| `POST /v1/notifications/<id>/seen` | any registered device | marks it seen |
-| `POST /v1/notifications/<id>/resolve` | the device that created it | marks it resolved |
+| `POST /v1/notifications/<id>/seen` | a phone, or the device that created the event | marks it seen |
+| `POST /v1/notifications/<id>/resolve` | the device that created the event, or the caller for an id the account does not hold | marks it resolved |
 
-A client that may not call an endpoint is answered `403 client_not_allowed`. An event that is not in the account, has expired, was created by a device that is no longer registered, or was created before a reset is answered `404 not_found`, and so is a resolve from a device that did not create the event.
+A client that may not call an endpoint is answered `403 client_not_allowed`. An event that is not in the account, has expired, was created by a device that is no longer registered, or was created before a reset is one the account does not hold. Reading it or marking it seen is answered `404 not_found`, and so is a computer that marks seen or resolves an event another device created. A computer that is not the event's host has no way to learn its id, since only phones may read the inbox. It tells the host what the person has seen, as [The quiet rule](#the-quiet-rule) describes, and the host tells the service.
 
-**Creating.** The request holds the id and the envelope. The host is the token's `did`, and the creation time and the expiry, 24 hours later, are the API's; a host states none of them. The API checks that the envelope is 4,096 bytes and has the version byte `0x01`, and can check nothing else of it. The answer is the event without its envelope.
+**Creating.** The request holds the id and the envelope. The host is the token's `did`, and the creation time and the expiry, 24 hours later, are the API's; a host states none of them. The API checks that the envelope is 4,096 bytes and has the version byte `0x01`, and can check nothing else of it. The answer is the event without its envelope. The request does not say which phones to wake. If it ever does, it is in an optional list, and an API that does not know the list wakes every phone, as without it.
 
 Creating is idempotent by the event's id. A request with the id, the host and the envelope of an event the API holds is answered as the event is now, creates nothing, wakes nobody and counts towards no limit. An event that was seen or resolved has no envelope to compare, so the id and the host decide. The same id with another host or envelope is refused with `400 bad_request`.
 
-A host sends an event it has no answer for again, waiting longer each time, until the API takes it, the event is seen or resolved at the host, or an hour has passed. An event refused with `429 rate_limited` is dropped and not sent later. A host that signs in again has a new device id, which the envelopes it kept are not bound to, so it drops them.
+Two machines of one account can create events at the same moment. Each transaction is conditioned on the account's count as it was read, so one of them fails. The API then reads the event and the count again and tries again, after a pause that grows, up to eight times in all. An event is therefore never left out of the count. When the count read again has reached a limit the answer is `429 rate_limited`, and when the tries are used up it is `500 internal`, after which the host sends the event again as after no answer.
+
+A host sends an event it has no answer for again, the same bytes each time and waiting longer each time, until the API answers, the event is seen or resolved at the host, or an hour has passed. An event refused with `429 rate_limited`, `400 bad_request` or `404 not_found` is dropped and not sent later. A host that signs in again has a new device id, which the envelopes it kept are not bound to, so it drops them.
 
 **Reading.** An event that is `waiting` carries its envelope. One that is `seen` or `resolved` does not, since the API removes the envelope in the write that moves the state. The listing holds every event of the last 24 hours, ordered by id, with `next` the `after` of the next page, at most 200 events and 4 MiB a page.
 
 **Ending.** Marking an event seen or resolved takes no body and answers 204. A state never moves back: marking a `resolved` event seen, or an event the state it already has, writes nothing and answers 204. An ended event stays without its envelope until it expires, so a phone that shows it learns that it ended.
+
+**Resolving an event the API may not hold.** A create whose answer was lost may have been taken, may have failed, or may still arrive. When such an event is seen or resolved at the host, the host sends no more creates for it and resolves it, and repeats that until it is answered or the event's 24 hours have passed. It does the same for an event it gave up creating after an hour. It resolves also when the event was only seen, since a resolve is the one call the API takes for an id it does not hold. The API then puts an ended event in its place: `resolved`, with the caller as its host, without an envelope, and with the API's own times. It answers 204 as for any resolve. A create that arrives later finds that event and is answered with it as `resolved`, which wakes nobody. The other way would be for the host to finish the create first and resolve after it, and that would wake the phones for something that no longer waits.
+
+An ended event put this way counts towards the limits like one that was created. Past them the resolve is answered `429 rate_limited`, which also says that the API holds no event under the id, and the host tries again after `retry_after`. A resolve of an event the API holds is never refused by a limit. A create and a resolve that meet are settled by the condition that no event has the id: the one that fails on it reads the event again and is answered by what is there.
+
+**The answers**, beside those any request can get:
+
+| Request | Case | Answer |
+|---|---|---|
+| create | taken, or sent again with the same bytes | 201 with the event as it is now |
+| create | its id was resolved first | 201 with the event as `resolved` |
+| create | the envelope is shorter or longer than 4,096 bytes, or its first byte is not `0x01` | `400 bad_request`, as for every field of an exact length |
+| create | the id is held with another host or envelope | `400 bad_request` |
+| create | the account is past a limit | `429 rate_limited` |
+| create, register | the state in `GET /v1/account` is `off` | `404 not_found`, as from a service without notifications. While it is `paused` both are taken |
+| register | a provider, an environment or an address version the service has no sender for, whether the API knows the name or not, or an empty address | `400 bad_request`, and the registration the phone had stays |
+| register | an address over 1,024 bytes | `413 too_large` |
+| seen, resolve | the event is held and the caller may end it, whatever its state | 204 |
+| seen | the account does not hold the id | `404 not_found` |
+| resolve | the account does not hold the id | 204 as above, `429 rate_limited` past a limit, and `404 not_found` while the state is `off` |
+| seen, resolve | a computer, for an event another device created | `404 not_found` |
+
+Reading, ending and removing a registration work in every state, so that what was there when notifications went off can still end.
 
 No event is in the change feed, which would keep its time for 90 days. An event that ends sends no message to the phones either. A phone withdraws the notifications of ended events when it next reads the listing: at each message, when the app is opened, and with its ordinary syncing.
 
@@ -1255,7 +1313,12 @@ The message starts work on the phone that does not open the app or its lock. It 
 
 The phone shows an event only when its state is `waiting`, neither its `expires` nor the API's has passed, the host inside the envelope is the one the API names, that device's certificate verifies and no removal the phone holds names it, the phone's choices take the event, and it has not shown the id before. When the API answers that the event is not there or has ended, it shows nothing.
 
-When it cannot reach the API in the time Android gives it, or cannot open or read the envelope, it shows the generic notification, "A session needs you", and puts the details in its place without a sound once it has them. A tap on a generic notification opens the list of sessions.
+When it cannot reach the API in the time Android gives it, it knows nothing of the event, since the message holds an id alone. It then goes by its own choices:
+
+- A phone that wants every kind, machine and project shows the generic notification, "A session needs you", with its sound, and puts the details in its place without a sound once it has them.
+- A phone that has any kind, machine or project off shows nothing and makes no sound, because the event may be one it does not want. It tries again when it has a connection, while the event's 15 minutes last, and then shows the event if its choices take it. After that the event is in the listing.
+
+An envelope that it fetched and cannot open or read is treated in the same way, except that the API's answer names the host: the phone shows nothing when that machine is off, and another machine being off does not keep it silent. A tap on a generic notification opens the list of sessions.
 
 **The lock screen shows "A session needs you" and no more**, whether or not the details were fetched. The notification is private to the system and its public version holds that text alone. With the phone unlocked the notification shows the kind, the title, the line, and the machine's and the project's names. There is no setting to show them on the lock screen. A phone with no screen lock shows the generic notification everywhere.
 
@@ -1273,10 +1336,15 @@ Each phone has a record of its own choices, of the kind `notifications`, whose i
 | `question`, `permission`, `finished` | whether it wants events of that kind | on |
 | `machines` | the device ids of the machines that are off for it | none |
 | `projects` | per machine, by device id, the ids of the projects that are off for it there | none |
+| `text` | whether it wants the line that says what the session waits for | on |
 
 A machine that is off silences all its projects, whose own choices are kept. A project is known by any of the ids its records have (see [Projects and sessions](#projects-and-sessions)). A machine that signs in again has a new device id, and with it starts as on.
 
-A host reads these records to decide whether any phone wants an event, and takes only those whose id is a phone in the device list. A phone applies a change of its own at once and writes it after. A host that has not read the change yet can still wake the phone, which then shows nothing. The record is written by the phone it belongs to, and by a machine that rewrites every record under a new account key, which is why the API does not limit who writes it. A machine that removes a phone deletes the phone's record.
+A host reads these records to decide whether any phone wants an event, and takes only those whose id is a phone in the device list. When none of the phones that want it has `text` on, the host leaves the line out. When one has, the line is in the event, and a phone that has `text` off does not show it.
+
+The choices are sealed, so the service cannot act on them: an event that one phone wants wakes every phone that has registered, and each of the others drops it without a sound once it has read it. [On the phone](#on-the-phone) says what they do when they cannot read it.
+
+A phone applies a change of its own at once and writes it after. A host that has not read the change yet can still wake the phone, which then shows nothing. The record is written by the phone it belongs to, and by a machine that rewrites every record under a new account key, which is why the API does not limit who writes it. A machine that removes a phone deletes the phone's record.
 
 The record is read by every machine whatever its switches say, since a host that did not read it would wake phones that want nothing. Whether the system allows Chord's notifications on the phone is not in it. It stays on the phone, which has no registration while they are not allowed.
 
@@ -1317,19 +1385,29 @@ This is what each party gets from notifications, beyond what [Threats](#threats)
 - for an account: how many events it made in its latest minute and in that UTC day, in one item that each event writes over, so no series of counts is kept;
 - for a phone's choices: what it stores of any record. The kind, the id, which is the phone's device id, the times and the padded size are in clear, and the size grows with the number of machines and projects that are off.
 
-**The service sees and does not store:** which device creates, fetches, sees or resolves an event and when, the address the request comes from, and what FCM answered. From this and the above, whoever runs it can tell when the account's sessions wait for the person, how soon the person reacts and on which device, and can guess at kinds from the timing. Fixed sizes and random ids hide the content and not the rhythm of work.
+**The service sees and does not store:** which device creates, fetches, sees or resolves an event and when, the address the request comes from, and what FCM answered. From this and the above, whoever runs it can tell when the account's sessions wait for the person, how soon the person reacts and on which device. Fixed sizes and random ids hide the content and not the rhythm of work.
+
+**The service can link an event to a session and often tell its kind.** The event names neither. What gives them away is what the same machine sends at the same moment:
+
+- When a turn starts and when it ends, the host writes the session's record. When a turn ends it also uploads the transcript's next segments, if transcripts sync. The record's id and the transcript's session id are in clear and stay the same for as long as the session lives. An event from that host in the same second as such a write is a `finished` event of that session.
+- A question or a permission comes while a turn runs and with no such write, so the timing tells these two from `finished`. When the host has one session with a turn under way, they can be put to that session as well.
+- A turn that ends with no event shows that the event was held back or that no phone wants it, which often means that the person was at the computer.
+
+What the service does not get this way is the session's title, its project, any words, or whether a request was a question or a permission. The design limits how long the link can be made and cannot prevent it. The time of an event is kept for 24 hours at most, in no feed, history or log, so later it cannot be matched with the times of records and segments from what is stored. Whoever watches the requests as they come, or copies the table, can make the link and keep it. Hiding it from them would take delaying events by minutes, until they are lost among other writes, and a notification is of use only at once. No setting of the person's avoids it either, since a machine that does not sync its session list creates no events.
 
 **Google sees:** the Firebase project and app a message is for, the phone's address, the event id, the priority, the time to live and the time of every message, and what its own services on the phone tell it, such as whether the message was delivered, the device and its network address. Two phones of one account get the same id at the same moment, so Google can tell that they belong together. Google does not get the account id or a device id, since a message has no field that holds one.
 
-**Neither can read** the kind of an event, the session's title or token, the line of text, the project, the machine's name, or the phone's choices. They are in envelopes that only a holder of the account key opens, and the message to FCM is built from the event's id and the registration alone. That an event was held back is not sent to either.
+Google can also know whose phone it is. The address is made through Google's own services on the phone, where a person is usually signed in with a Google account, and Google can tie the two together. It can then tell that a named person uses Chord, and from the time of each message when sessions of theirs waited. Nothing in the message prevents this, and only a phone without notifications on avoids it.
+
+**Neither can read** the kind of an event, the session's title or token, the line of text, the project, the machine's name, or the phone's choices. They are in envelopes that only a holder of the account key opens, and the message to FCM is built from the event's id and the registration alone. Neither is sent that an event was held back, or the reports that devices make to a host. For Google that is all there is, since it sees none of the account's other traffic. The service can work out the part described above.
 
 **Logged of notifications:** how many events were created, refused by a limit and deleted, how many messages were accepted, refused, tried again and dropped, with Google's status and error code, and errors of the service's own. The counts are for the whole service, without an account or a device beside them. **Never logged:** an account, device or event id, an address, an envelope, a token of ours or of Google's, a request's path or body, or a network address. The HTTP API keeps no access log, and the code that talks to Google gives errors that hold none of these. The Firebase projects have Analytics and the export of delivery data off. That is a setting at Google, which the code cannot enforce and whoever sets the project up has to check.
 
 **Someone with a stolen locked phone** sees that Chord is installed and, for as long as the phone gets messages, when a session waited. The phone's own lock screen version enforces this, so it holds for an unmodified phone. They do not see a title, a project or a machine. The keys are in the phone's protected store. Before the first unlock after a restart they cannot be read at all. After it the background work can use them without the app's lock, so someone who breaks the operating system of a phone that was unlocked since it started has what [someone with a stolen phone](#someone-with-a-stolen-phone) has. Someone who can unlock the phone but not the app reads the details of the notifications in its shade. Removing the phone from another device stops all of this for new events.
 
-**A removed phone** gets no new message, since its registration went with its device, and can fetch nothing, since the API refuses its token. A message on its way when it was removed can still arrive, for at most 15 minutes, and holds an id the phone can no longer fetch. At most it shows the generic notification, when it cannot reach the API to be told of the removal. It keeps what it fetched before until it learns of the removal, and a phone altered to ignore that keeps it for good, with the account key. That key opens envelopes made until the account has a new one, for someone who also gets them from the service. This is why removing a lost phone suggests a new account key. **A removed computer** can create, see and resolve nothing, and its waiting events are gone.
+**A removed phone** gets no new message, since its registration went with its device, and can fetch nothing, since the API refuses its token. A message on its way when it was removed can still arrive, for at most 15 minutes, and holds an id the phone can no longer fetch. At most it shows the generic notification, when it cannot reach the API to be told of the removal. It keeps what it fetched before until it learns of the removal, and a phone altered to ignore that keeps it for good, with the account key. That key opens envelopes made until the account has a new one, for someone who also gets them from the service. This is why removing a lost phone suggests a new account key. **A removed computer** can create and end nothing, and its waiting events are gone.
 
-**Someone with a stolen access token** has the device's part for at most 15 minutes. With a phone's they can read envelopes they cannot open, mark events seen, which silences them, and put an address of their own in the phone's registration. They then get the ids and times of events, and the phone gets no messages, until the phone registers again, at its app's next start at the latest. With a computer's they can mark events seen too, and create events, within the limits, that open on no phone and show there as the generic notification.
+**Someone with a stolen access token** has the device's part for at most 15 minutes. With a phone's they can read envelopes they cannot open, mark events seen, which silences them, and put an address of their own in the phone's registration. They then get the ids and times of events, and the phone gets no messages, until the phone registers again, at its app's next start at the latest. With a computer's they can create events and end that computer's own, whose ids they would have to know, within the limits, that open on no phone and show there as the generic notification.
 
 **Whoever runs the service** can withhold, delay or repeat messages, hide that an event ended, and wake phones with events of their own making. An event they make opens on no phone and shows as the generic notification. They cannot make a notification with words of their choosing, show an event twice on one phone, or move content to another event or machine.
 
@@ -1348,10 +1426,10 @@ The inbox worker is a function made from the API's program, as the sweep is, whi
 
 A service from before notifications leaves the field out. Chord reads it before it offers notifications or creates an event, and again once an hour.
 
-- **A newer Chord and an older service.** Without the field, Chord creates no events, the phone registers nothing and asks for no permission, and it says "Notifications need a newer account service". A `404 not_found` from `PUT /v1/push/registration` or `POST /v1/notifications` means the same, as when the service was set back to an older version, until the field is read again. The record of a phone's choices is an ordinary record that an older API stores, so a choice made is kept. When `senders` holds nothing for the phone's provider, environment and address version, the phone registers nothing and says that this service cannot send to it.
+- **A newer Chord and an older service.** Without the field, Chord creates no events, the phone registers nothing and asks for no permission, and it says "Notifications need a newer account service". A `404 not_found` from `PUT /v1/push/registration` or `POST /v1/notifications` means the same, as when the service was set back to an older version or its state went to `off`, until the field is read again. The record of a phone's choices is an ordinary record that an older API stores, so a choice made is kept. When `senders` holds nothing for the phone's provider, environment and address version, the phone registers nothing and says that this service cannot send to it.
 - **A newer phone and an older host.** The host creates no events. A host says in Chord's own protocol, as a capability beside the others and without a new protocol number, whether it creates them. The phone follows the sessions of a host that does not say so as before, and says that notifications from that machine need a newer Chord there.
 - **An older phone** registers nothing and is never woken. Other phones of the account are not affected.
-- **An older desktop beside newer ones** shows its own notices by its own rules and knows nothing of events. It creates none for the sessions it runs. When it reads a session that runs on a newer host, it tells that host with the read mark it already sends, and the host ends the session's events. It cannot report that a conversation is open, so it can show a notice of its own for something a phone is also woken for. That is a second notice and not a fault to prevent, since no device is chosen to sound.
+- **An older desktop beside newer ones** shows its own notices by its own rules and knows nothing of events. It creates none for the sessions it runs. When it reads a session that runs on a newer host, it sends that host the read mark it always has. The host clears the session's unread mark by it and ends no event, since an older Chord sends the same mark for a window that was only left open. The notification then stays on the phones until the event ends in another way or expires. It cannot report that a conversation is open either, so it can show a notice of its own for something a phone is also woken for. That is a second notice and not a fault to prevent, since no device is chosen to sound.
 - **An older Chord and a newer service** skips `notifications` in the account and the record kind, as it skips any field and kind it does not know.
 
 The service is deployed with notifications before a Chord that uses them is released, and the minimum Chord version does not move.
@@ -1593,7 +1671,7 @@ Per account:
 
 The records limit is set where notes and the session list never meet it. Each session is two records, its own and its notes. Fifty sessions a day for ten years is 182,500 sessions and 365,000 records, and at a few KiB a record that is under 2 GiB. A deleted record counts until the sweep removes it, 90 days after its deletion. At the limit, a write that creates a record is refused with `413 quota_exceeded`, while writes to records that exist and deletes go on, so nothing already synced stops syncing. Chord keeps what it could not send on the machine, says that the account is full and what holds the most, and sends it once there is room.
 
-The API counts writes, uploads begun, pairings, phone pairings opened, device labels written, rotations, resets and removal statements for devices that are not registered in hourly counters on the account and answers `429 rate_limited` past them. Rotations, labels and those removal statements are counted in the write that makes them, so one that is refused uses none of the limit, and a rotation refused because a device changed meanwhile can be made again at once. The others are counted when they are asked for. A push registration is counted in the write that makes it, in an hourly counter of the phone's own, and removing one is never refused. Events are counted in the write that creates them, in one item per account that holds the latest minute and day alone (see [The notifications table](#the-notifications-table)). Past either limit the API answers `429 rate_limited`; the host drops the event, and the session shows in the list as waiting all the same. The two figures are starting values, kept as configuration. Account deletions are counted under the `GITHUB#<hash>` partition instead, since each deletion lets the next sign-in create a new account, and a count on the account would go with it. The counters of records, bytes and assets say what the account holds now; what a reset left is counted nowhere until the sweep removes it, and the limit on resets bounds how much of it there can be.
+The API counts writes, uploads begun, pairings, phone pairings opened, device labels written, rotations, resets and removal statements for devices that are not registered in hourly counters on the account and answers `429 rate_limited` past them. Rotations, labels and those removal statements are counted in the write that makes them, so one that is refused uses none of the limit, and a rotation refused because a device changed meanwhile can be made again at once. The others are counted when they are asked for. A push registration is counted in the write that makes it, in an hourly counter of the phone's own, and removing one is never refused. Events are counted in the write that creates them, in one item per account that holds the latest minute and day alone (see [The notifications table](#the-notifications-table)). An ended event put for a resolve of an id the API does not hold is counted as well. Past either limit the API answers `429 rate_limited`; the host drops the event, and the session shows in the list as waiting all the same. The two figures are starting values, kept as configuration. Account deletions are counted under the `GITHUB#<hash>` partition instead, since each deletion lets the next sign-in create a new account, and a count on the account would go with it. The counters of records, bytes and assets say what the account holds now; what a reset left is counted nowhere until the sweep removes it, and the limit on resets bounds how much of it there can be.
 
 Some fields have limits of their own, in bytes: a device's label 1,024, a Chord version 64, a SPAKE2 message 64, an address at a push service 1,024, a notification's envelope exactly 4,096, a phone's sealed join 4,096, the sealed answer to a phone 2,048, and the sealed reveal exactly 200. A request to a route that takes no token is at most 16 KiB. Every key, signature, X-Wing ciphertext and sealed account key has its exact length and no other: an Ed25519 key 32 and signature 64, an ML-DSA-65 key 1,952 and signature 3,309, an X-Wing public key 1,216 and ciphertext 1,120, the account key sealed in a pairing 56, and the ciphertext of an account key sealed in a rotation 32. A certificate is about 8.8 KiB in JSON, a rotation statement about 7.2 KiB and a removal statement about 4.6 KiB, so a rotation that keeps 24 devices is about 260 KiB and a sign-out everywhere with 24 statements about 110 KiB, within the limit on a request body. The listing of every statement, `GET /v1/account/keys` without `after_epoch`, grows by one statement with each rotation, and the limit on rotations holds that growth to about 860 KiB a day. Only the account's own devices rotate, so a listing too large for a response, about 820 statements, harms only that account, and a reset, which removes its statements, clears it. The limit on registered devices can be set no higher than 24, because a sign-out everywhere with a statement for each device removes them all in one transaction, and a DynamoDB transaction holds 100 items.
 
@@ -1725,7 +1803,7 @@ Notification events are in a DynamoDB table of their own, with `pk`, `sk` and `t
 
 Every item but `STOP` carries `due_pk = DUE`, its `due`, and a `ttl` an hour after it. An event whose `gen` is below the account's `generation`, or whose host has no `DEVICE` item, is absent to every read.
 
-Creating an event is one transaction: a check that `META` is there with the generation read, a check of the host's `DEVICE` item, a put of the event on the condition that no item has its id or that the one there has expired, the new `COUNT` on the condition that it is as it was read, and a put of the `OUTBOX` item. Marking one seen or resolved is one transaction too: a check of the caller's `DEVICE` item, and an update that moves the state forward and removes the envelope.
+Creating an event is one transaction: a check that `META` is there with the generation read, a check of the host's `DEVICE` item, a put of the event on the condition that no item has its id or that the one there is absent to every read, the new `COUNT` on the condition that it is as it was read, and a put of the `OUTBOX` item. Resolving an id the account does not hold is the same transaction, with the event `resolved` and without an envelope, and with no `OUTBOX` item. Marking an event seen or resolved is one transaction too: a check of the caller's `DEVICE` item, and an update that moves the state forward and removes the envelope.
 
 ### The sweep
 
@@ -1759,6 +1837,8 @@ The CDK app, in C#, has two stacks.
 - **The main stack**, in eu-north-1: the account table and the issuer's tables, the bucket, the KMS signing key, the KMS key that wraps the Data Protection key ring, the secrets (the GitHub hash key, 32 random letters and digits whose ASCII bytes are the key, generated once and retained, the GitHub App credentials, and the origin secret), the issuer's and the API's functions and their HTTP APIs, the sweep's function and its hourly schedule, the issuer's device code prune and its schedule of five minutes, the pages bucket and its content, the CloudFront distribution, the Route 53 records, a metric filter on the issuer's log that counts unknown device codes with its alarm, and the relay: the authorizer's function, the IoT authorizer that calls it with token signing off, the permission for IoT to invoke it, a certificate for `relay.<domain>` in eu-north-1, the IoT domain configuration with the authorizer as its default, overriding turned off and the TLS 1.3 security policy, its Route 53 record, which points at the AWS account's IoT data endpoint, the CloudWatch alarms and an SNS topic for them, and the role the block workflow runs as, which GitHub's OIDC provider lets only the stage's environment of this repository assume and which may only write `relay_blocked` in `META`, query the keys under an `ACCOUNT#` partition and call `DeleteConnection`. A stage other than production also has the relay probe's role, which may sign with the stage's signing key and write the probe's own two accounts, and can have a function, off unless asked for, that shows its role can send through Firebase Cloud Messaging without a stored Google key. Nothing invokes that function but an operator, and its role may only write its own log; the [push proof](push-proof.md) describes it.
 
 The main stack also holds what [Notifications](#notifications) needs: the notifications table, the queue and its dead-letter queue, both encrypted with SQS's own keys, the sender's function, which takes at most five messages at once, the inbox worker and its schedule of a minute, alarms on the depth of the dead-letter queue and on items long due, and the role of the workflow that sets the stop switch, which may write that one item. The sender's role has a fixed name, since Google trusts it by name. It may read `META`, `DEVICE` and `REVOKED` items in the account table and remove `push` from a `DEVICE` item, and may read every attribute of an event but its envelope. The API's role may put messages on the queue and not take them. A budget in the edge stack, of 50 dollars a month, covers the table, the queues and the two functions by a cost tag they share, and notifies the operators when the actual cost passes 80% of it and when the forecast passes all of it. What notifications add to the API's own function and the account table is not told apart in AWS's bill and is outside it.
+
+Before the sender of a stage sends its first message, the privacy page that the stage serves has to name Google as a recipient and say what [The privacy contract](#the-privacy-contract) says Google gets. Until it does, `GET /v1/account` gives the state `off` there, so no phone registers and no event is taken.
 
 On the pages path alone, CloudFront functions serve `/` from `index.html` and a path such as `/sign-in` from `sign-in.html`, and answer a path with no file with `404.html` and the status 404. The error answers of the issuer and the API pass through unchanged. The pages are sent with a content security policy that allows no script and nothing from another origin. Its `form-action` names the account's own origin, `https://github.com` and `http://127.0.0.1:*`, because a browser may apply it to every redirect that follows a form post, and signing in redirects to GitHub and to Chord's loopback. The icon has a policy of its own, which allows its inline style.
 
