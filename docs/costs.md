@@ -172,7 +172,9 @@ Session record writes are the largest single item: 15,000 writes of 47 units are
 
 Yearly rotation of the key ring key adds $1 a month after the first rotation and another $1 after the second. The DNS zone ($0.50 a month, shared with whatever else the domain serves), the deployment tooling's own storage and unsolicited traffic are not included. AWS's announced WAF pricing from February keeps requests at $0.60 per million.
 
-The [inbox worker](design.md#the-inbox-worker) adds about $0.12 a month, which the totals do not include: $0.10 for its alarm, and about $0.02 for 43,800 runs, taken as 50 ms each at 256 MB.
+The [inbox worker](design.md#the-inbox-worker) adds about $0.32 a month, which the totals do not include: $0.30 for its three alarms, and about $0.02 for 43,800 runs, taken as 50 ms each at 256 MB.
+
+On a stage with a sender, the [queue and the sender](design.md#waking-the-phones) add $0.20 a month for their two alarms, which the totals do not include either. Lambda polls the queue even when it is empty, with long polls of up to 20 seconds; taken as five pollers, that is about 650,000 requests a month, inside the million SQS requests a month that are free for the AWS account, and $0.26 at $0.40 a million once past it. Each message sent adds a few SQS requests, a few DynamoDB reads and one short run of the sender. The budget of 50 dollars a month on the notifications' cost tag, which [the deploy notes](deploy.md#the-budget) describe, has no actions and costs nothing.
 
 ## At 100, 1,000 and 10,000 users
 
@@ -299,5 +301,6 @@ All read on 2026-11-29 unless the table says otherwise. Price list files are at 
 | IoT Core, read 2026-12-12 | `AWSIoT` | 2026-10-03 |
 | CloudWatch alarms, read 2026-12-12 | `AmazonCloudWatch` | 2026-12-11 |
 | AWS Budgets, read 2026-12-12 | `AWSBudgets` | 2026-09-11 |
+| SQS, read 2026-12-20 | `AWSQueueService` | 2026-12-10 |
 
 Pages: [WAF pricing and the February 2027 change](https://aws.amazon.com/waf/pricing/), [CloudFront plans](https://aws.amazon.com/cloudfront/pricing/), [CloudFront free tier](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/), [Lambda](https://aws.amazon.com/lambda/pricing/), [DynamoDB](https://aws.amazon.com/dynamodb/pricing/on-demand/), [KMS](https://aws.amazon.com/kms/pricing/), [CloudWatch](https://aws.amazon.com/cloudwatch/pricing/) (read in part), [S3](https://aws.amazon.com/s3/pricing/), [API Gateway](https://aws.amazon.com/api-gateway/pricing/), [Secrets Manager](https://aws.amazon.com/secrets-manager/pricing/), [AWS free tier](https://aws.amazon.com/free/).
