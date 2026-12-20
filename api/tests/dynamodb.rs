@@ -2,6 +2,7 @@
 //! makes a table of its own. Without `AWS_ENDPOINT_URL_DYNAMODB` the tests
 //! do nothing, and fail where `CI` is set.
 
+mod notifications;
 mod support;
 
 use std::collections::{HashMap, HashSet};
@@ -91,7 +92,7 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
         std::process::id(),
         TABLES.fetch_add(1, Ordering::SeqCst)
     );
-    create_table(&db, &table).await;
+    create_table(&db, &table, "sweep", ["sweep_pk", "sweep_due"]).await;
 
     let mut env: HashMap<String, String> = limits
         .iter()
@@ -151,7 +152,13 @@ async fn put_meta(db: &aws_sdk_dynamodb::Client, table: &str, id: Id) {
         .expect("the META item is written");
 }
 
-async fn create_table(db: &aws_sdk_dynamodb::Client, table: &str) {
+/// A table keyed by `pk` and `sk`, with `index` on a text and a number.
+async fn create_table(
+    db: &aws_sdk_dynamodb::Client,
+    table: &str,
+    index: &str,
+    [index_pk, index_sk]: [&str; 2],
+) {
     let attribute = |name: &str, kind| {
         AttributeDefinition::builder()
             .attribute_name(name)
@@ -171,15 +178,15 @@ async fn create_table(db: &aws_sdk_dynamodb::Client, table: &str) {
         .billing_mode(BillingMode::PayPerRequest)
         .attribute_definitions(attribute("pk", ScalarAttributeType::S))
         .attribute_definitions(attribute("sk", ScalarAttributeType::S))
-        .attribute_definitions(attribute("sweep_pk", ScalarAttributeType::S))
-        .attribute_definitions(attribute("sweep_due", ScalarAttributeType::N))
+        .attribute_definitions(attribute(index_pk, ScalarAttributeType::S))
+        .attribute_definitions(attribute(index_sk, ScalarAttributeType::N))
         .key_schema(key("pk", KeyType::Hash))
         .key_schema(key("sk", KeyType::Range))
         .global_secondary_indexes(
             GlobalSecondaryIndex::builder()
-                .index_name("sweep")
-                .key_schema(key("sweep_pk", KeyType::Hash))
-                .key_schema(key("sweep_due", KeyType::Range))
+                .index_name(index)
+                .key_schema(key(index_pk, KeyType::Hash))
+                .key_schema(key(index_sk, KeyType::Range))
                 .projection(
                     Projection::builder()
                         .projection_type(ProjectionType::KeysOnly)
