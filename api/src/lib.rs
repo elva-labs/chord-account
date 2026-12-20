@@ -15,6 +15,8 @@ pub mod version;
 
 mod auth;
 mod feed;
+mod inbox;
+mod notifications;
 mod rate;
 mod removals;
 mod routes;
@@ -26,6 +28,7 @@ use serde_json::Value;
 pub use authorizer::Keys;
 pub use clock::Clock;
 pub use config::Config;
+pub use inbox::run as inbox;
 pub use relay::Relay;
 pub use storage::Storage;
 pub use sweep::{Budget, run as sweep};
@@ -47,13 +50,17 @@ pub struct App {
 }
 
 /// Answers one invocation: IoT's call to the relay's authorizer, the hourly
-/// sweep's event, or an HTTP API request.
+/// sweep's event, the inbox worker's event of every minute, or an HTTP API
+/// request.
 pub async fn handle(app: &App, event: Value) -> Value {
     if authorizer::is_event(&event) {
         return authorizer::authorize(app, &event).await;
     }
     if event.get("source").and_then(Value::as_str) == Some("chord.sweep") {
         return sweep::run(app, sweep::Budget::default()).await;
+    }
+    if event.get("source").and_then(Value::as_str) == Some("chord.inbox") {
+        return inbox::run(app, inbox::RUN_ITEMS).await;
     }
     let response = match Request::from_event(event) {
         Ok(request) => routes::serve(app, &request).await,

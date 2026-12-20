@@ -561,9 +561,10 @@ async fn list_from(
     Ok((listed, false))
 }
 
-/// A deleted account: up to `max` of its objects and items, then the
-/// `PURGE` item once a visit finds nothing left. The items go without a
-/// condition, since with `META` gone nothing writes to the partition.
+/// A deleted account: up to `max` of its objects and items, its notification
+/// events included, then the `PURGE` item once a visit finds nothing left.
+/// The items go without a condition, since with `META` gone nothing writes to
+/// the partition.
 async fn purge(app: &App, purge_pk: &str, account: &Id, max: usize) -> Result<Visit> {
     let mut found = 0;
     for prefix in storage::account_prefixes(&account.to_string()) {
@@ -584,16 +585,24 @@ async fn purge(app: &App, purge_pk: &str, account: &Id, max: usize) -> Result<Vi
         }
     }
     let pk = store::pk(account);
-    let mut start = None;
-    while found < max {
-        let limit = i32::try_from((max - found).min(1_000)).unwrap_or(1_000);
-        let (page, next) =
-            store::query_page(app, &pk, &Range::All, start.take(), Some(limit), true).await?;
-        found += page.len();
-        batch_delete(app, page).await?;
-        match next {
-            Some(next) => start = Some(next),
-            None => break,
+    let notifications = app.config.notifications.table.as_deref();
+    for table in [Some(app.config.table.as_str()), notifications]
+        .into_iter()
+        .flatten()
+    {
+        let mut start = None;
+        while found < max {
+            let limit = i32::try_from((max - found).min(1_000)).unwrap_or(1_000);
+            let range = Range::All;
+            let (page, next) =
+                store::query_page_in(app, table, &pk, &range, start.take(), Some(limit), true)
+                    .await?;
+            found += page.len();
+            batch_delete(app, table, page).await?;
+            match next {
+                Some(next) => start = Some(next),
+                None => break,
+            }
         }
     }
     let key = store::key(purge_pk, PURGE);
@@ -778,8 +787,9 @@ async fn delete_upload(app: &App, pk: &str, sk: &str, due: u64) -> Result<Visit>
     }
 }
 
-/// Deletes the items with these keys, retrying what DynamoDB leaves.
-async fn batch_delete(app: &App, keys: Vec<Item>) -> Result<()> {
+/// Deletes the items of `table` with these keys, retrying what DynamoDB
+/// leaves.
+async fn batch_delete(app: &App, table: &str, keys: Vec<Item>) -> Result<()> {
     for chunk in keys.chunks(25) {
         let mut requests = chunk
             .iter()
@@ -798,12 +808,12 @@ async fn batch_delete(app: &App, keys: Vec<Item>) -> Result<()> {
             let output = app
                 .db
                 .batch_write_item()
-                .request_items(&app.config.table, requests)
+                .request_items(table, requests)
                 .send()
                 .await?;
             requests = output
                 .unprocessed_items
-                .and_then(|mut left| left.remove(&app.config.table))
+                .and_then(|mut left| left.remove(table))
                 .unwrap_or_default();
             if !requests.is_empty() {
                 attempt += 1;
@@ -815,7 +825,7 @@ async fn batch_delete(app: &App, keys: Vec<Item>) -> Result<()> {
 }
 
 /// Why a conditional write did not happen.
-enum Failed {
+pub enum Failed {
     Condition,
     Other(ApiError),
 }
@@ -829,7 +839,7 @@ impl From<Failed> for ApiError {
     }
 }
 
-async fn delete_with(app: &App, delete: Delete) -> std::result::Result<(), Failed> {
+pub async fn delete_with(app: &App, delete: Delete) -> std::result::Result<(), Failed> {
     let mut request = app
         .db
         .delete_item()

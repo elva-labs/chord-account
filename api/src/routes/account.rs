@@ -11,6 +11,7 @@ use super::Context;
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
+use crate::notifications;
 use crate::rate;
 use crate::removals;
 use crate::store::{self, Expr, KEYS, LINK, META, PURGE, SWEEP, StoredDevice};
@@ -18,7 +19,7 @@ use crate::store::{self, Expr, KEYS, LINK, META, PURGE, SWEEP, StoredDevice};
 /// A deletion needs a sign-in at most this old.
 const SIGN_IN_AGE: u64 = 600;
 
-pub fn get(ctx: &Context<'_>) -> Result<Response> {
+pub async fn get(ctx: &Context<'_>) -> Result<Response> {
     let meta = &ctx.caller.meta;
     Response::ok(&Account {
         id: ctx.account(),
@@ -36,8 +37,7 @@ pub fn get(ctx: &Context<'_>) -> Result<Response> {
         limits: ctx.app.config.limits.to_wire(),
         settings: meta.settings.clone(),
         feed: meta.feed,
-        // The API has none of the notification endpoints.
-        notifications: None,
+        notifications: notifications::capability(ctx.app, &ctx.account()).await?,
     })
 }
 

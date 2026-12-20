@@ -1,7 +1,8 @@
 //! The hourly counters: record writes, segments and assets begun, pairings
 //! started, phone pairings opened, device labels written, rotations, resets
 //! and removal statements taken for devices that are not registered, per
-//! account, and account deletions per GitHub user.
+//! account, changes of a push registration, per phone, and account deletions
+//! per GitHub user.
 
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::ReturnValue;
@@ -21,6 +22,11 @@ pub const RESETS: &str = "resets";
 pub const SEGMENTS: &str = "segments";
 pub const DELETES: &str = "deletes";
 pub const UNREGISTERED_REMOVALS: &str = "unregistered-removals";
+
+/// The counter of the changes `phone` makes to its push registration.
+pub fn push(phone: &Id) -> String {
+    format!("push-{phone}")
+}
 
 const HOUR: u64 = 3600;
 
