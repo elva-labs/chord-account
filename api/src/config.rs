@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use chord_account_wire::{Id, Limits};
+use chord_account_wire::{
+    FCM_REGISTRATION_TOKEN, Id, Limits, PushEnvironment, PushProvider, PushSender,
+};
 
 /// The per-account limits, with the design's values when a variable is unset.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +31,11 @@ pub struct AccountLimits {
     pub unregistered_removals_per_hour: u64,
     /// Account deletions an hour, counted per GitHub user.
     pub deletions_per_hour: u64,
+    /// Notification events created.
+    pub notifications_per_minute: u64,
+    pub notifications_per_day: u64,
+    /// Changes of a push registration an hour, counted per phone.
+    pub push_registrations_per_hour: u64,
 }
 
 impl Default for AccountLimits {
@@ -52,6 +59,9 @@ impl Default for AccountLimits {
             resets_per_hour: 2,
             unregistered_removals_per_hour: 2,
             deletions_per_hour: 2,
+            notifications_per_minute: 10,
+            notifications_per_day: 500,
+            push_registrations_per_hour: 10,
         }
     }
 }
@@ -86,14 +96,14 @@ pub const OPEN_REQUEST_BYTES: usize = 16 << 10;
 /// The items one page of a listing reads at most.
 pub const READ_ITEMS: usize = 4_000;
 
-/// Which accounts the relay is on for.
+/// Which accounts a part of the service is on for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RelayAccounts {
+pub enum Accounts {
     Every,
     Listed(HashSet<Id>),
 }
 
-impl RelayAccounts {
+impl Accounts {
     pub fn includes(&self, account: &Id) -> bool {
         match self {
             Self::Every => true,
@@ -113,7 +123,7 @@ pub struct RelaySettings {
     pub authorizer: Option<String>,
     /// The oldest Chord the relay accepts, apart from the API's minimum.
     pub min_version: String,
-    pub accounts: RelayAccounts,
+    pub accounts: Accounts,
     /// The AWS account's IoT data endpoint, which `DeleteConnection` is
     /// sent to.
     pub data_endpoint: Option<String>,
@@ -134,6 +144,18 @@ impl RelaySettings {
     }
 }
 
+/// The notifications' settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationSettings {
+    /// The notifications table. A service without one has no notifications,
+    /// and `GET /v1/account` says nothing of them.
+    pub table: Option<String>,
+    /// The accounts they are on for.
+    pub accounts: Accounts,
+    /// What the service sends to, which are the registrations it takes.
+    pub senders: Vec<PushSender>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The value CloudFront sends in `x-chord-origin-secret`. A request is
@@ -147,6 +169,7 @@ pub struct Config {
     /// included.
     pub read_items: usize,
     pub relay: RelaySettings,
+    pub notifications: NotificationSettings,
 }
 
 #[derive(Debug)]
@@ -214,6 +237,18 @@ impl Config {
                 "CHORD_LIMIT_DELETIONS_PER_HOUR",
                 defaults.deletions_per_hour,
             )?,
+            notifications_per_minute: number(
+                "CHORD_LIMIT_NOTIFICATIONS_PER_MINUTE",
+                defaults.notifications_per_minute,
+            )?,
+            notifications_per_day: number(
+                "CHORD_LIMIT_NOTIFICATIONS_PER_DAY",
+                defaults.notifications_per_day,
+            )?,
+            push_registrations_per_hour: number(
+                "CHORD_LIMIT_PUSH_REGISTRATIONS_PER_HOUR",
+                defaults.push_registrations_per_hour,
+            )?,
         };
         if limits.devices > MAX_DEVICES {
             return Err(ConfigError(format!(
@@ -241,14 +276,68 @@ impl Config {
             limits,
             read_items: READ_ITEMS,
             relay,
+            notifications: notification_settings(&lookup),
         })
     }
 }
 
-/// The relay's settings. `CHORD_RELAY_ACCOUNTS` is `*` for every account,
-/// or account ids separated by commas; unset, it lists none. A value that
-/// does not read lists none, so a mistake in it turns the relay off rather
-/// than on, and leaves sync running.
+/// The accounts `name` lists: `*` for every account, or account ids
+/// separated by commas; unset, none. A value that does not read lists none,
+/// so a mistake in it turns the part off rather than on, and leaves sync
+/// running.
+fn accounts(lookup: &impl Fn(&str) -> Option<String>, name: &str) -> Accounts {
+    let none = Accounts::Listed(HashSet::new());
+    match lookup(name).as_deref().map(str::trim) {
+        None | Some("") => none,
+        Some("*") => Accounts::Every,
+        Some(value) => value
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map(Accounts::Listed)
+            .unwrap_or_else(|_| {
+                tracing::error!(
+                    name,
+                    "a list of accounts is not `*` or account ids, so it lists none"
+                );
+                none
+            }),
+    }
+}
+
+/// The notifications' settings. `CHORD_NOTIFICATIONS_ENVIRONMENT` names the
+/// Firebase project the service has a sender for, `dev` or `production`.
+/// Unset, or with another value, it has none and takes no registration.
+fn notification_settings(lookup: &impl Fn(&str) -> Option<String>) -> NotificationSettings {
+    let set = |name: &str| lookup(name).filter(|value| !value.is_empty());
+    let environment = match set("CHORD_NOTIFICATIONS_ENVIRONMENT").as_deref() {
+        None => None,
+        Some("dev") => Some(PushEnvironment::Dev),
+        Some("production") => Some(PushEnvironment::Production),
+        Some(_) => {
+            tracing::error!(
+                "CHORD_NOTIFICATIONS_ENVIRONMENT is not dev or production, so no phone registers"
+            );
+            None
+        }
+    };
+    NotificationSettings {
+        table: set("CHORD_NOTIFICATIONS_TABLE"),
+        accounts: accounts(lookup, "CHORD_NOTIFICATIONS_ACCOUNTS"),
+        senders: environment
+            .map(|environment| PushSender {
+                provider: PushProvider::Fcm,
+                environment,
+                address_versions: vec![FCM_REGISTRATION_TOKEN],
+            })
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// The relay's settings.
 fn relay_settings(lookup: &impl Fn(&str) -> Option<String>) -> Result<RelaySettings, ConfigError> {
     let set = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
     let min_version = set("CHORD_RELAY_MIN_VERSION").unwrap_or_else(|| "0.0.0".to_owned());
@@ -257,23 +346,6 @@ fn relay_settings(lookup: &impl Fn(&str) -> Option<String>) -> Result<RelaySetti
             "CHORD_RELAY_MIN_VERSION is not a version: {min_version}"
         )));
     }
-    let accounts = match set("CHORD_RELAY_ACCOUNTS") {
-        None => RelayAccounts::Listed(HashSet::new()),
-        Some(value) if value.trim() == "*" => RelayAccounts::Every,
-        Some(value) => value
-            .split(',')
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .map(RelayAccounts::Listed)
-            .unwrap_or_else(|_| {
-                tracing::error!(
-                    "CHORD_RELAY_ACCOUNTS is not `*` or account ids, so the relay is off for every account"
-                );
-                RelayAccounts::Listed(HashSet::new())
-            }),
-    };
     let data_endpoint = set("CHORD_RELAY_DATA_ENDPOINT").filter(|endpoint| {
         let host = is_host(endpoint);
         if !host {
@@ -287,7 +359,7 @@ fn relay_settings(lookup: &impl Fn(&str) -> Option<String>) -> Result<RelaySetti
         host: set("CHORD_RELAY_HOST").unwrap_or_default(),
         authorizer: set("CHORD_RELAY_AUTHORIZER"),
         min_version,
-        accounts,
+        accounts: accounts(lookup, "CHORD_RELAY_ACCOUNTS"),
         data_endpoint,
         issuer: set("CHORD_ISSUER"),
         iot_arn: set("CHORD_RELAY_IOT_ARN"),
@@ -329,6 +401,9 @@ mod tests {
         assert_eq!(config.limits.resets_per_hour, 2);
         assert_eq!(config.limits.unregistered_removals_per_hour, 2);
         assert_eq!(config.limits.deletions_per_hour, 2);
+        assert_eq!(config.limits.notifications_per_minute, 10);
+        assert_eq!(config.limits.notifications_per_day, 500);
+        assert_eq!(config.limits.push_registrations_per_hour, 10);
         assert_eq!(config.read_items, 4_000);
         assert_eq!(config.min_version, "0.0.0");
         assert_eq!(config.origin_secret, "");
@@ -347,6 +422,9 @@ mod tests {
             ("CHORD_LIMIT_RESETS_PER_HOUR", "9"),
             ("CHORD_LIMIT_DELETIONS_PER_HOUR", "3"),
             ("CHORD_LIMIT_UNREGISTERED_REMOVALS_PER_HOUR", "6"),
+            ("CHORD_LIMIT_NOTIFICATIONS_PER_MINUTE", "11"),
+            ("CHORD_LIMIT_NOTIFICATIONS_PER_DAY", "12"),
+            ("CHORD_LIMIT_PUSH_REGISTRATIONS_PER_HOUR", "13"),
             ("CHORD_MIN_VERSION", "1.4.0"),
         ])
         .unwrap();
@@ -359,6 +437,9 @@ mod tests {
         assert_eq!(config.limits.resets_per_hour, 9);
         assert_eq!(config.limits.deletions_per_hour, 3);
         assert_eq!(config.limits.unregistered_removals_per_hour, 6);
+        assert_eq!(config.limits.notifications_per_minute, 11);
+        assert_eq!(config.limits.notifications_per_day, 12);
+        assert_eq!(config.limits.push_registrations_per_hour, 13);
         assert_eq!(config.min_version, "1.4.0");
     }
 
@@ -382,7 +463,7 @@ mod tests {
         assert_eq!(relay.host, "");
         assert_eq!(relay.authorizer, None);
         assert_eq!(relay.min_version, "0.0.0");
-        assert_eq!(relay.accounts, RelayAccounts::Listed(HashSet::new()));
+        assert_eq!(relay.accounts, Accounts::Listed(HashSet::new()));
         assert_eq!(relay.data_endpoint, None);
         assert!(!relay.on_for(&account));
     }
@@ -447,11 +528,47 @@ mod tests {
             .relay;
             assert_eq!(
                 relay.accounts,
-                RelayAccounts::Listed(HashSet::new()),
+                Accounts::Listed(HashSet::new()),
                 "{accounts:?}"
             );
             assert!(!relay.on_for(&account), "{accounts:?}");
         }
+    }
+
+    #[test]
+    fn notifications_are_off_until_they_are_set_up() {
+        let account = Id::from([1; 16]);
+        let read = |vars: &[(&str, &str)]| {
+            let vars = [&[("CHORD_ACCOUNT_TABLE", "t")], vars].concat();
+            config(&vars).unwrap().notifications
+        };
+        let unset = read(&[]);
+        assert_eq!(unset.table, None);
+        assert!(!unset.accounts.includes(&account));
+        assert_eq!(unset.senders, Vec::new());
+
+        let set = read(&[
+            ("CHORD_NOTIFICATIONS_TABLE", "n"),
+            ("CHORD_NOTIFICATIONS_ACCOUNTS", "*"),
+            ("CHORD_NOTIFICATIONS_ENVIRONMENT", "production"),
+        ]);
+        assert_eq!(set.table.as_deref(), Some("n"));
+        assert!(set.accounts.includes(&account));
+        assert_eq!(
+            set.senders,
+            vec![PushSender {
+                provider: PushProvider::Fcm,
+                environment: PushEnvironment::Production,
+                address_versions: vec![FCM_REGISTRATION_TOKEN],
+            }]
+        );
+
+        let mistaken = read(&[
+            ("CHORD_NOTIFICATIONS_ACCOUNTS", "everyone"),
+            ("CHORD_NOTIFICATIONS_ENVIRONMENT", "prod"),
+        ]);
+        assert!(!mistaken.accounts.includes(&account));
+        assert_eq!(mistaken.senders, Vec::new());
     }
 
     #[test]

@@ -29,6 +29,17 @@ internal sealed class Storage : Construct
             ProjectionType = ProjectionType.KEYS_ONLY,
         });
 
+        // Nothing keeps what is deleted from this table: an envelope goes when its event ends.
+        NotificationsTable = NewTable("NotificationsTable", "pk", "sk", "ttl");
+        // What the inbox worker visits, in the order it comes due. Keys only, so no envelope is copied into it.
+        NotificationsTable.AddGlobalSecondaryIndex(new GlobalSecondaryIndexProps
+        {
+            IndexName = "due",
+            PartitionKey = Text("due_pk"),
+            SortKey = new Attribute { Name = "due", Type = AttributeType.NUMBER },
+            ProjectionType = ProjectionType.KEYS_ONLY,
+        });
+
         // The key schema and indexes of Community.OpenIddict.AmazonDynamoDB 4.
         OpenIddictTable = NewTable("OpenIddictTable", "PartitionKey", "SortKey", "ttl");
         OpenIddictTable.AddGlobalSecondaryIndex(new GlobalSecondaryIndexProps
@@ -112,6 +123,8 @@ internal sealed class Storage : Construct
     }
 
     public Table AccountTable { get; }
+
+    public Table NotificationsTable { get; }
 
     public Table OpenIddictTable { get; }
 

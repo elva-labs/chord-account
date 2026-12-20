@@ -45,6 +45,9 @@ internal sealed class MainStack : Stack
         ["CHORD_LIMIT_PHONE_PAIRINGS_PER_HOUR"] = 10,
         ["CHORD_LIMIT_LABELS_PER_HOUR"] = 120,
         ["CHORD_LIMIT_ROTATIONS_PER_HOUR"] = 5,
+        ["CHORD_LIMIT_NOTIFICATIONS_PER_MINUTE"] = 10,
+        ["CHORD_LIMIT_NOTIFICATIONS_PER_DAY"] = 500,
+        ["CHORD_LIMIT_PUSH_REGISTRATIONS_PER_HOUR"] = 10,
     };
 
     /// <summary>
@@ -77,6 +80,8 @@ internal sealed class MainStack : Stack
         var api = SyncApi(settings, storage, syncEnvironment);
         Relay.AllowEndingConnections(api);
         var sweeper = Sweeper(settings, storage, syncEnvironment);
+        var inbox = InboxWorker(settings, storage);
+        InboxAlarm(settings, inbox);
         var prune = DeviceCodePrune(settings, storage, issuerUrl);
         UnknownCodeAlarm(settings, issuer);
 
@@ -117,6 +122,22 @@ internal sealed class MainStack : Stack
                     Event = RuleTargetInput.FromObject(new Dictionary<string, object>
                     {
                         ["source"] = "chord.sweep",
+                    }),
+                }),
+            },
+        });
+
+        _ = new Rule(this, "WorkInbox", new RuleProps
+        {
+            Description = "Chord account: runs the inbox worker",
+            Schedule = Schedule.Rate(Duration.Minutes(1)),
+            Targets = new IRuleTarget[]
+            {
+                new LambdaFunction(inbox.Function, new LambdaFunctionProps
+                {
+                    Event = RuleTargetInput.FromObject(new Dictionary<string, object>
+                    {
+                        ["source"] = "chord.inbox",
                     }),
                 }),
             },
@@ -365,6 +386,35 @@ internal sealed class MainStack : Stack
         alarm.AddAlarmAction(new SnsAction(Relay.AlarmTopic(this, "IssuerAlarms", settings, "Chord account: the issuer's alarms")));
     }
 
+    /// <summary>
+    /// An alarm when the inbox worker finds an item that has been due for 15 minutes, or cannot read what is due, in
+    /// two runs of three.
+    /// </summary>
+    private void InboxAlarm(Settings settings, ServiceFunction inbox)
+    {
+        var filter = new MetricFilter(this, "InboxBehind", new MetricFilterProps
+        {
+            LogGroup = inbox.Logs,
+            FilterPattern = FilterPattern.AnyTerm("chord_inbox_long_due", "chord_inbox_unreadable"),
+            MetricNamespace = settings.Staged("chord-account"),
+            MetricName = "InboxBehind",
+            MetricValue = "1",
+        });
+        var alarm = new Alarm(this, "InboxBehindAlarm", new AlarmProps
+        {
+            AlarmDescription = "Chord account: the inbox worker is behind. A notification event, a count or an intent to "
+                + "wake phones has been due for 15 minutes, or the worker cannot read what is due.",
+            Metric = filter.Metric(new MetricOptions { Statistic = "Sum", Period = Duration.Minutes(1) }),
+            Threshold = 0,
+            ComparisonOperator = ComparisonOperator.GREATER_THAN_THRESHOLD,
+            EvaluationPeriods = 3,
+            DatapointsToAlarm = 2,
+            TreatMissingData = TreatMissingData.NOT_BREACHING,
+        });
+        alarm.AddAlarmAction(new SnsAction(Relay.AlarmTopic(
+            this, "NotificationAlarms", settings, "Chord account: the notifications' alarms")));
+    }
+
     /// <summary>The sync API and the sweep are one program, and both are given the same.</summary>
     private static Dictionary<string, string> SyncEnvironment(
         Settings settings, Storage storage, string originSecret, Relay relay)
@@ -373,6 +423,7 @@ internal sealed class MainStack : Stack
         {
             ["CHORD_ORIGIN_SECRET"] = originSecret,
             ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
+            ["CHORD_NOTIFICATIONS_TABLE"] = storage.NotificationsTable.TableName,
             ["CHORD_BUCKET"] = storage.Bucket.BucketName,
             ["CHORD_MIN_VERSION"] = settings.MinChordVersion,
             ["CHORD_RELAY_DATA_ENDPOINT"] = relay.DataEndpoint,
@@ -406,6 +457,15 @@ internal sealed class MainStack : Stack
             new[] { storage.AccountTable.TableArn });
         // The index holds an account's transcripts in the order the limit removes them.
         api.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
+        // Reads an account's events and their count, and the stop switch.
+        api.Allow(
+            new[] { "dynamodb:BatchGetItem", "dynamodb:Query" },
+            new[] { storage.NotificationsTable.TableArn });
+        // Writes in the accounts' partitions alone, so it cannot move the stop switch.
+        api.Allow(
+            new[] { "dynamodb:PutItem", "dynamodb:UpdateItem" },
+            new[] { storage.NotificationsTable.TableArn },
+            AccountPartitions());
         // A presigned URL can do what its signer can, so the API can read and write objects but not delete
         // them: the sweep deletes them.
         api.Allow(
@@ -435,6 +495,11 @@ internal sealed class MainStack : Stack
             },
             new[] { storage.AccountTable.TableArn });
         sweeper.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
+        // Deletes the events of a deleted account.
+        sweeper.Allow(
+            new[] { "dynamodb:BatchWriteItem", "dynamodb:Query" },
+            new[] { storage.NotificationsTable.TableArn },
+            AccountPartitions());
         sweeper.Allow(
             new[] { "s3:DeleteObject" },
             new[] { storage.Bucket.ArnForObjects("a/*"), storage.Bucket.ArnForObjects("t/*") });
@@ -449,6 +514,46 @@ internal sealed class MainStack : Stack
 
         return sweeper;
     }
+
+    /// <summary>
+    /// The API's program run every minute: it deletes notification events that have expired and counts whose day has
+    /// ended, and visits the intents to wake phones that no request has handled. The schedule is the only caller, and
+    /// it is given the tables' names and nothing else.
+    /// </summary>
+    private ServiceFunction InboxWorker(Settings settings, Storage storage)
+    {
+        var inbox = new ServiceFunction(this, "InboxWorker", new ServiceFunctionProps(
+            "Chord account: the inbox worker",
+            CodePath(settings, "api"),
+            MemorySize: 256,
+            // A run starts nothing after 45 seconds.
+            Timeout: Duration.Minutes(1),
+            // Two runs at once do no harm: each deletes only what is still due.
+            ReservedConcurrency: null,
+            new Dictionary<string, string>
+            {
+                ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
+                ["CHORD_NOTIFICATIONS_TABLE"] = storage.NotificationsTable.TableName,
+                // What each run did is logged at info, in counts alone.
+                ["RUST_LOG"] = "warn,chord_account_api=info",
+            }));
+
+        inbox.Allow(
+            new[] { "dynamodb:BatchGetItem", "dynamodb:DeleteItem" },
+            new[] { storage.NotificationsTable.TableArn },
+            AccountPartitions());
+        inbox.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.NotificationsTable.TableArn}/index/due" });
+
+        return inbox;
+    }
+
+    /// <summary>The condition that a request names keys of the accounts' partitions and no others.</summary>
+    private static Dictionary<string, object> AccountPartitions() => new()
+    {
+        ["ForAllValues:StringLike"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { "ACCOUNT#*" } },
+        // ForAllValues holds for a request that names no key at all.
+        ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
+    };
 
     private static string CodePath(Settings settings, string name) =>
         settings.IsPlaceholder ? "placeholder" : $"../out/{name}";

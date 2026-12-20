@@ -466,8 +466,18 @@ pub fn put_if(
     condition: Option<String>,
     expr: Expr,
 ) -> Result<TransactWriteItem> {
+    put_in(&app.config.table, item, condition, expr)
+}
+
+/// A put in `table`, as [`put_if`] makes one in the account table.
+pub fn put_in(
+    table: &str,
+    item: Item,
+    condition: Option<String>,
+    expr: Expr,
+) -> Result<TransactWriteItem> {
     let put = Put::builder()
-        .table_name(&app.config.table)
+        .table_name(table)
         .set_item(Some(item))
         .set_condition_expression(condition)
         .set_expression_attribute_names(expr.names())
@@ -522,8 +532,19 @@ pub fn update_if(
     condition: String,
     expr: Expr,
 ) -> Result<TransactWriteItem> {
+    update_in(&app.config.table, key, expression, condition, expr)
+}
+
+/// An update in `table`, as [`update_if`] makes one in the account table.
+pub fn update_in(
+    table: &str,
+    key: Item,
+    expression: String,
+    condition: String,
+    expr: Expr,
+) -> Result<TransactWriteItem> {
     let update = Update::builder()
-        .table_name(&app.config.table)
+        .table_name(table)
         .set_key(Some(key))
         .update_expression(expression)
         .condition_expression(condition)
@@ -546,6 +567,24 @@ pub fn vacant(expr: &mut Expr, generation: u64) -> String {
         String::new()
     };
     format!("(attribute_not_exists({pk}) OR {generation_name} < {value}{unstamped})")
+}
+
+/// The condition that `META` is at `generation`.
+pub fn generation_is(expr: &mut Expr, generation: u64) -> String {
+    let pk = expr.name("pk");
+    let condition = generation_attr_is(expr, "generation", generation);
+    format!("attribute_exists({pk}) AND {condition}")
+}
+
+/// The condition that the number `name` is `value`, absent counting as 0.
+pub fn generation_attr_is(expr: &mut Expr, name: &str, value: u64) -> String {
+    let name = expr.name(name);
+    let number = expr.value(store::n(value));
+    if value == 0 {
+        format!("(attribute_not_exists({name}) OR {name} = {number})")
+    } else {
+        format!("{name} = {number}")
+    }
 }
 
 /// A put of `item` on the condition that its place is vacant.

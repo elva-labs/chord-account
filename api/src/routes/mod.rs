@@ -7,8 +7,10 @@ mod changes;
 mod devices;
 mod history;
 mod keys;
+mod notifications;
 mod pairings;
 mod phone_pairings;
+mod push;
 mod records;
 mod relay;
 mod tickets;
@@ -122,6 +124,13 @@ enum Endpoint {
     GetAsset,
     DeleteAsset,
     GetRelay,
+    PutPushRegistration,
+    DeletePushRegistration,
+    CreateNotification,
+    ListNotifications,
+    GetNotification,
+    SeeNotification,
+    ResolveNotification,
 }
 
 impl Endpoint {
@@ -146,14 +155,18 @@ impl Endpoint {
 
     /// Whether the endpoint refuses a token issued to `client`. A phone is
     /// added by `chord-desktop` alone, so opening a phone pairing is refused
-    /// to a client the API does not know too.
+    /// to a client the API does not know too. So are the notification
+    /// endpoints, each of which names the clients that may call it.
     fn refuses(self, client: Client) -> bool {
         match client {
-            Client::Desktop => false,
-            Client::Remote => matches!(
-                self,
-                Self::Reset | Self::DeleteAccount | Self::PutKeys | Self::OpenPhonePairing
-            ),
+            Client::Desktop => self.is_for_phones(),
+            Client::Remote => {
+                self.is_for_phones()
+                    || matches!(
+                        self,
+                        Self::Reset | Self::DeleteAccount | Self::PutKeys | Self::OpenPhonePairing
+                    )
+            }
             Client::Phone => matches!(
                 self,
                 Self::Reset
@@ -162,9 +175,31 @@ impl Endpoint {
                     | Self::RotateKeys
                     | Self::RegisterDevice
                     | Self::OpenPhonePairing
+                    | Self::CreateNotification
+                    | Self::ResolveNotification
             ),
-            Client::Other => self == Self::OpenPhonePairing,
+            Client::Other => {
+                self.is_for_phones()
+                    || matches!(
+                        self,
+                        Self::OpenPhonePairing
+                            | Self::CreateNotification
+                            | Self::SeeNotification
+                            | Self::ResolveNotification
+                    )
+            }
         }
+    }
+
+    /// Whether only a phone calls the endpoint.
+    fn is_for_phones(self) -> bool {
+        matches!(
+            self,
+            Self::PutPushRegistration
+                | Self::DeletePushRegistration
+                | Self::ListNotifications
+                | Self::GetNotification
+        )
     }
 }
 
@@ -223,6 +258,13 @@ fn route(method: &str, segments: &[&str]) -> Option<Endpoint> {
         ("GET", ["assets", _]) => GetAsset,
         ("DELETE", ["assets", _]) => DeleteAsset,
         ("GET", ["relay"]) => GetRelay,
+        ("PUT", ["push", "registration"]) => PutPushRegistration,
+        ("DELETE", ["push", "registration"]) => DeletePushRegistration,
+        ("POST", ["notifications"]) => CreateNotification,
+        ("GET", ["notifications"]) => ListNotifications,
+        ("GET", ["notifications", _]) => GetNotification,
+        ("POST", ["notifications", _, "seen"]) => SeeNotification,
+        ("POST", ["notifications", _, "resolve"]) => ResolveNotification,
         _ => return None,
     })
 }
@@ -281,7 +323,7 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
     let path = &segments[..];
     use Endpoint::*;
     match endpoint {
-        GetAccount => account::get(&context),
+        GetAccount => account::get(&context).await,
         PutSettings => account::put_settings(&context).await,
         SignOutEverywhere => account::sign_out_everywhere(&context).await,
         Reset => account::reset(&context).await,
@@ -333,6 +375,13 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         GetAsset => assets::get(&context, parse_id(path[1])?).await,
         DeleteAsset => assets::delete(&context, parse_id(path[1])?).await,
         GetRelay => relay::get(&context),
+        PutPushRegistration => push::register(&context).await,
+        DeletePushRegistration => push::unregister(&context).await,
+        CreateNotification => notifications::create(&context).await,
+        ListNotifications => notifications::list(&context).await,
+        GetNotification => notifications::get(&context, parse_id(path[1])?).await,
+        SeeNotification => notifications::see(&context, parse_id(path[1])?).await,
+        ResolveNotification => notifications::resolve(&context, parse_id(path[1])?).await,
     }
 }
 
@@ -418,6 +467,12 @@ mod tests {
         );
         assert_eq!(route("GET", &["relay"]), Some(Endpoint::GetRelay));
         assert_eq!(
+            route("POST", &["notifications", "n", "seen"]),
+            Some(Endpoint::SeeNotification)
+        );
+        assert_eq!(route("GET", &["push", "registration"]), None);
+        assert_eq!(route("POST", &["notifications", "n", "claim"]), None);
+        assert_eq!(
             route("GET", &["phone-pairings", "p", "offer"]),
             Some(Endpoint::OfferPhonePairing)
         );
@@ -465,6 +520,13 @@ mod tests {
             Endpoint::RevealPhonePairing,
             Endpoint::AnswerPhonePairing,
             Endpoint::CancelPhonePairing,
+            Endpoint::PutPushRegistration,
+            Endpoint::DeletePushRegistration,
+            Endpoint::CreateNotification,
+            Endpoint::ListNotifications,
+            Endpoint::GetNotification,
+            Endpoint::SeeNotification,
+            Endpoint::ResolveNotification,
         ] {
             assert_eq!(endpoint.needs(), Needs::Device, "{endpoint:?}");
         }

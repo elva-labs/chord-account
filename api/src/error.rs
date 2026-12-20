@@ -69,10 +69,7 @@ impl ApiError {
     }
 
     pub fn rate_limited(retry_after: u64) -> Self {
-        let mut error = Self::new(
-            ErrorCode::RateLimited,
-            "Too many requests of this kind this hour.",
-        );
+        let mut error = Self::new(ErrorCode::RateLimited, "Too many requests of this kind.");
         error.body.retry_after = Some(retry_after);
         error
     }

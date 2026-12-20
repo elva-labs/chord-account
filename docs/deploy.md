@@ -76,7 +76,7 @@ Repository variables, set under Settings, Secrets and variables, Actions, on the
 | `GH_APP_CLIENT_ID` | yes | The GitHub App's client id. The CDK app refuses a domain without it. |
 | `RESERVE_CONCURRENCY` | no | `true` makes the four functions reserve concurrency, which needs an account limit of at least 181 in `eu-north-1`. Unset, empty or `false`, they reserve none. |
 | `RELAY_ACCOUNTS` | no | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset or empty, none, and the relay is deployed but refuses every connection. |
-| `ALARM_EMAIL` | no | An address the relay's alarm and budget topics send to. It has to confirm the subscription AWS mails it. Unset, the topics have no subscriber. |
+| `ALARM_EMAIL` | no | An address the topics for the alarms and the relay's budget send to. It has to confirm each subscription AWS mails it. Unset, the topics have no subscriber. |
 
 One secret, on the `prod` environment:
 
@@ -88,7 +88,7 @@ The CDK app receives the domain, the hosted zone and the client id as context va
 
 ### Reserved concurrency
 
-With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent executions, the sync API 50, the sweep 1 and the relay's authorizer 10. The device code prune reserves none. A reservation is a ceiling for the function and is taken out of the account's pool for the others, so a flood on one function cannot starve the rest, and the cost of a flood is bounded. Without it the functions share the account's concurrency limit, and a flood on one can use it up and throttle the others. Turning the variable on or off changes the functions at the next deploy. To turn it on, the account's limit has to be at least 181, because AWS keeps 100 unreserved; a deploy with a lower limit fails when Lambda rejects the reservation.
+With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent executions, the sync API 50, the sweep 1 and the relay's authorizer 10. The device code prune and the inbox worker reserve none. A reservation is a ceiling for the function and is taken out of the account's pool for the others, so a flood on one function cannot starve the rest, and the cost of a flood is bounded. Without it the functions share the account's concurrency limit, and a flood on one can use it up and throttle the others. Turning the variable on or off changes the functions at the next deploy. To turn it on, the account's limit has to be at least 181, because AWS keeps 100 unreserved; a deploy with a lower limit fails when Lambda rejects the reservation.
 
 ## The GitHub App
 
@@ -257,6 +257,7 @@ Both are made from the API's program and are given the same variables.
 | --- | --- |
 | `CHORD_ORIGIN_SECRET` | The expected value of `x-chord-origin-secret`. |
 | `CHORD_ACCOUNT_TABLE` | The account table's name. Its `sweep` index projects the keys only. |
+| `CHORD_NOTIFICATIONS_TABLE` | The notifications table's name. Unset, the service has no notifications and `GET /v1/account` does not mention them. |
 | `CHORD_BUCKET` | The bucket for transcripts and assets. |
 | `CHORD_MIN_VERSION` | The oldest Chord version that may sync. |
 | `CHORD_LIMIT_RECORDS` | Records an account may hold: 1000000. |
@@ -276,6 +277,11 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_LIMIT_ROTATIONS_PER_HOUR` | Rotations of the account key an hour: 5. |
 | `CHORD_LIMIT_RESETS_PER_HOUR` | Resets an hour: 2. |
 | `CHORD_LIMIT_DELETIONS_PER_HOUR` | Account deletions an hour by one GitHub user: 2. |
+| `CHORD_LIMIT_NOTIFICATIONS_PER_MINUTE` | Notification events created a minute: 10. |
+| `CHORD_LIMIT_NOTIFICATIONS_PER_DAY` | Notification events created a UTC day: 500. |
+| `CHORD_LIMIT_PUSH_REGISTRATIONS_PER_HOUR` | Changes of one phone's push registration an hour: 10. |
+| `CHORD_NOTIFICATIONS_ACCOUNTS` | The accounts notifications are on for, written as `CHORD_RELAY_ACCOUNTS` is. The CDK app does not set it, so they are `off` for every account. |
+| `CHORD_NOTIFICATIONS_ENVIRONMENT` | The Firebase project phones register for, `dev` or `production`. Unset, or with another value, no phone can register. The CDK app does not set it. |
 | `CHORD_RELAY_HOST` | `relay.<domain>`, which `GET /v1/relay` names. Unset, the relay is off for every account. |
 | `CHORD_RELAY_ACCOUNTS` | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset, none. A value that is neither also means none, and the function logs an error when it starts. |
 | `CHORD_RELAY_MIN_VERSION` | The oldest Chord version the relay accepts: `0.0.0` when unset. |
@@ -288,6 +294,8 @@ The sync API's role allows:
 | --- | --- |
 | `dynamodb:BatchGetItem`, `BatchWriteItem`, `ConditionCheckItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
 | `dynamodb:Query` | The `sweep` index. |
+| `dynamodb:BatchGetItem`, `Query` | The notifications table. |
+| `dynamodb:PutItem`, `UpdateItem` | The notifications table, in the partitions whose `pk` begins `ACCOUNT#`, which leaves out the stop switch. |
 | `s3:GetObject`, `PutObject` | Objects under `t/` and `a/`. |
 | `iot:DeleteConnection` | Any client of the AWS account's IoT in its region. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
@@ -302,8 +310,15 @@ The sweep's role allows:
 | --- | --- |
 | `dynamodb:BatchGetItem`, `BatchWriteItem`, `ConditionCheckItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
 | `dynamodb:Query` | The `sweep` index. |
+| `dynamodb:BatchWriteItem`, `Query` | The notifications table, in the partitions whose `pk` begins `ACCOUNT#`: it deletes the events of a deleted account. |
 | `s3:DeleteObject` | Objects under `t/` and `a/`. |
 | `s3:ListBucket` | The bucket, for the prefixes `t/` and `a/`. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
 
 It has 512 MB, a 5 minute timeout and, when `RESERVE_CONCURRENCY` is on, a reserved concurrency of 1, which keeps its runs from overlapping. It has no HTTP API. Once an hour EventBridge invokes it with `{"source":"chord.sweep"}`, which is how the program tells a sweep from a request.
+
+### The inbox worker
+
+The API's program, run as a function of its own, serves no request. Once a minute EventBridge invokes it with `{"source":"chord.inbox"}`, and it does what [the design](design.md#the-inbox-worker) describes. It is given `CHORD_ACCOUNT_TABLE`, which the program needs to start, `CHORD_NOTIFICATIONS_TABLE` and `RUST_LOG`. Its role allows `dynamodb:BatchGetItem` and `DeleteItem` on the notifications table, in the partitions whose `pk` begins `ACCOUNT#`, `dynamodb:Query` on the table's `due` index, and its own log group. It has 256 MB and a one minute timeout, and reserves no concurrency: the schedule is its only caller, and it deletes only what is still due, so two runs that overlap do no harm.
+
+Each run logs how many items it visited, deleted, left and failed on. A metric filter on its log counts the lines `chord_inbox_long_due`, from a run that found an item due for more than 15 minutes, and `chord_inbox_unreadable`, from a run that could not read the index. An alarm notifies the `NotificationAlarms` topic, which `ALARM_EMAIL` subscribes to, when two of three minutes have such a line.
