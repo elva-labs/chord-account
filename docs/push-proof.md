@@ -16,17 +16,20 @@ What Google holds is the OpenTofu module in `infra/google`: the APIs the proof c
 
 An owner of the Firebase project applies it by hand, with their own Google login. No workflow applies it: that would need a role in GitHub that may change the project's IAM, a wider trust than what the module makes. CI formats and validates the module without reaching Google.
 
-Each stage has a `backend-<stage>.hcl`, which names where its state is kept, and a `tfvars-<stage>.tfvars`. The dev stage's project is `chord-dev-30fd8`, whose number is `93345804309`. The AWS account's id is given when applying and is not kept in the repository; it is the variable `AWS_ACCOUNT_ID` of the repository's `dev` environment.
+Each stage has a `backend-<stage>.hcl`, which names the bucket its state is kept in, and a `tfvars-<stage>.tfvars`. The dev stage's project is `chord-dev-30fd8`, whose number is `93345804309`. The AWS account's id is given when applying and is not kept in the repository; it is the variable `AWS_ACCOUNT_ID` of the repository's `dev` environment.
 
-The state is kept in a bucket of the same project, which is made once, before the first `init`:
+The state is kept in an S3 bucket of the stage's AWS account, since a Firebase project without a billing account can hold no bucket of its own. Applying therefore needs a login to both: Google's for what is made, and AWS credentials for the stage's account that may read and write the bucket. The bucket is made once, before the first `init`:
 
 ```sh
-gcloud storage buckets create gs://chord-dev-30fd8-tofu-state --project=chord-dev-30fd8 \
-  --location=europe-north1 --uniform-bucket-level-access --public-access-prevention
-gcloud storage buckets update gs://chord-dev-30fd8-tofu-state --versioning
+aws s3api create-bucket --bucket chord-account-dev-tofu-state --region eu-north-1 \
+  --create-bucket-configuration LocationConstraint=eu-north-1
+aws s3api put-public-access-block --bucket chord-account-dev-tofu-state \
+  --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+aws s3api put-bucket-versioning --bucket chord-account-dev-tofu-state \
+  --versioning-configuration Status=Enabled
 ```
 
-Then, from `infra/google`, signed in with `gcloud auth login`:
+Then, from `infra/google`, signed in with `gcloud auth login` and with the AWS credentials in the environment or in `AWS_PROFILE`:
 
 ```sh
 export GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token)
