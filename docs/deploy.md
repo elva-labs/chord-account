@@ -350,7 +350,7 @@ An alarm notifies `NotificationAlarms` when it fails or times out in two minutes
 
 ### The stop switch
 
-The Notifications stop workflow, started by hand with the stage and `stop` or `clear`, puts or deletes the stop switch, the item `SENDER` `STOP` of the notifications table, and takes effect without a deploy. It runs in the stage's environment as the role `chord-account-push-stop`, `chord-account-push-stop-dev` on the dev stage, which may read the main stack's outputs to find the table and may put and delete that one item with its `stopped` attribute, and nothing else. The stack output `NotificationsTable` names the table. The role exists on every stage, with a sender or without.
+The Notifications stop workflow, started by hand with the stage and `stop` or `clear`, puts or deletes the stop switch, the item `SENDER` `STOP` of the notifications table, and takes effect without a deploy. It runs in the stage's environment as the role `chord-account-push-stop`, `chord-account-push-stop-dev` on the dev stage, which may read the main stack's outputs to find the table and may put and delete items in the partition `SENDER` with the attributes `pk`, `sk` and `stopped`, and nothing else. IAM narrows a DynamoDB grant to a partition key and not to a sort key, so the role could write any sort key under `SENDER`; the stop switch is the only item there that the service reads, and an item without `due_pk` is in no index. The stack output `NotificationsTable` names the table. The role exists on every stage, with a sender or without.
 
 ### The budget
 

@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use aws_sdk_sqs::error::DisplayErrorContext;
+use aws_sdk_sqs::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_sqs::types::SendMessageBatchRequestEntry;
 use chord_account_wire::Id;
 use serde::{Deserialize, Serialize};
@@ -107,7 +107,7 @@ impl Queue {
                         .set_entries(Some(entries))
                         .send()
                         .await
-                        .map_err(|error| ApiError::internal(DisplayErrorContext(error)))?;
+                        .map_err(|error| refused("a batch of messages", &error))?;
                     // The failures name the entries' ids within the batch and
                     // SQS's code, not their bodies.
                     if let Some(failed) = output.failed.first() {
@@ -140,9 +140,22 @@ impl Queue {
                     .visibility_timeout(seconds)
                     .send()
                     .await
-                    .map_err(|error| ApiError::internal(DisplayErrorContext(error)))?;
+                    .map_err(|error| refused("the wait", &error))?;
                 Ok(())
             }
         }
     }
+}
+
+/// An error of SQS by its code alone, since its message can quote what the
+/// request held, such as a receipt handle.
+fn refused<E: ProvideErrorMetadata, R>(what: &str, error: &SdkError<E, R>) -> ApiError {
+    let code = match error {
+        SdkError::ServiceError(_) => error.code().unwrap_or("an unnamed error"),
+        SdkError::TimeoutError(_) => "a timeout",
+        SdkError::DispatchFailure(_) => "no connection",
+        SdkError::ResponseError(_) => "an unreadable answer",
+        _ => "an error before sending",
+    };
+    ApiError::internal(format!("SQS did not take {what}: {code}"))
 }
