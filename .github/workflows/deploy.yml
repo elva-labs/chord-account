@@ -125,6 +125,9 @@ jobs:
           -c "domain=$ACCOUNT_DOMAIN" -c "hostedZone=$ACCOUNT_HOSTED_ZONE" -c "githubClientId=$GH_APP_CLIENT_ID"
           -c "reserveConcurrency=$RESERVE_CONCURRENCY" -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL"
           -c "notificationAccounts=$NOTIFICATION_ACCOUNTS"
+      # The budget on notifications counts only what carries the tag, once billing has it active.
+      - name: Activate the notifications' cost tag
+        run: ../ops/cost-tag.sh chord-cost
       - name: Store the GitHub App client secret
         env:
           CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}

@@ -37,7 +37,7 @@ Its trust policy lets only one environment of this repository assume it, `prod` 
 
 The subject carries the owner's and the repository's numeric ids, because GitHub issues tokens with an immutable subject for a repository created after 15 July 2026; a policy that names them without ids matches nothing, and the role cannot be assumed. `gh api repos/elva-labs/chord-account/actions/oidc/customization/sub` gives the prefix as GitHub sends it, to which `:environment:prod`, or `:environment:dev` in the dev stage's account, is added.
 
-To deploy, it needs only to assume the roles the CDK bootstrap creates, and to store the GitHub App's client secret:
+To deploy, it needs only to assume the roles the CDK bootstrap creates, to store the GitHub App's client secret, and to activate the notifications' cost tag, as [The budget](#the-budget) says:
 
 ```json
 {
@@ -52,6 +52,11 @@ To deploy, it needs only to assume the roles the CDK bootstrap creates, and to s
       "Effect": "Allow",
       "Action": ["secretsmanager:DescribeSecret", "secretsmanager:PutSecretValue"],
       "Resource": "arn:aws:secretsmanager:eu-north-1:<account>:secret:chord-account/github-app-client-secret-*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ce:UpdateCostAllocationTagsStatus",
+      "Resource": "*"
     }
   ]
 }
@@ -354,4 +359,4 @@ The Notifications stop workflow, started by hand with the stage and `stop` or `c
 
 ### The budget
 
-The edge stack has a budget of 50 dollars a month on the cost tag `chord-cost` with the value `notifications`, which the notifications table, the queues, the sender, the inbox worker and their log groups carry. It notifies the topic for the budget, which `ALARM_EMAIL` subscribes to, when the month's actual cost passes 80% of it and when its forecast passes all of it. A tag counts only once it is activated as a cost allocation tag in the AWS account's billing settings, which is done once by hand for `chord-cost`, and AWS takes up to a day to show it.
+The edge stack has a budget of 50 dollars a month on the cost tag `chord-cost` with the value `notifications`, which the notifications table, the queues, the sender, the inbox worker and their log groups carry. It notifies the topic for the budget, which `ALARM_EMAIL` subscribes to, when the month's actual cost passes 80% of it and when its forecast passes all of it. A tag counts only once it is activated as a cost allocation tag in the AWS account's billing settings. After deploying the stacks, both Deploy workflows activate `chord-cost` with `aws ce update-cost-allocation-tags-status`, which changes nothing once it is active. Billing knows a tag key only up to a day after the first resource carrying it exists, and until then refuses it; the step then passes with a notice, and a later deploy activates it. The step fails with a message that says so when the deploy role may not make the call. Cost Explorer takes no narrower resource than `*` for it, and when the AWS account is a member of an organization only the organization's management account can activate tags, so in such an account the step fails on every deploy and the tag is activated in the management account by hand.
