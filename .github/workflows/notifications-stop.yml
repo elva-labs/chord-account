@@ -1,0 +1,48 @@
+name: Notifications stop
+
+# Sets or clears the stop switch, which stops every message to every phone, without a deploy. Started by hand with the
+# stage. It runs as the stage's chord-account-push-stop role, which only this repository's workflows in the stage's
+# environment can assume, and which may write the switch and nothing else of the notifications table.
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: The deployment
+        type: choice
+        options: [prod, dev]
+      action:
+        description: Stop every message to phones, or clear the stop
+        type: choice
+        options: [stop, clear]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notifications-stop-${{ inputs.stage }}
+  cancel-in-progress: false
+
+jobs:
+  stop:
+    name: ${{ inputs.action }} notifications on ${{ inputs.stage }}
+    runs-on: ubuntu-26.04
+    environment: ${{ inputs.stage }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # The main stack's name, as the CDK app gives it for the stage.
+      STACK: ${{ inputs.stage == 'prod' && 'ChordAccount' || format('ChordAccount-{0}', inputs.stage) }}
+      ROLE: ${{ inputs.stage == 'prod' && 'chord-account-push-stop' || format('chord-account-push-stop-{0}', inputs.stage) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/${{ env.ROLE }}
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+      - name: ${{ inputs.action }}
+        env:
+          ACTION: ${{ inputs.action }}
+        run: ops/notifications-stop.sh "$STACK" "$ACTION"
