@@ -4,7 +4,8 @@ name: Relay probe
 # accounts the probe makes for itself, and checks what the authorizer allows and refuses, that a device is held to its
 # own topics, and that the Relay block workflow's script ends a blocked account's connection. Deploy dev runs it after
 # each deploy, and it can be started by hand; the probe's role exists on the dev stage alone. It removes what it wrote
-# when it ends.
+# when it ends. The stage's RELAY_ACCOUNTS is given to the probe: when it is `*` there is no account the relay is off
+# for, and the probe skips that check and says so.
 
 on:
   workflow_call:
@@ -48,6 +49,7 @@ jobs:
       - name: Probe
         env:
           ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
+          RELAY_ACCOUNTS: ${{ vars.RELAY_ACCOUNTS }}
           BLOCK_AWS_ACCESS_KEY_ID: ${{ steps.block.outputs.aws-access-key-id }}
           BLOCK_AWS_SECRET_ACCESS_KEY: ${{ steps.block.outputs.aws-secret-access-key }}
           BLOCK_AWS_SESSION_TOKEN: ${{ steps.block.outputs.aws-session-token }}

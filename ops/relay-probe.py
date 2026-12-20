@@ -6,6 +6,9 @@ It signs access tokens with the stage's own signing key through the chord-accoun
 credentials are in the environment, and blocks with the credentials of the chord-account-relay-block role, given in
 BLOCK_AWS_ACCESS_KEY_ID, BLOCK_AWS_SECRET_ACCESS_KEY and BLOCK_AWS_SESSION_TOKEN. It removes what it wrote when it ends.
 
+RELAY_ACCOUNTS in the environment is what the stage is configured with. When it is `*` the relay is on for every
+account, no account exists that it is off for, and the check of one is skipped with a line saying so.
+
     python3 ops/relay-probe.py <domain> <main stack>
 """
 
@@ -31,6 +34,7 @@ ACCOUNT = "cHJvYmUtcmVsYXktb24hIQ"
 OFF_ACCOUNT = "cHJvYmUtcmVsYXktb2ZmIQ"
 VERSION = "?v=1.0.0"
 WAIT = 15
+OFF_CHECK = "an account the relay is off for"
 
 
 def b64url(data):
@@ -55,6 +59,7 @@ class Probe:
         self.kms = boto3.client("kms")
         with urllib.request.urlopen(f"{self.issuer}.well-known/jwks", timeout=10) as response:
             self.kid = json.load(response)["keys"][0]["kid"]
+        self.every_account = os.environ.get("RELAY_ACCOUNTS", "").strip() == "*"
         self.written = []
         self.failures = []
 
@@ -192,7 +197,7 @@ class Probe:
         c2.close()
 
         # Refused.
-        for what, client_id, token, username in [
+        refused = [
             ("no token", d2, "", VERSION),
             ("a token that is not one", d2, "not.a.token", VERSION),
             ("a broken signature", d2, t2[:-6] + ("AAAAAA" if not t2.endswith("AAAAAA") else "BBBBBB"), VERSION),
@@ -206,9 +211,13 @@ class Probe:
             ("a sign-in before a sign-out everywhere", d2, self.token(ACCOUNT, d2, auth_time=now - 7200), VERSION),
             ("a removed device", removed, self.token(ACCOUNT, removed), VERSION),
             ("a device that has not registered", unregistered, self.token(ACCOUNT, unregistered), VERSION),
-            ("an account the relay is off for", off, self.token(OFF_ACCOUNT, off), VERSION),
+            (OFF_CHECK, off, self.token(OFF_ACCOUNT, off), VERSION),
             ("an account that does not exist", d2, self.token(new_id(), d2), VERSION),
-        ]:
+        ]
+        if self.every_account:
+            refused = [case for case in refused if case[0] != OFF_CHECK]
+            print(f"skip {OFF_CHECK}: RELAY_ACCOUNTS is *, so the relay is on for every account and none is off")
+        for what, client_id, token, username in refused:
             connection, reason = self.connect(client_id, token, username)
             connection.close()
             self.expect(what, reason, False)
