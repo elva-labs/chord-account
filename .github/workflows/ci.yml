@@ -71,6 +71,22 @@ jobs:
       - uses: actions/checkout@v7
       - run: build/publish-issuer.sh
 
+  tofu:
+    name: OpenTofu
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        working-directory: infra/google
+    steps:
+      - uses: actions/checkout@v7
+      - uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_version: 1.13.12
+      - run: tofu fmt -check -diff
+      # Nothing here reaches Google: the state is left alone and no plan is made.
+      - run: tofu init -backend=false -input=false -lockfile=readonly
+      - run: tofu validate
+
   cdk:
     name: CDK
     runs-on: ubuntu-26.04
