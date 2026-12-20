@@ -57,6 +57,28 @@ To deploy, it needs only to assume the roles the CDK bootstrap creates, and to s
 }
 ```
 
+The dev stage's deploy role also applies `infra/google`, which keeps its state in the stage's bucket `chord-account-dev-tofu-state`. The role is made outside the CDK app, so the stage's policy adds this, and nothing else of that bucket:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": ["s3:GetObject", "s3:PutObject"],
+  "Resource": "arn:aws:s3:::chord-account-dev-tofu-state/google/push.tfstate"
+},
+{
+  "Effect": "Allow",
+  "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+  "Resource": "arn:aws:s3:::chord-account-dev-tofu-state/google/push.tfstate.tflock"
+},
+{
+  "Effect": "Allow",
+  "Action": "s3:ListBucket",
+  "Resource": "arn:aws:s3:::chord-account-dev-tofu-state"
+}
+```
+
+The lock file is written when a plan or apply starts and deleted when it ends.
+
 Bootstrapping creates IAM roles, an S3 bucket and an ECR repository, which this policy does not allow. For the one bootstrap run, attach `AdministratorAccess` to the role as well, and detach it once the run has passed.
 
 ## What the repository needs
@@ -134,7 +156,7 @@ aws secretsmanager delete-secret --region eu-north-1 --secret-id chord-account/g
 
 ## The dev stage
 
-The dev stage is a second, separate deployment of the whole service, for trying changes before they reach production. It has its own AWS account, tables, keys, bucket, functions, distribution and certificate, so an account made on it exists only there. The Deploy dev workflow deploys it from whichever branch it is started on, only when started by hand.
+The dev stage is a second, separate deployment of the whole service, for trying changes before they reach production. It has its own AWS account, tables, keys, bucket, functions, distribution and certificate, so an account made on it exists only there. The Deploy dev workflow deploys it from whichever branch it is started on, only when started by hand. After the stacks it applies the OpenTofu module in `infra/google` in a job of its own: it signs in to AWS as the deploy role, to Google with the provider and service account above, and runs `tofu init`, `plan` and `apply` against the state in the stage's bucket. The stage's function for the push proof does not wait for it.
 
 The CDK app takes the stage from the `stage` context value, which is `prod` when not given. Production's names do not depend on it. Any other stage adds its name to the stack names (`ChordAccount-dev`, `ChordAccountEdge-dev`), to the client secret's name (`chord-account/github-app-client-secret-dev`) and to the web ACL's metric names, so two stages can stand in one account. The bucket for the OpenTofu state is named `chord-account-<stage>-tofu-state`. Everything else in the stacks has a name CloudFormation generates from the stack's.
 
@@ -143,6 +165,7 @@ It has, of its own:
 - the AWS account, in the same organisation as production's, with its quotas and limits;
 - the GitHub OIDC provider, the deploy role, which only the `dev` environment can assume, and the CDK bootstrap;
 - a public hosted zone, whose name is the stage's domain, delegated from the parent domain's zone;
+- the Google side of the Deploy dev workflow's last job, which [the push proof](push-proof.md#what-google-trusts) describes: a workload identity pool and provider that trust the `dev` environment, and a service account it acts as, made once by hand in the Firebase project;
 - the `dev` environment of the repository, with the variables and the secret below.
 
 It shares only the GitHub App, which has a callback URL for each domain, since the issuer sends its own in every request to GitHub. The stage has its own client secret of the App, so that either can be revoked alone.
@@ -155,6 +178,8 @@ The `dev` environment has no deployment branch rule. It holds these variables, w
 | `AWS_DEPLOY_ROLE_ARN` | The dev account's deploy role. |
 | `ACCOUNT_DOMAIN` | The stage's domain, such as `chord-dev.example.com`. It is also the hosted zone's name. |
 | `RELAY_ACCOUNTS`, `ALARM_EMAIL` | As for production, and optional. The relay is always on for the probe's own account on this stage. |
+| `GOOGLE_WORKLOAD_IDENTITY_PROVIDER` | The workload identity provider the Deploy dev workflow signs in to Google through, as `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`. |
+| `GOOGLE_SERVICE_ACCOUNT` | The email of the service account that job acts as. |
 | `PUSH_PROOF` | Optional. `true` adds the [push proof](push-proof.md), a function that shows its role can send to phones through Firebase Cloud Messaging. The CDK app receives it as the context value `pushProof`, and refuses it for production. |
 
 `GH_APP_CLIENT_ID` comes from the repository's variables, as the App is the same. The stage reserves no concurrency.

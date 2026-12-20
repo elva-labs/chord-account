@@ -14,24 +14,34 @@ The service account is needed because Google does not list FCM among the [servic
 
 What Google holds is the OpenTofu module in `infra/google`: the APIs the proof calls, a custom role that may only send messages, the service account `fcm-sender` that holds it, the workload identity pool `chord-account` with its one AWS provider `aws-lambda`, and the grant that lets the AWS role act as the service account. Every predefined role that may send also manages topic subscriptions or more, which is why the role is a custom one. The names are the ones the function is given in `PushProof.cs`, so they are not to be changed in one place alone.
 
-An owner of the Firebase project applies it by hand, with their own Google login. No workflow applies it: that would need a role in GitHub that may change the project's IAM, a wider trust than what the module makes. CI formats and validates the module without reaching Google.
+The Deploy dev workflow applies it, after the CDK deploy, in a job of the `dev` environment. Nobody applies it from their own machine. The job signs in to AWS as the deploy job does, and to Google through workload identity federation with no key, as the service account `tofu-deployer`. It then runs `tofu init`, `tofu plan` and `tofu apply` in `infra/google`. CI formats and validates the module without reaching Google.
 
-Each stage has a `backend-<stage>.hcl`, which names the bucket its state is kept in, and a `tfvars-<stage>.tfvars`. The dev stage's project is `chord-dev-30fd8`, whose number is `93345804309`. The AWS account's id is given when applying and is not kept in the repository; it is the variable `AWS_ACCOUNT_ID` of the repository's `dev` environment.
+Each stage has a `backend-<stage>.hcl`, which names the bucket its state is kept in, and a `tfvars-<stage>.tfvars`. The dev stage's project is `chord-dev-30fd8`, whose number is `93345804309`. The AWS account's id is not kept in the repository; the job reads it from the variable `AWS_ACCOUNT_ID` of the `dev` environment.
 
-The state is kept in the S3 bucket `chord-account-<stage>-tofu-state` of the stage's AWS account, since a Firebase project without a billing account can hold no bucket of its own. The stage's main stack holds the bucket, which the Deploy dev workflow makes whether or not the proof is on, since removing what Google holds needs the state. The bucket is private, versioned and retained when the stack is deleted, and its noncurrent versions expire after 90 days. Applying needs a login to both: Google's for what is made, and AWS credentials for the stage's account that may read and write the bucket.
+The state is kept in the S3 bucket `chord-account-<stage>-tofu-state` of the stage's AWS account, since a Firebase project without a billing account can hold no bucket of its own. The stage's main stack holds the bucket, which the Deploy dev workflow makes whether or not the proof is on, since removing what Google holds needs the state. The bucket is private, versioned and retained when the stack is deleted, and its noncurrent versions expire after 90 days. The AWS deploy role may read and write the state object and its lock file in it, and nothing else; [the deploy notes](deploy.md#the-deploy-role) give the statement.
 
-Then, from `infra/google`, signed in with `gcloud auth login` and with the AWS credentials in the environment or in `AWS_PROFILE`:
+### What Google trusts
+
+The job needs a trust that exists before the module can be applied, so it cannot come from the module. It was made once by hand in the project `chord-dev-30fd8`: the APIs it calls, a workload identity pool `github` with an OIDC provider `chord-account` that accepts GitHub's tokens only from the `dev` environment of `elva-labs/chord-account`, and the service account `tofu-deployer`, which that environment may act as. The service account holds the project roles that manage the module's APIs, custom role, service account, pool and IAM bindings.
 
 ```sh
-export GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token)
-export TF_VAR_aws_account_id=$(gh variable get AWS_ACCOUNT_ID --env dev --repo elva-labs/chord-account)
+gcloud services enable --project=chord-dev-30fd8 iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudresourcemanager.googleapis.com serviceusage.googleapis.com
 
-tofu init -backend-config=backend-dev.hcl
-tofu plan -var-file=tfvars-dev.tfvars -out=dev.tfplan
-tofu apply dev.tfplan
+gcloud iam workload-identity-pools create github --project=chord-dev-30fd8 --location=global --display-name="GitHub Actions"
+
+gcloud iam workload-identity-pools providers create-oidc chord-account --project=chord-dev-30fd8 --location=global --workload-identity-pool=github --issuer-uri="https://token.actions.githubusercontent.com" --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.environment=assertion.environment" --attribute-condition="assertion.repository=='elva-labs/chord-account' && assertion.environment=='dev'"
+
+gcloud iam service-accounts create tofu-deployer --project=chord-dev-30fd8 --display-name="Applies infra/google from the Deploy dev workflow"
+
+# For each of roles/serviceusage.serviceUsageAdmin, roles/iam.roleAdmin, roles/iam.serviceAccountAdmin, roles/iam.workloadIdentityPoolAdmin and roles/resourcemanager.projectIamAdmin:
+gcloud projects add-iam-policy-binding chord-dev-30fd8 --member=serviceAccount:tofu-deployer@chord-dev-30fd8.iam.gserviceaccount.com --role=<role> --condition=None
+
+gcloud iam service-accounts add-iam-policy-binding tofu-deployer@chord-dev-30fd8.iam.gserviceaccount.com --project=chord-dev-30fd8 --role=roles/iam.workloadIdentityUser --member="principalSet://iam.googleapis.com/projects/93345804309/locations/global/workloadIdentityPools/github/attribute.environment/dev"
 ```
 
-The token lasts an hour. Read the plan before applying it: the ids of the pool and of the provider cannot be changed afterwards, and the id of a deleted pool or provider cannot be used again for 30 days.
+The `dev` environment names them in two variables, `GOOGLE_WORKLOAD_IDENTITY_PROVIDER`, which is `projects/93345804309/locations/global/workloadIdentityPools/github/providers/chord-account`, and `GOOGLE_SERVICE_ACCOUNT`, which is `tofu-deployer@chord-dev-30fd8.iam.gserviceaccount.com`.
+
+Whoever can start the Deploy dev workflow from a branch can change what Google holds in the project through this trust, since the token's subject is the environment and not the branch. The job applies the plan it makes without a pause, and the ids of the pool and of the provider cannot be changed afterwards: the id of a deleted pool or provider cannot be used again for 30 days.
 
 **The pool is for this one provider alone and must never get another.** The grant names a subject of the pool, whichever provider it came through, so a second provider that gave the same subject could act as the service account too. Anything else that needs federation gets a pool of its own.
 
@@ -101,4 +111,4 @@ Any other answer says what failed:
 
 ## Removing it
 
-Set `PUSH_PROOF` to `false` and deploy the dev stage. On Google's side, `tofu destroy -var-file=tfvars-dev.tfvars` from `infra/google` ends the AWS role's access. For 30 days the pool can be restored with `gcloud iam workload-identity-pools undelete`, and until they have passed its id cannot be used for a new one.
+Set `PUSH_PROOF` to `false` and deploy the dev stage. On Google's side, what the module made stays until it is destroyed, which needs the state in the stage's bucket and a login as `tofu-deployer`; `tofu destroy -var-file=tfvars-dev.tfvars` in `infra/google` then ends the AWS role's access. For 30 days the pool can be restored with `gcloud iam workload-identity-pools undelete`, and until they have passed its id cannot be used for a new one.
