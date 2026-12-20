@@ -13,7 +13,8 @@ namespace Chord.Account.Infra;
 /// Without a <c>domain</c> context value the app synthesises for a name that cannot be deployed, with stand-ins
 /// for the functions, so that synthesis needs nothing but the repository. The functions reserve concurrency only
 /// when the <c>reserveConcurrency</c> context value is <c>true</c>. The relay is on only for the accounts the
-/// <c>relayAccounts</c> context value lists, and for none when it is not given.
+/// <c>relayAccounts</c> context value lists, and for none when it is not given. The <c>deployRole</c> context value
+/// is the ARN of the role the Deploy dev workflow runs as, which the OpenTofu state bucket's policy grants its access.
 /// </remarks>
 internal sealed partial record Settings(
     string Stage,
@@ -30,7 +31,8 @@ internal sealed partial record Settings(
     string? AlarmEmail,
     string GitHubSubject,
     bool RelayProbe,
-    bool PushProof)
+    bool PushProof,
+    string? DeployRole)
 {
     public const string EdgeRegion = "us-east-1";
     public const string MainRegion = "eu-north-1";
@@ -67,6 +69,17 @@ internal sealed partial record Settings(
         if (pushProof && stage == Production)
         {
             throw new InvalidOperationException("The push proof is for a stage other than production.");
+        }
+
+        var deployRole = Context(app, "deployRole");
+        if (deployRole is not null && !RoleArn().IsMatch(deployRole))
+        {
+            throw new InvalidOperationException($"The deployRole context value is the ARN of an IAM role, not '{deployRole}'.");
+        }
+
+        if (deployRole is not null && stage == Production)
+        {
+            throw new InvalidOperationException("The deploy role's access to the OpenTofu state is for a stage other than production.");
         }
 
         var relayAccounts = Context(app, "relayAccounts")?.Trim() ?? "";
@@ -106,7 +119,8 @@ internal sealed partial record Settings(
             Context(app, "alarmEmail"),
             gitHubSubject,
             relayProbe,
-            pushProof);
+            pushProof,
+            deployRole);
     }
 
     /// <summary>
@@ -156,6 +170,9 @@ internal sealed partial record Settings(
 
     [GeneratedRegex("^[a-z][a-z0-9]{0,15}$")]
     private static partial Regex StageName();
+
+    [GeneratedRegex(@"^arn:aws:iam::[0-9]{12}:role(/[A-Za-z0-9+=,.@_-]+)*/[A-Za-z0-9+=,.@_-]{1,64}$")]
+    private static partial Regex RoleArn();
 
     [GeneratedRegex("^[A-Za-z0-9_-]{22}$")]
     private static partial Regex AccountId();

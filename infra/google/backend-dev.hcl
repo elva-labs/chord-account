@@ -1,2 +1,5 @@
-bucket = "chord-dev-30fd8-tofu-state"
-prefix = "push"
+bucket       = "chord-account-dev-tofu-state"
+key          = "google/push.tfstate"
+region       = "eu-north-1"
+encrypt      = true
+use_lockfile = true
