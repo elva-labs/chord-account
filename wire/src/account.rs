@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::Id;
+use crate::{Id, NotificationsCapability};
 
 /// `GET /v1/account`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +19,9 @@ pub struct Account {
     /// The account's position in the change feed.
     #[serde(default)]
     pub feed: u64,
+    /// Absent from a service that has no notifications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<NotificationsCapability>,
 }
 
 /// What the account uses of its limits.

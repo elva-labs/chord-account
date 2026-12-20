@@ -36,6 +36,8 @@ pub fn get(ctx: &Context<'_>) -> Result<Response> {
         limits: ctx.app.config.limits.to_wire(),
         settings: meta.settings.clone(),
         feed: meta.feed,
+        // The API has none of the notification endpoints.
+        notifications: None,
     })
 }
 

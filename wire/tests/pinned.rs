@@ -340,6 +340,7 @@ fn account() {
                 transcript_retention_days: Some(90),
             },
             feed: 41,
+            notifications: None,
         },
         &format!(
             concat!(
@@ -1425,6 +1426,7 @@ fn defaulted_fields_may_be_absent() {
             limits: Limits::default(),
             settings: AccountSettings::default(),
             feed: 0,
+            notifications: None,
         },
     );
     reads("{}", &Usage::default());
@@ -1981,4 +1983,403 @@ fn hostile_frames_and_records_are_refused() {
             from: id(2)
         })
     );
+}
+
+fn capability() -> NotificationsCapability {
+    NotificationsCapability {
+        state: NotificationsState::On,
+        senders: vec![PushSender {
+            provider: PushProvider::Fcm,
+            environment: PushEnvironment::Production,
+            address_versions: vec![FCM_REGISTRATION_TOKEN],
+        }],
+    }
+}
+
+const CAPABILITY_JSON: &str = r#"{"state":"on","senders":[{"provider":"fcm","environment":"production","address_versions":[1]}]}"#;
+
+fn registration() -> PushRegistration {
+    PushRegistration {
+        provider: PushProvider::Fcm,
+        environment: PushEnvironment::Production,
+        address_version: FCM_REGISTRATION_TOKEN,
+        address: "dGhl:APA91b-address_1".into(),
+    }
+}
+
+fn notification() -> Notification {
+    Notification {
+        id: id(3),
+        host: id(2),
+        state: NotificationState::Waiting,
+        created: 1_764_316_800,
+        expires: 1_764_403_200,
+        sealed: Some(bytes("body")),
+    }
+}
+
+fn notification_json() -> String {
+    format!(
+        r#"{{"id":"{OTHER}","host":"{DEVICE}","state":"waiting","created":1764316800,"expires":1764403200,"sealed":"Ym9keQ"}}"#
+    )
+}
+
+fn content() -> NotificationContent {
+    NotificationContent {
+        version: NOTIFICATION_CONTENT_VERSION,
+        kind: NotificationKind::Permission,
+        host: id(2),
+        project: "0f".repeat(16),
+        session: "5d7c1f0e-session".into(),
+        conversation: Some("9a41b2c3-starter".into()),
+        turn: None,
+        request: Some("toolu_01".into()),
+        title: "Bound the relay's frame queue".into(),
+        text: Some("Wants to run cargo test".into()),
+        created: 1_764_316_800,
+        expires: 1_764_403_200,
+    }
+}
+
+const CONTENT_JSON: &str = r#"{"version":1,"kind":"permission","host":"AgICAgICAgICAgICAgICAg","project":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","session":"5d7c1f0e-session","conversation":"9a41b2c3-starter","request":"toolu_01","title":"Bound the relay's frame queue","text":"Wants to run cargo test","created":1764316800,"expires":1764403200}"#;
+
+#[test]
+fn notifications_capability() {
+    pin(&capability(), CAPABILITY_JSON);
+    for (state, json) in [
+        (NotificationsState::On, r#""on""#),
+        (NotificationsState::Paused, r#""paused""#),
+        (NotificationsState::Off, r#""off""#),
+    ] {
+        pin(&state, json);
+    }
+    reads(
+        r#"{"state":"off"}"#,
+        &NotificationsCapability {
+            state: NotificationsState::Off,
+            senders: vec![],
+        },
+    );
+
+    assert!(capability().takes(&registration()));
+    let in_state = |state| NotificationsCapability {
+        state,
+        ..capability()
+    };
+    assert!(in_state(NotificationsState::Paused).takes(&registration()));
+    for state in [NotificationsState::Off, NotificationsState::Unknown] {
+        assert!(!in_state(state).is_available(), "{state:?}");
+        assert!(!in_state(state).takes(&registration()), "{state:?}");
+    }
+    assert!(!capability().takes(&PushRegistration {
+        environment: PushEnvironment::Dev,
+        ..registration()
+    }));
+    assert!(!capability().takes(&PushRegistration {
+        address_version: FCM_INSTALLATION_ID,
+        ..registration()
+    }));
+
+    // Two values this crate does not know are not the same value.
+    let newer: NotificationsCapability = serde_json::from_str(
+        r#"{"state":"on","senders":[{"provider":"apns","environment":"sandbox","address_versions":[1]}]}"#,
+    )
+    .unwrap();
+    assert!(newer.is_available());
+    assert!(!newer.takes(&PushRegistration {
+        provider: PushProvider::Unknown,
+        environment: PushEnvironment::Unknown,
+        ..registration()
+    }));
+}
+
+#[test]
+fn push_registrations() {
+    pin(
+        &registration(),
+        r#"{"provider":"fcm","environment":"production","address_version":1,"address":"dGhl:APA91b-address_1"}"#,
+    );
+    pin(
+        &PushRegistration {
+            environment: PushEnvironment::Dev,
+            address_version: FCM_INSTALLATION_ID,
+            ..registration()
+        },
+        r#"{"provider":"fcm","environment":"dev","address_version":2,"address":"dGhl:APA91b-address_1"}"#,
+    );
+    pin(
+        &PushRegistered {
+            registered: 1_764_316_800,
+            refresh_by: 1_766_908_800,
+        },
+        r#"{"registered":1764316800,"refresh_by":1766908800}"#,
+    );
+    assert_eq!(
+        format!("{:?}", registration()),
+        r#"PushRegistration { provider: Fcm, environment: Production, address_version: 1, address: ".." }"#
+    );
+}
+
+#[test]
+fn notifications() {
+    pin(
+        &CreateNotification {
+            id: id(3),
+            sealed: bytes("body"),
+        },
+        &format!(r#"{{"id":"{OTHER}","sealed":"Ym9keQ"}}"#),
+    );
+    pin(&notification(), &notification_json());
+    let ended = |state| Notification {
+        state,
+        sealed: None,
+        ..notification()
+    };
+    for (state, name) in [
+        (NotificationState::Waiting, "waiting"),
+        (NotificationState::Seen, "seen"),
+        (NotificationState::Resolved, "resolved"),
+    ] {
+        pin(
+            &ended(state),
+            &format!(
+                r#"{{"id":"{OTHER}","host":"{DEVICE}","state":"{name}","created":1764316800,"expires":1764403200}}"#
+            ),
+        );
+    }
+    pin(
+        &NotificationPage {
+            notifications: vec![notification()],
+            next: Some(id(3)),
+        },
+        &format!(
+            r#"{{"notifications":[{}],"next":"{OTHER}"}}"#,
+            notification_json()
+        ),
+    );
+    pin(&NotificationPage::default(), r#"{"notifications":[]}"#);
+    reads("{}", &NotificationPage::default());
+    // The cursor is an event's id and nothing else.
+    assert!(serde_json::from_str::<NotificationPage>(r#"{"next":"page 2"}"#).is_err());
+    // A full page stays far below the 6 MB of a Lambda response.
+    let largest = Notification {
+        sealed: Some(Bytes(vec![0; NOTIFICATION_ENVELOPE_BYTES])),
+        ..notification()
+    };
+    let bytes = serde_json::to_vec(&largest).unwrap().len() * NOTIFICATION_PAGE_EVENTS;
+    assert!(bytes < 1_200_000, "{bytes}");
+    assert_eq!(
+        NOTIFICATION_SECONDS,
+        notification().expires - notification().created
+    );
+}
+
+#[test]
+fn notification_content() {
+    pin(&content(), CONTENT_JSON);
+    pin(
+        &NotificationContentVersion { version: 1 },
+        r#"{"version":1}"#,
+    );
+    // A finished turn is named by its time, and a request by its id.
+    let finished = NotificationContent {
+        kind: NotificationKind::Finished,
+        conversation: None,
+        turn: Some(1_764_316_799_250),
+        request: None,
+        title: String::new(),
+        text: None,
+        ..content()
+    };
+    let required = r#"{"version":1,"kind":"finished","host":"AgICAgICAgICAgICAgICAg","project":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","session":"5d7c1f0e-session","turn":1764316799250,"title":"","created":1764316800,"expires":1764403200}"#;
+    pin(&finished, required);
+    let untitled = required.replace(r#""title":"","#, "");
+    assert!(serde_json::from_str::<NotificationContent>(&untitled).is_err());
+    let bare = required.replace(r#""turn":1764316799250,"#, "");
+    reads(
+        &bare,
+        &NotificationContent {
+            turn: None,
+            ..finished.clone()
+        },
+    );
+    for (kind, json) in [
+        (NotificationKind::Question, r#""question""#),
+        (NotificationKind::Permission, r#""permission""#),
+        (NotificationKind::Finished, r#""finished""#),
+    ] {
+        pin(&kind, json);
+    }
+    assert_eq!(
+        format!("{:?}", content()),
+        "NotificationContent { version: 1, created: 1764316800, expires: 1764403200, .. }"
+    );
+}
+
+/// The envelope is its version byte, the epoch, the nonce, the padded
+/// content and the tag. The largest content leaves room for the byte that
+/// ends it, also when every character of its texts is escaped in JSON.
+#[test]
+fn the_largest_notification_content_fits_its_envelope() {
+    assert_eq!(
+        1 + 4 + 24 + NOTIFICATION_PADDED_BYTES + 16,
+        NOTIFICATION_ENVELOPE_BYTES
+    );
+    let token = || "\"".repeat(NOTIFICATION_TOKEN_BYTES);
+    let largest = NotificationContent {
+        version: u32::MAX,
+        kind: NotificationKind::Permission,
+        host: id(255),
+        project: "p".repeat(43),
+        session: token(),
+        conversation: Some(token()),
+        turn: Some(u64::MAX),
+        request: Some(token()),
+        title: "\\".repeat(NOTIFICATION_TITLE_BYTES),
+        text: Some("\"".repeat(NOTIFICATION_TEXT_BYTES)),
+        created: u64::MAX,
+        expires: u64::MAX,
+    };
+    let json = serde_json::to_vec(&largest).unwrap();
+    assert!(json.len() < NOTIFICATION_PADDED_BYTES, "{}", json.len());
+}
+
+/// The fixed vector of a sealed notification. This crate has no cryptography,
+/// so what is checked here is everything about it but the seal.
+#[test]
+fn the_notification_vector_has_the_form_the_design_gives() {
+    let vector: Value = serde_json::from_str(include_str!("notification-vector.json")).unwrap();
+    let hex = |name: &str| -> Vec<u8> {
+        let text = vector[name].as_str().unwrap();
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    };
+    let lp = |bytes: &[u8]| {
+        let length = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+        [&length[..], bytes].concat()
+    };
+    let epoch = u32::try_from(vector["epoch"].as_u64().unwrap())
+        .unwrap()
+        .to_be_bytes();
+
+    let json = hex("content");
+    let sealed: NotificationContent = serde_json::from_slice(&json).unwrap();
+    assert_eq!(
+        sealed,
+        NotificationContent {
+            host: id(0xd1),
+            ..content()
+        }
+    );
+    assert_eq!(serde_json::to_vec(&sealed).unwrap(), json, "field order");
+    assert_eq!(hex("host"), [0xd1; 16]);
+
+    let mut padded = [&json[..], &[0x80]].concat();
+    padded.resize(NOTIFICATION_PADDED_BYTES, 0);
+    assert_eq!(hex("padded"), padded);
+
+    let envelope = hex("envelope");
+    assert_eq!(envelope.len(), NOTIFICATION_ENVELOPE_BYTES);
+    assert!(envelope.starts_with(&[&[1], &epoch[..], &hex("nonce")].concat()));
+    assert_eq!(
+        hex("associated_data"),
+        [
+            vec![1],
+            lp(b"chord notification v1"),
+            lp(&hex("account")),
+            lp(&hex("event")),
+            lp(&hex("host")),
+            epoch.to_vec(),
+        ]
+        .concat()
+    );
+}
+
+/// `Account` as the wire crate 0.4.0 has it.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Account040 {
+    id: Id,
+    created: u64,
+    terms_version: String,
+    terms_accepted: u64,
+    #[serde(default)]
+    usage: Usage,
+    #[serde(default)]
+    limits: Limits,
+    #[serde(default)]
+    settings: AccountSettings,
+    #[serde(default)]
+    feed: u64,
+}
+
+#[test]
+fn a_chord_and_a_service_from_before_notifications() {
+    let older = Account040 {
+        id: id(1),
+        created: 1,
+        terms_version: "2026-11".into(),
+        terms_accepted: 1,
+        usage: Usage::default(),
+        limits: Limits::default(),
+        settings: AccountSettings::default(),
+        feed: 7,
+    };
+
+    // A newer Chord finds no notifications in an older service's account.
+    let json = serde_json::to_string(&older).unwrap();
+    let mut account: Account = serde_json::from_str(&json).unwrap();
+    assert_eq!(account.notifications, None);
+    // Until there are any, a newer service answers as the older one does.
+    assert_eq!(serde_json::to_string(&account).unwrap(), json);
+
+    // An older Chord reads a newer service's account without them.
+    account.notifications = Some(capability());
+    let json = serde_json::to_string(&account).unwrap();
+    assert!(json.ends_with(&format!(r#","notifications":{CAPABILITY_JSON}}}"#)));
+    reads(&json, &older);
+
+    // What an older service answers on the endpoints it does not have.
+    let absent: ErrorBody =
+        serde_json::from_str(r#"{"error":"not_found","message":"There is no such endpoint."}"#)
+            .unwrap();
+    assert_eq!(absent.error, ErrorCode::NotFound);
+
+    // An older service takes the record of a phone's choices as any other.
+    assert!(is_valid_kind("notifications"));
+    assert!(is_valid_record_id(DEVICE));
+}
+
+#[test]
+fn a_newer_version_s_notifications_are_read_for_what_is_known() {
+    assert_eq!(
+        serde_json::from_str::<NotificationsCapability>(
+            r#"{"state":"waking_up","senders":[{"provider":"apns","environment":"sandbox"}]}"#
+        )
+        .unwrap(),
+        NotificationsCapability {
+            state: NotificationsState::Unknown,
+            senders: vec![PushSender {
+                provider: PushProvider::Unknown,
+                environment: PushEnvironment::Unknown,
+                address_versions: vec![],
+            }],
+        }
+    );
+    assert_eq!(
+        serde_json::from_str::<NotificationState>(r#""snoozed""#).unwrap(),
+        NotificationState::Unknown
+    );
+    assert_eq!(
+        serde_json::from_str::<NotificationKind>(r#""reminder""#).unwrap(),
+        NotificationKind::Unknown
+    );
+    // A later version of the content may share no field but its version.
+    let later = r#"{"version":2,"about":{"session":7}}"#;
+    assert_eq!(
+        serde_json::from_str::<NotificationContentVersion>(later).unwrap(),
+        NotificationContentVersion { version: 2 }
+    );
+    assert!(serde_json::from_str::<NotificationContent>(later).is_err());
 }
