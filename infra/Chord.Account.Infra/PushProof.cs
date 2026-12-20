@@ -1,4 +1,5 @@
 using Amazon.CDK;
+using Amazon.CDK.AWS.IAM;
 using Amazon.CDK.AWS.Lambda;
 using Constructs;
 
@@ -8,7 +9,8 @@ namespace Chord.Account.Infra;
 /// The proof that a function's role can send to phones through Firebase Cloud Messaging, for a stage other than
 /// production. Google trusts the role by its name and the AWS account alone, so the role has a fixed name and holds
 /// nothing but writing to its own log group: the request Google checks it with needs no permission. Nothing invokes
-/// the function but someone who may do so in the AWS account.
+/// the function but someone who may do so in the AWS account, and the role the Push proof workflow assumes. The function
+/// has a fixed name, so that the workflow needs no permission to learn it.
 /// </summary>
 internal sealed class PushProof : Construct
 {
@@ -36,11 +38,29 @@ internal sealed class PushProof : Construct
                 ["CHORD_PUSH_SERVICE_ACCOUNT"] = ServiceAccount,
                 ["RUST_LOG"] = "warn",
             },
-            RoleName: RoleName(settings)));
+            RoleName: RoleName(settings),
+            FunctionName: FunctionName(settings)));
         Function = sender.Function;
+
+        // Invokes the function and nothing else. Anyone who can run the workflow can already deploy this stage from
+        // any branch.
+        var runner = new Role(this, "RunnerRole", new RoleProps
+        {
+            RoleName = settings.Staged("chord-account-push-proof"),
+            Description = "Chord account: the Push proof workflow of a stage other than production",
+            AssumedBy = Relay.GitHub(settings),
+            MaxSessionDuration = Duration.Hours(1),
+        });
+        runner.AddToPolicy(new PolicyStatement(new PolicyStatementProps
+        {
+            Actions = new[] { "lambda:InvokeFunction" },
+            Resources = new[] { Function.FunctionArn },
+        }));
     }
 
     public Function Function { get; }
 
     public static string RoleName(Settings settings) => settings.Staged("chord-account-push-sender");
+
+    public static string FunctionName(Settings settings) => settings.Staged("chord-account-push-proof-sender");
 }

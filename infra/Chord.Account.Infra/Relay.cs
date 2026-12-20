@@ -275,6 +275,10 @@ internal sealed class Relay : Construct
             new[] { "iot:DeleteConnection" },
             new[] { $"arn:{Aws.PARTITION}:iot:{Aws.REGION}:{Aws.ACCOUNT_ID}:client/*" });
 
+    /// <summary>GitHub's OIDC provider in the stack's account, as the workflows' roles trust it.</summary>
+    public static WebIdentityPrincipal GitHub(Settings settings) =>
+        GitHub($"arn:{Aws.PARTITION}:iam::{Aws.ACCOUNT_ID}:oidc-provider/token.actions.githubusercontent.com", settings);
+
     private static WebIdentityPrincipal GitHub(string provider, Settings settings) =>
         new(provider, new Dictionary<string, object>
         {

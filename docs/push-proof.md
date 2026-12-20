@@ -56,32 +56,28 @@ Google trusts the AWS role by its name. Whoever can create a role or deploy a fu
 Set the variable `PUSH_PROOF` of the repository's `dev` environment to `true` and run the Deploy dev workflow. The main stack then also has:
 
 - the role `chord-account-push-sender-dev`, which only Lambda may assume and which may only write to the function's log group;
-- the function, with 256 MB and a 30 second timeout;
+- the function `chord-account-push-proof-sender-dev`, with 256 MB and a 30 second timeout;
 - its log group, kept for a month;
+- the role `chord-account-push-proof-dev`, which GitHub's OIDC provider lets only the `dev` environment of this repository assume and which may only invoke the function, so the workflow below needs no other permission;
 - the stack output `PushProofFunction`, the function's name.
 
 The function has no route, URL, schedule or permission for another service to invoke it. With `PUSH_PROOF` unset or `false` none of these exist, and a later deploy removes them. Synthesis refuses the proof for production.
 
 ## Running it
 
-This needs AWS credentials for the dev stage's account that may read the stack and invoke the function, and the FCM registration token of an installation of `com.elvalabs.chord.dev`. The token goes in a file so that it stays out of the shell's history.
+The Push proof workflow runs it, on the `dev` environment, started by hand. It assumes the role `chord-account-push-proof-dev` through GitHub's OIDC provider, invokes the function, prints the answer, and fails unless the answer is the one expected for the mode it ran in. When it is not, the error names the outcome and the step the answer holds. The answer holds no secret, so it is printed whole.
 
-```sh
-function=$(aws cloudformation describe-stacks --region eu-north-1 --stack-name ChordAccount-dev \
-  --query "Stacks[0].Outputs[?OutputKey=='PushProofFunction'].OutputValue" --output text)
+| Mode | Registration token | Expected answer |
+| --- | --- | --- |
+| Default: a dry run | A made-up one | `{"dry_run":true,"outcome":"invalid_argument"}` |
+| `use_secret_token`: a dry run | The environment's secret `PUSH_PROOF_REGISTRATION_TOKEN`, the FCM registration token of an installation of `com.elvalabs.chord.dev` | `{"dry_run":true,"outcome":"accepted"}` |
+| `deliver`: a send | The same secret | `{"dry_run":false,"outcome":"accepted"}` |
 
-# event.json holds {"registration_token": "<the token>"}
-aws lambda invoke --region eu-north-1 --function-name "$function" \
-  --cli-binary-format raw-in-base64-out --payload file://event.json answer.json
-cat answer.json
-rm event.json
-```
+A dry run has FCM check the message and deliver it to no device. A send delivers it to the device, with `data.id` set to `proof`.
 
-The event is a dry run: FCM checks the message and delivers it to no device. Adding `"deliver": true` sends it, and `"id"` sets `data.id`, which is otherwise `proof`.
+The registration token is never an input of the workflow. It is read from the secret, written to a file that the invocation reads and masked in the log, so that it is in no log, input or run metadata of the run.
 
-**A pass is `{"dry_run":true,"outcome":"accepted"}`.** Every step worked, for a registration token FCM knows.
-
-Without a phone, a made-up registration token is expected to give `{"dry_run":true,"outcome":"invalid_argument"}`. The answer then came from FCM itself, so Google accepted the AWS role and the service account's token was issued. It is weaker than a pass, since it does not show that FCM would have let the service account send.
+An answer of `invalid_argument` to the made-up token means the answer came from FCM itself, so Google accepted the AWS role and the service account's token was issued. It is weaker than `accepted`, which shows that FCM would have let the service account send.
 
 Any other answer says what failed:
 

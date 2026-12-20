@@ -102,6 +102,9 @@ internal static partial class Checks
             Text(role["RoleName"]) == $"chord-account-push-sender-{settings.Stage}"
                 && trust["Principal"]!.ToJsonString() == """{"Service":"lambda.amazonaws.com"}""",
             "the push sender's role has the name Google trusts, and is for Lambda alone");
+        Require(
+            Text(main.Named("PushProofSenderFunction")["Properties"]!["FunctionName"]) == $"chord-account-push-proof-sender-{settings.Stage}",
+            "the push proof's function has the fixed name the Push proof workflow invokes");
         // Spelled out here, so that a change to what Google is asked with is made twice.
         var variables = main.Named("PushProofSenderFunction")["Properties"]!["Environment"]!["Variables"]!.AsObject();
         Require(
@@ -120,7 +123,21 @@ internal static partial class Checks
                 && !main.OfType("AWS::Lambda::EventSourceMapping").Any()
                 && main.OfType("AWS::Lambda::Permission").All(permission =>
                     IsFunctionOtherThan(main, "PushProofSenderFunction", permission.Resource["Properties"]!["FunctionName"])),
-            "nothing is let invoke the push proof, and every permission refers to the function it is for");
+            "no resource-based permission lets anything invoke the push proof, and every permission refers to the function it is for");
+        // Who may invoke it: the Push proof workflow's role, through one statement, and no other role of the stack
+        // holds any Lambda action.
+        var invokers = main.OfType("AWS::IAM::Policy")
+            .SelectMany(policy => Statements(policy.Resource["Properties"]!)
+                .Where(statement => Many(statement["Action"]).Any(action => Text(action).StartsWith("lambda:", StringComparison.Ordinal)))
+                .SelectMany(statement =>
+                    from role in policy.Resource["Properties"]!["Roles"]!.AsArray()
+                    from action in Many(statement["Action"])
+                    from resource in Many(statement["Resource"])
+                    select $"{Render(role)} {Render(action)} {Render(resource)} {statement["Condition"]?.ToJsonString() ?? ""}".TrimEnd()))
+            .ToArray();
+        Require(
+            invokers.SequenceEqual(new[] { "PushProofRunnerRole lambda:InvokeFunction PushProofSenderFunction" }),
+            $"only the Push proof workflow's role may invoke the push proof, and nothing else holds a Lambda action, and has: {string.Join(", ", invokers)}");
     }
 
     private static void Edge(Template edge, Settings settings)
@@ -768,6 +785,18 @@ internal static partial class Checks
                 $"dynamodb:DeleteItem StorageAccountTableV2 {probeKeys}",
                 $"dynamodb:PutItem StorageAccountTableV2 {probeKeys}",
                 $"dynamodb:UpdateItem StorageAccountTableV2 {probeKeys}",
+            });
+        }
+
+        // The Push proof workflow's role, where the push proof is: it invokes the proof's function and does nothing else.
+        var runner = main.Resources.Any(resource => Short(resource.Key) == "PushProofRunnerRole");
+        Require(runner == settings.PushProof && !(runner && settings.IsProduction),
+            "the Push proof workflow's role is there only where the push proof is, and never in production");
+        if (runner)
+        {
+            GitHubRole("PushProofRunnerRole", settings.Staged("chord-account-push-proof"), new[]
+            {
+                "lambda:InvokeFunction PushProofSenderFunction",
             });
         }
     }
