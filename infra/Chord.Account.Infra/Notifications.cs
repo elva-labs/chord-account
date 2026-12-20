@@ -4,6 +4,7 @@ using Amazon.CDK.AWS.CloudWatch;
 using Amazon.CDK.AWS.CloudWatch.Actions;
 using Amazon.CDK.AWS.IAM;
 using Amazon.CDK.AWS.Lambda.EventSources;
+using Amazon.CDK.AWS.Logs;
 using Amazon.CDK.AWS.SNS;
 using Amazon.CDK.AWS.SQS;
 using Constructs;
@@ -155,6 +156,29 @@ internal sealed class Notifications : Construct
         });
         deadLetters.AddAlarmAction(new SnsAction(alarms));
         ErrorAlarm(this, "SenderErrorsAlarm", Sender, "the notification sender", alarms);
+
+        // The sender finishes with a message Google refused, so a broken trust fails no invocation and fills no
+        // dead-letter queue; its log lines are counted instead.
+        var refused = new MetricFilter(this, "SenderRefused", new MetricFilterProps
+        {
+            LogGroup = Sender.Logs,
+            FilterPattern = FilterPattern.AnyTerm("chord_push_refused", "chord_push_credentials"),
+            MetricNamespace = settings.Staged("chord-account"),
+            MetricName = "SenderRefused",
+            MetricValue = "1",
+        });
+        var refusedAlarm = new Alarm(this, "SenderRefusedAlarm", new AlarmProps
+        {
+            AlarmDescription = "Chord account: Google refused the notification sender, or the sender had no AWS "
+                + "credentials to show it. The trust between the AWS account and the Firebase project, or the "
+                + "project's settings, is likely broken, and every message is dropped until it is mended.",
+            Metric = refused.Metric(new MetricOptions { Statistic = "Sum", Period = Duration.Minutes(5) }),
+            Threshold = 0,
+            ComparisonOperator = ComparisonOperator.GREATER_THAN_THRESHOLD,
+            EvaluationPeriods = 1,
+            TreatMissingData = TreatMissingData.NOT_BREACHING,
+        });
+        refusedAlarm.AddAlarmAction(new SnsAction(alarms));
     }
 
     /// <summary>The attributes the stop switch's workflow writes: the keys and the switch.</summary>

@@ -183,6 +183,11 @@ internal static partial class Checks
                     && trust["Principal"]!.ToJsonString() == """{"Service":"lambda.amazonaws.com"}"""
                     && Render(main.Named("NotificationsSenderFunction")["Properties"]!["Role"]) == "PushProofSenderRole",
                 "the sender runs as the role with the name Google trusts, which is for Lambda alone");
+            var refused = main.Named("NotificationsSenderRefused")["Properties"]!;
+            Require(
+                Render(refused["LogGroupName"]) == "NotificationsSenderLogs"
+                    && Text(refused["FilterPattern"]) == "?\"chord_push_refused\" ?\"chord_push_credentials\"",
+                "the sender's log is watched for Google's refusals and for credentials it could not show");
         }
 
         var tagged = main.Resources
@@ -934,9 +939,11 @@ internal static partial class Checks
             {
                 "0 GreaterThanThreshold NotificationAlarms",
                 "0 GreaterThanThreshold NotificationAlarms",
+                "0 GreaterThanThreshold NotificationAlarms",
             }).Order()),
             "three alarms at half of each quota, one on codes the issuer does not know, three on the inbox worker, "
-                + "and where there is a sender one on its failures and one on the dead-letter queue, notify the operators");
+                + "and where there is a sender one on its failures, one on Google's refusals and one on the dead-letter "
+                + "queue, notify the operators");
 
         // The roles GitHub's workflows assume: the block's always, the probe's only where it is asked for.
         var subject = $"{settings.GitHubSubject}:environment:{settings.GitHubEnvironment}";

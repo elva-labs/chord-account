@@ -391,6 +391,8 @@ async fn nothing_logged_or_queued_holds_an_id_an_address_or_a_token() {
 
     let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
     assert!(logged.contains("chord_push"), "{logged}");
+    // A refusal of the service itself has the line the alarm counts.
+    assert!(logged.contains("chord_push_refused"), "{logged}");
     let secrets = [
         ADDRESS.to_owned(),
         "access-".to_owned(),

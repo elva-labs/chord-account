@@ -217,8 +217,11 @@ async fn answered(
             tracing::warn!(outcome = "unreadable", step = step.name(), "chord_push");
             later(now + FAILURE_WAIT)
         }
+        // The function's own AWS credentials, which Google trusts, are not
+        // there: every message fails until they are. The line has a name of
+        // its own, which the sender's alarm counts.
         Err(PushError::Credentials) => {
-            tracing::warn!(outcome = "credentials", "chord_push");
+            tracing::error!(outcome = "credentials", "chord_push_credentials");
             later(now + FAILURE_WAIT)
         }
         Err(PushError::InvalidArgument) => {
@@ -231,13 +234,16 @@ async fn answered(
             );
             Outcome::Done
         }
+        // Google refused the service itself, its trust or its project, so
+        // other messages are likely refused too. The line has a name of its
+        // own, which the sender's alarm counts.
         Err(PushError::Refused { step, status, code }) => {
-            tracing::warn!(
+            tracing::error!(
                 outcome = "refused",
                 step = step.name(),
                 status,
                 code = code.as_deref().unwrap_or(""),
-                "chord_push"
+                "chord_push_refused"
             );
             Outcome::Done
         }

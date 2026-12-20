@@ -334,7 +334,7 @@ The queue keeps a message 15 minutes, hides one taken for three minutes, and aft
 
 ### The sender
 
-The API's program, run as a function of its own that the queue invokes with one message at a time and at most five at once. It reports a message it will try again as a failure of the batch and hides it for the wait. It has 256 MB, a 30 second timeout, and reserves no concurrency, since the queue's limit holds it. It is given `CHORD_ACCOUNT_TABLE`, `CHORD_NOTIFICATIONS_TABLE`, `CHORD_NOTIFICATIONS_QUEUE`, `CHORD_NOTIFICATIONS_ENVIRONMENT`, `RUST_LOG`, and the stage's `CHORD_PUSH_PROJECT`, `CHORD_PUSH_AUDIENCE` and `CHORD_PUSH_SERVICE_ACCOUNT`, which [the push proof](push-proof.md#what-the-function-is-given) describes. Each message's outcome is logged as a `chord_push` line, without an id or an address.
+The API's program, run as a function of its own that the queue invokes with one message at a time and at most five at once. It reports a message it will try again as a failure of the batch and hides it for the wait. It has 256 MB, a 30 second timeout, and reserves no concurrency, since the queue's limit holds it. It is given `CHORD_ACCOUNT_TABLE`, `CHORD_NOTIFICATIONS_TABLE`, `CHORD_NOTIFICATIONS_QUEUE`, `CHORD_NOTIFICATIONS_ENVIRONMENT`, `RUST_LOG`, and the stage's `CHORD_PUSH_PROJECT`, `CHORD_PUSH_AUDIENCE` and `CHORD_PUSH_SERVICE_ACCOUNT`, which [the push proof](push-proof.md#what-the-function-is-given) describes. Each message's outcome is logged as a `chord_push` line, without an id or an address, but for two that name the line after themselves: `chord_push_refused`, when Google refused the service itself, its trust, its project or the message, and `chord_push_credentials`, when the function had no AWS credentials to show Google.
 
 It runs as the role `chord-account-push-sender-<stage>`, the name Google trusts, which the push proof's function shares where it is on. The role allows:
 
@@ -346,7 +346,7 @@ It runs as the role `chord-account-push-sender-<stage>`, the name Google trusts,
 | `sqs:ReceiveMessage`, `DeleteMessage`, `ChangeMessageVisibility`, `GetQueueAttributes`, `GetQueueUrl` | The queue. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group, and the push proof's where it is on. |
 
-An alarm notifies `NotificationAlarms` when it fails or times out in two minutes of three.
+An alarm notifies `NotificationAlarms` when it fails or times out in two minutes of three. Since the sender finishes with a message Google refused, a broken trust fails no invocation and fills no dead-letter queue, so a metric filter on its log counts the lines `chord_push_refused` and `chord_push_credentials`, and another alarm notifies `NotificationAlarms` when five minutes have any.
 
 ### The stop switch
 
