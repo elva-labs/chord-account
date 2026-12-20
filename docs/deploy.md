@@ -57,27 +57,7 @@ To deploy, it needs only to assume the roles the CDK bootstrap creates, and to s
 }
 ```
 
-The dev stage's deploy role also applies `infra/google`, which keeps its state in the stage's bucket `chord-account-dev-tofu-state`. The role is made outside the CDK app, so the stage's policy adds this, and nothing else of that bucket:
-
-```json
-{
-  "Effect": "Allow",
-  "Action": ["s3:GetObject", "s3:PutObject"],
-  "Resource": "arn:aws:s3:::chord-account-dev-tofu-state/google/push.tfstate"
-},
-{
-  "Effect": "Allow",
-  "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-  "Resource": "arn:aws:s3:::chord-account-dev-tofu-state/google/push.tfstate.tflock"
-},
-{
-  "Effect": "Allow",
-  "Action": "s3:ListBucket",
-  "Resource": "arn:aws:s3:::chord-account-dev-tofu-state"
-}
-```
-
-The lock file is written when a plan or apply starts and deleted when it ends.
+The dev stage's deploy role also applies `infra/google`, which keeps its state in the stage's bucket `chord-account-dev-tofu-state`. The role's own policy does not name the bucket: the bucket's policy grants the role, in the same account, `s3:GetObject` and `s3:PutObject` on the state object, the same and `s3:DeleteObject` on its lock file, and `s3:ListBucket` on the bucket, which holds nothing else. The CDK app takes the role's ARN from the context value `deployRole`, which the Deploy dev workflow sets from `AWS_DEPLOY_ROLE_ARN` and which production refuses. Synthesised without it, the bucket has no such grant, and the workflow's Google job fails at `tofu init`.
 
 Bootstrapping creates IAM roles, an S3 bucket and an ECR repository, which this policy does not allow. For the one bootstrap run, attach `AdministratorAccess` to the role as well, and detach it once the run has passed.
 
@@ -175,7 +155,7 @@ The `dev` environment has no deployment branch rule. It holds these variables, w
 | Variable | Value |
 | --- | --- |
 | `AWS_ACCOUNT_ID` | The dev account's id. |
-| `AWS_DEPLOY_ROLE_ARN` | The dev account's deploy role. |
+| `AWS_DEPLOY_ROLE_ARN` | The dev account's deploy role, which the workflow assumes and passes to the CDK app as `deployRole`. |
 | `ACCOUNT_DOMAIN` | The stage's domain, such as `chord-dev.example.com`. It is also the hosted zone's name. |
 | `RELAY_ACCOUNTS`, `ALARM_EMAIL` | As for production, and optional. The relay is always on for the probe's own account on this stage. |
 | `GOOGLE_WORKLOAD_IDENTITY_PROVIDER` | The workload identity provider the Deploy dev workflow signs in to Google through, as `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`. |

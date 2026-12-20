@@ -287,17 +287,45 @@ internal static partial class Checks
                 && rule["ExpirationInDays"] is null
                 && rule["Transitions"] is null,
             "old versions of the state expire after 90 days and the current one never does");
-        // Public access and plain HTTP are held for every bucket by Buckets. What refers to this one is its own policy.
+        // Public access and plain HTTP are held for every bucket by Buckets. What refers to this one is its own policy,
+        // which holds the deny for plain HTTP and, when the app is given the deploy role, that role's access to the
+        // state object and its lock file.
         var others = main.Resources.Where(resource => resource.Key != id
             && !(Text(resource.Value!["Type"]) == "AWS::S3::BucketPolicy"
                 && Render(resource.Value["Properties"]!["Bucket"]) == Short(id)));
         Require(
             !others.Any(resource => resource.Value!.ToJsonString().Contains(Short(id), StringComparison.Ordinal)
-                || resource.Value.ToJsonString().Contains("tofu-state", StringComparison.Ordinal))
-                && main.OfType("AWS::S3::BucketPolicy").Where(policy => Render(policy.Resource["Properties"]!["Bucket"]) == Short(id))
-                    .SelectMany(policy => Statements(policy.Resource["Properties"]!))
-                    .All(statement => Text(statement["Effect"]) == "Deny"),
-            "nothing in the stack is granted access to the state bucket");
+                || resource.Value.ToJsonString().Contains("tofu-state", StringComparison.Ordinal)),
+            "nothing in the stack but the bucket's own policy refers to the state bucket");
+        var statements = main.OfType("AWS::S3::BucketPolicy")
+            .Where(policy => Render(policy.Resource["Properties"]!["Bucket"]) == Short(id))
+            .SelectMany(policy => Statements(policy.Resource["Properties"]!))
+            .ToList();
+        var denied = statements.Where(statement => Text(statement["Effect"]) == "Deny").ToList();
+        Require(
+            denied.Count == 1 && Text(denied[0]["Condition"]?["Bool"]?["aws:SecureTransport"]) == "false",
+            "the state bucket's policy denies plain HTTP and nothing else");
+        var granted = statements.Where(statement => Text(statement["Effect"]) == "Allow").ToList();
+        Require(
+            granted.All(statement => statement["NotAction"] is null && statement["NotResource"] is null
+                && statement["Condition"] is null
+                && statement["Principal"]!.ToJsonString() == $$"""{"AWS":"{{settings.DeployRole}}"}""")
+                && granted.SelectMany(statement =>
+                    from action in Many(statement["Action"])
+                    from resource in Many(statement["Resource"])
+                    select $"{Render(action)} {Render(resource)}").Order(StringComparer.Ordinal)
+                    .SequenceEqual(settings.DeployRole is null
+                        ? Array.Empty<string>()
+                        : new[]
+                        {
+                            "s3:DeleteObject TofuState/google/push.tfstate.tflock",
+                            "s3:GetObject TofuState/google/push.tfstate",
+                            "s3:GetObject TofuState/google/push.tfstate.tflock",
+                            "s3:ListBucket TofuState",
+                            "s3:PutObject TofuState/google/push.tfstate",
+                            "s3:PutObject TofuState/google/push.tfstate.tflock",
+                        }.Order(StringComparer.Ordinal)),
+            "the state bucket's policy allows the deploy role, when it is given, the state object, its lock file and the listing, and nobody else anything");
     }
 
     private static void Keys(Template main, Settings settings)

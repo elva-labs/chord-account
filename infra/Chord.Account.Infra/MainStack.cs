@@ -6,6 +6,7 @@ using Amazon.CDK.AWS.Events;
 using Amazon.CDK.AWS.Events.Targets;
 using Amazon.CDK.AwsApigatewayv2Authorizers;
 using Amazon.CDK.AwsApigatewayv2Integrations;
+using Amazon.CDK.AWS.IAM;
 using Amazon.CDK.AWS.Logs;
 using Amazon.CDK.AWS.S3;
 using Constructs;
@@ -163,10 +164,13 @@ internal sealed class MainStack : Stack
 
     /// <summary>
     /// The bucket the state of <c>infra/google</c> is kept in. It does not depend on the push proof, since removing what
-    /// Google holds needs the state, and no function or role of the service is given access to it.
+    /// Google holds needs the state. No function or role of the service is given access to it. Its policy grants the
+    /// role the Deploy dev workflow runs as, when the app is given it, what the S3 backend needs of the state object and
+    /// its lock file, and nothing else.
     /// </summary>
-    private Bucket TofuState(Settings settings) =>
-        new(this, "TofuState", new BucketProps
+    private Bucket TofuState(Settings settings)
+    {
+        var bucket = new Bucket(this, "TofuState", new BucketProps
         {
             BucketName = $"chord-account-{settings.Stage}-tofu-state",
             BlockPublicAccess = BlockPublicAccess.BLOCK_ALL,
@@ -179,6 +183,34 @@ internal sealed class MainStack : Stack
                 new LifecycleRule { NoncurrentVersionExpiration = Duration.Days(90) },
             },
         });
+        if (settings.DeployRole is { } role)
+        {
+            var principal = new IPrincipal[] { new ArnPrincipal(role) };
+            bucket.AddToResourcePolicy(new PolicyStatement(new PolicyStatementProps
+            {
+                Principals = principal,
+                Actions = new[] { "s3:GetObject", "s3:PutObject" },
+                Resources = new[] { bucket.ArnForObjects(TofuStateKey) },
+            }));
+            bucket.AddToResourcePolicy(new PolicyStatement(new PolicyStatementProps
+            {
+                Principals = principal,
+                Actions = new[] { "s3:GetObject", "s3:PutObject", "s3:DeleteObject" },
+                Resources = new[] { bucket.ArnForObjects(TofuStateKey + ".tflock") },
+            }));
+            bucket.AddToResourcePolicy(new PolicyStatement(new PolicyStatementProps
+            {
+                Principals = principal,
+                Actions = new[] { "s3:ListBucket" },
+                Resources = new[] { bucket.BucketArn },
+            }));
+        }
+
+        return bucket;
+    }
+
+    /// <summary>The key of the state in the OpenTofu state bucket, as <c>backend-dev.hcl</c> names it.</summary>
+    private const string TofuStateKey = "google/push.tfstate";
 
     private ServiceFunction Issuer(Settings settings, Storage storage, string issuerUrl, string originSecret)
     {
