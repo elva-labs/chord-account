@@ -44,6 +44,9 @@ internal static partial class Checks
         ("logs:CreateLogStream logs:PutLogEvents", "RelayAuthorizerLogs"),
         ("dynamodb:GetItem", "StorageAccountTableV2"));
 
+    private static readonly string[] PushProofGrants = Grants(
+        ("logs:CreateLogStream logs:PutLogEvents", "PushProofSenderLogs"));
+
     private static readonly string[] SweeperGrants = Grants(
         ("logs:CreateLogStream logs:PutLogEvents", "SweeperLogs"),
         ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:ConditionCheckItem dynamodb:DeleteItem "
@@ -80,6 +83,31 @@ internal static partial class Checks
         Distribution(main);
         Records(main, settings);
         RelayParts(main, settings);
+        Push(main, settings);
+    }
+
+    private static void Push(Template main, Settings settings)
+    {
+        var there = main.Resources.Any(resource => Short(resource.Key).StartsWith("PushProof", StringComparison.Ordinal));
+        Require(there == settings.PushProof && !(there && settings.IsProduction),
+            "the push proof is there only where it is asked for, and never in production");
+        if (!there)
+        {
+            return;
+        }
+
+        var role = main.Named("PushProofSenderRole")["Properties"]!;
+        var trust = role["AssumeRolePolicyDocument"]!["Statement"]!.AsArray().Single()!;
+        Require(
+            Text(role["RoleName"]) == $"chord-account-push-sender-{settings.Stage}"
+                && trust["Principal"]!.ToJsonString() == """{"Service":"lambda.amazonaws.com"}""",
+            "the push sender's role has the name Google trusts, and is for Lambda alone");
+        Require(
+            !main.OfType("AWS::Lambda::Url").Any()
+                && !main.OfType("AWS::Lambda::EventSourceMapping").Any()
+                && !main.OfType("AWS::Lambda::Permission").Any(permission =>
+                    Render(permission.Resource["Properties"]!["FunctionName"]) == "PushProofSenderFunction"),
+            "nothing is let invoke the push proof");
     }
 
     private static void Edge(Template edge, Settings settings)
@@ -252,8 +280,13 @@ internal static partial class Checks
             ("Issuer", IssuerGrants, 29, 20), ("Api", ApiGrants, 29, 50), ("Sweeper", SweeperGrants, 300, 1),
             ("RelayAuthorizer", AuthorizerGrants, 5, 10), ("DeviceCodePrune", DeviceCodePruneGrants, 60, null),
         };
+        if (settings.PushProof)
+        {
+            expected = expected.Append(("PushProofSender", PushProofGrants, 30, null)).ToArray();
+        }
+
         Require(main.Resources.Count(resource => Short(resource.Key).EndsWith("Function", StringComparison.Ordinal)
-            && Text(resource.Value!["Type"]) == "AWS::Lambda::Function") == expected.Length, "there are five functions");
+            && Text(resource.Value!["Type"]) == "AWS::Lambda::Function") == expected.Length, $"there are {expected.Length} functions");
         foreach (var (name, grants, timeout, reserved) in expected)
         {
             var function = main.Named($"{name}Function")["Properties"]!;

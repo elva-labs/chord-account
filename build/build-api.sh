@@ -5,6 +5,6 @@
 set -euo pipefail
 
 target=aarch64-unknown-linux-musl
-cargo build --release --locked --package chord-account-api --target "$target"
+cargo build --release --locked --package chord-account-api --bin bootstrap --target "$target"
 mkdir -p out/api
 cp "target/$target/release/bootstrap" out/api/bootstrap

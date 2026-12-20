@@ -24,6 +24,7 @@ internal sealed class ServiceFunction : Construct
         Role = new Role(this, "Role", new RoleProps
         {
             AssumedBy = new ServicePrincipal("lambda.amazonaws.com"),
+            RoleName = props.RoleName,
         });
         logs.GrantWrite(Role);
 
@@ -64,4 +65,5 @@ internal sealed record ServiceFunctionProps(
     int MemorySize,
     Duration Timeout,
     int? ReservedConcurrency,
-    Dictionary<string, string> Environment);
+    Dictionary<string, string> Environment,
+    string? RoleName = null);

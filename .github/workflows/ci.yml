@@ -91,8 +91,8 @@ jobs:
       # Synthesis packages the functions from out/, which the Deploy workflow builds. Empty stand-ins are enough here.
       - name: Stand in for the built functions
         run: |
-          mkdir -p ../out/api ../out/issuer
-          touch ../out/api/bootstrap ../out/issuer/bootstrap
+          mkdir -p ../out/api ../out/issuer ../out/push-proof
+          touch ../out/api/bootstrap ../out/issuer/bootstrap ../out/push-proof/bootstrap
       - name: Synthesise without an account
         run: |
           for reserve in false true; do
@@ -124,14 +124,18 @@ jobs:
               -c reserveConcurrency=$reserve
           done
           ! grep -rq DUMMY cdk.out || exit 1
-          # The dev stage, as the Deploy dev workflow synthesises it.
-          npx cdk synth --ci -c stage=dev -c domain=chord-dev.example.com -c githubClientId=Iv1.example \
-            -c relayProbe=true
-          ! grep -rq DUMMY cdk.out || exit 1
-          # Production refuses the relay probe's role.
-          if refused=$(npx cdk synth --ci -c domain=account.example.com -c hostedZone=example.com \
-            -c githubClientId=Iv1.example -c relayProbe=true 2>&1); then
-            echo "::error::Production synthesised with the relay probe's role."
-            exit 1
-          fi
-          grep -q "The relay probe is for a stage other than production" <<<"$refused"
+          # The dev stage, as the Deploy dev workflow synthesises it, without the push proof and with it.
+          for proof in false true; do
+            npx cdk synth --ci -c stage=dev -c domain=chord-dev.example.com -c githubClientId=Iv1.example \
+              -c relayProbe=true -c pushProof=$proof
+            ! grep -rq DUMMY cdk.out || exit 1
+          done
+          # Production refuses the relay probe's role and the push proof.
+          for only in "relayProbe:The relay probe" "pushProof:The push proof"; do
+            if refused=$(npx cdk synth --ci -c domain=account.example.com -c hostedZone=example.com \
+              -c githubClientId=Iv1.example -c "${only%%:*}=true" 2>&1); then
+              echo "::error::Production synthesised with ${only%%:*}."
+              exit 1
+            fi
+            grep -q "${only#*:} is for a stage other than production" <<<"$refused"
+          done

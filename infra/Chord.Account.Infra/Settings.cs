@@ -29,7 +29,8 @@ internal sealed partial record Settings(
     int RelayBudget,
     string? AlarmEmail,
     string GitHubSubject,
-    bool RelayProbe)
+    bool RelayProbe,
+    bool PushProof)
 {
     public const string EdgeRegion = "us-east-1";
     public const string MainRegion = "eu-north-1";
@@ -60,6 +61,12 @@ internal sealed partial record Settings(
         if (relayProbe && stage == Production)
         {
             throw new InvalidOperationException("The relay probe is for a stage other than production.");
+        }
+
+        var pushProof = Flag(app, "pushProof");
+        if (pushProof && stage == Production)
+        {
+            throw new InvalidOperationException("The push proof is for a stage other than production.");
         }
 
         var relayAccounts = Context(app, "relayAccounts")?.Trim() ?? "";
@@ -98,7 +105,8 @@ internal sealed partial record Settings(
             relayBudget,
             Context(app, "alarmEmail"),
             gitHubSubject,
-            relayProbe);
+            relayProbe,
+            pushProof);
     }
 
     /// <summary>
