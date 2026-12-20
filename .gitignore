@@ -6,3 +6,5 @@ cdk.out/
 .DS_Store
 .claude/
 out/
+.terraform/
+*.tfplan
