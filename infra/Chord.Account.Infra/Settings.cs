@@ -15,6 +15,8 @@ namespace Chord.Account.Infra;
 /// when the <c>reserveConcurrency</c> context value is <c>true</c>. The relay is on only for the accounts the
 /// <c>relayAccounts</c> context value lists, and for none when it is not given. The <c>deployRole</c> context value
 /// is the ARN of the role the Deploy dev workflow runs as, which the OpenTofu state bucket's policy grants its access.
+/// Notifications are on only for the accounts the <c>notificationAccounts</c> context value lists, and for none when it
+/// is not given; <see cref="Checks"/> refuses a list on a stage that may not turn them on.
 /// </remarks>
 internal sealed partial record Settings(
     string Stage,
@@ -32,7 +34,9 @@ internal sealed partial record Settings(
     string GitHubSubject,
     bool RelayProbe,
     bool PushProof,
-    string? DeployRole)
+    string? DeployRole,
+    string NotificationAccounts,
+    Firebase? Firebase)
 {
     public const string EdgeRegion = "us-east-1";
     public const string MainRegion = "eu-north-1";
@@ -71,6 +75,12 @@ internal sealed partial record Settings(
             throw new InvalidOperationException("The push proof is for a stage other than production.");
         }
 
+        var firebase = Firebase.Of(stage);
+        if (pushProof && firebase is null)
+        {
+            throw new InvalidOperationException($"The push proof needs a Firebase project, which the stage '{stage}' has not.");
+        }
+
         var deployRole = Context(app, "deployRole");
         if (deployRole is not null && !RoleArn().IsMatch(deployRole))
         {
@@ -82,13 +92,10 @@ internal sealed partial record Settings(
             throw new InvalidOperationException("The deploy role's access to the OpenTofu state is for a stage other than production.");
         }
 
-        var relayAccounts = Context(app, "relayAccounts")?.Trim() ?? "";
-        var listed = relayAccounts.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-        if (relayAccounts != "*" && !listed.All(AccountId().IsMatch))
-        {
-            throw new InvalidOperationException(
-                $"The relayAccounts context value is * or account ids separated by commas, not '{relayAccounts}'.");
-        }
+        var relayAccounts = Accounts(app, "relayAccounts");
+        var listed = relayAccounts.Split(',', StringSplitOptions.RemoveEmptyEntries);
+
+        var notificationAccounts = Accounts(app, "notificationAccounts");
 
         if (relayProbe && relayAccounts != "*")
         {
@@ -120,7 +127,23 @@ internal sealed partial record Settings(
             gitHubSubject,
             relayProbe,
             pushProof,
-            deployRole);
+            deployRole,
+            notificationAccounts,
+            firebase);
+    }
+
+    /// <summary>A list of accounts: <c>*</c>, or account ids separated by commas, written without spaces; empty for none.</summary>
+    private static string Accounts(App app, string name)
+    {
+        var value = Context(app, name)?.Trim() ?? "";
+        var listed = value.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (value != "*" && !listed.All(AccountId().IsMatch))
+        {
+            throw new InvalidOperationException(
+                $"The {name} context value is * or account ids separated by commas, not '{value}'.");
+        }
+
+        return value == "*" ? "*" : string.Join(',', listed);
     }
 
     /// <summary>
@@ -133,6 +156,9 @@ internal sealed partial record Settings(
     public const string RelayProbeOffAccount = "cHJvYmUtcmVsYXktb2ZmIQ";
 
     public string RelayDomain => $"relay.{Domain}";
+
+    /// <summary>The role the notification sender runs as, which the stage's Firebase project trusts by this name.</summary>
+    public string SenderRoleName => Staged("chord-account-push-sender");
 
     /// <summary>The custom authorizer's name and the domain configuration's, which IoT keys by name.</summary>
     public string RelayName => Staged("chord-relay");

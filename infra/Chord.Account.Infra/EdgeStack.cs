@@ -6,8 +6,8 @@ using Constructs;
 namespace Chord.Account.Infra;
 
 /// <summary>
-/// The certificate and the web ACL, which CloudFront takes from us-east-1 only, and the relay's budget, which AWS
-/// Budgets keeps there.
+/// The certificate and the web ACL, which CloudFront takes from us-east-1 only, and the budgets of the relay and of
+/// notifications, which AWS Budgets keeps there.
 /// </summary>
 internal sealed class EdgeStack : Stack
 {
@@ -39,6 +39,7 @@ internal sealed class EdgeStack : Stack
         WebAclArn = acl.AttrArn;
 
         Relay.Budget(this, settings);
+        Notifications.Budget(this, settings);
     }
 
     /// <summary>

@@ -156,3 +156,10 @@ jobs:
             fi
             grep -q "${only#*:} is for a stage other than production" <<<"$refused"
           done
+          # A stage without a Firebase project refuses to turn notifications on.
+          if refused=$(npx cdk synth --ci -c domain=account.example.com -c hostedZone=example.com \
+            -c githubClientId=Iv1.example -c "notificationAccounts=*" 2>&1); then
+            echo "::error::Production synthesised with notifications on."
+            exit 1
+          fi
+          grep -q "notifications are turned on only on a stage with a Firebase project" <<<"$refused"

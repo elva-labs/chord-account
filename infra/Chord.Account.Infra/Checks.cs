@@ -61,7 +61,24 @@ internal static partial class Checks
     private static readonly string[] InboxWorkerGrants = Grants(
         ("logs:CreateLogStream logs:PutLogEvents", "InboxWorkerLogs"),
         ("dynamodb:BatchGetItem dynamodb:DeleteItem", "StorageNotificationsTable"),
-        ("dynamodb:Query", "StorageNotificationsTable/index/due"));
+        ("dynamodb:Query", "StorageNotificationsTable/index/due"),
+        ("dynamodb:Query", "StorageAccountTableV2"));
+
+    /// <summary>What a function that hands messages to the queue is given on a stage with a sender.</summary>
+    private static readonly string[] QueueingGrants = Grants(("sqs:SendMessage", "NotificationsQueue"));
+
+    /// <summary>The sender's grants. Its role is shared with the push proof's function, which adds its own log.</summary>
+    private static readonly string[] SenderGrants = Grants(
+        ("logs:CreateLogStream logs:PutLogEvents", "NotificationsSenderLogs"),
+        ("dynamodb:BatchGetItem dynamodb:UpdateItem", "StorageAccountTableV2"),
+        ("dynamodb:BatchGetItem", "StorageNotificationsTable"),
+        ("sqs:ChangeMessageVisibility sqs:DeleteMessage sqs:GetQueueAttributes sqs:GetQueueUrl sqs:ReceiveMessage",
+            "NotificationsQueue"));
+
+    /// <summary>The bold name the privacy page gives Google among the recipients, as the gate looks for it.</summary>
+    private const string PrivacyNamesGoogle = "<strong>Google</strong>";
+
+    private const string PrivacyPage = "../pages/privacy.html";
 
     public static void Run(CloudAssembly assembly, Settings settings)
     {
@@ -91,11 +108,104 @@ internal static partial class Checks
         Records(main, settings);
         RelayParts(main, settings);
         Push(main, settings);
+        Notifications(main, settings);
+    }
+
+    /// <summary>
+    /// Notifications are on for an account only on a stage with a sender, and only once the privacy page the stage
+    /// serves names Google among its recipients. The queues, the sender and the inbox worker are as the design gives
+    /// them, and share the notifications' cost tag with their table.
+    /// </summary>
+    private static void Notifications(Template main, Settings settings)
+    {
+        if (settings.NotificationAccounts.Length > 0)
+        {
+            Require(settings.Firebase is not null,
+                $"notifications are turned on only on a stage with a Firebase project, which '{settings.Stage}' has not");
+            Require(File.Exists(PrivacyPage) && File.ReadAllText(PrivacyPage).Contains(PrivacyNamesGoogle, StringComparison.Ordinal),
+                $"notifications are turned on only once the privacy page names {PrivacyNamesGoogle} as a recipient");
+        }
+
+        var queues = main.OfType("AWS::SQS::Queue").ToList();
+        var mappings = main.OfType("AWS::Lambda::EventSourceMapping").Select(mapping => mapping.Resource["Properties"]!).ToList();
+        if (settings.Firebase is null)
+        {
+            Require(queues.Count == 0 && mappings.Count == 0
+                    && !main.Resources.Any(resource => Short(resource.Key).StartsWith("NotificationsSender", StringComparison.Ordinal)),
+                "a stage without a Firebase project has no queue and no sender");
+        }
+        else
+        {
+            Require(queues.Count == 2, "there are two queues, the notifications' and its dead-letter queue");
+            var queue = main.Named("NotificationsQueue")["Properties"]!;
+            var deadLetters = main.Named("NotificationsDeadLetters")["Properties"]!;
+            Require(
+                queue["SqsManagedSseEnabled"]?.GetValue<bool>() == true
+                    && deadLetters["SqsManagedSseEnabled"]?.GetValue<bool>() == true
+                    && queue["KmsMasterKeyId"] is null && deadLetters["KmsMasterKeyId"] is null,
+                "both queues are encrypted with SQS's own keys");
+            Require(
+                Render(queue["RedrivePolicy"]!["deadLetterTargetArn"]) == "NotificationsDeadLetters"
+                    && queue["RedrivePolicy"]!["maxReceiveCount"]!.GetValue<int>() == Infra.Notifications.Tries
+                    && deadLetters["MessageRetentionPeriod"]!.GetValue<int>() == 86_400
+                    && queue["MessageRetentionPeriod"]!.GetValue<int>() == 900,
+                "a message is tried five times and then kept a day in the dead-letter queue");
+            var mapping = mappings.Single();
+            Require(
+                Render(mapping["FunctionName"]) == "NotificationsSenderFunction"
+                    && Render(mapping["EventSourceArn"]) == "NotificationsQueue"
+                    && mapping["BatchSize"]!.GetValue<int>() == 1
+                    && mapping["ScalingConfig"]!["MaximumConcurrency"]!.GetValue<int>() == 5
+                    && mapping["FunctionResponseTypes"]!.ToJsonString() == """["ReportBatchItemFailures"]""",
+                "the sender takes the queue's messages one at a time, five at most at once for the service");
+
+            var variables = main.Named("NotificationsSenderFunction")["Properties"]!["Environment"]!["Variables"]!.AsObject();
+            var firebase = settings.Firebase;
+            Require(
+                variables.Select(variable => variable.Key).Order(StringComparer.Ordinal).SequenceEqual(new[]
+                {
+                    "CHORD_ACCOUNT_TABLE", "CHORD_NOTIFICATIONS_ENVIRONMENT", "CHORD_NOTIFICATIONS_QUEUE",
+                    "CHORD_NOTIFICATIONS_TABLE", "CHORD_PUSH_AUDIENCE", "CHORD_PUSH_PROJECT",
+                    "CHORD_PUSH_SERVICE_ACCOUNT", "RUST_LOG",
+                })
+                    && Text(variables["CHORD_PUSH_PROJECT"]) == firebase.Project
+                    && Text(variables["CHORD_PUSH_AUDIENCE"]) == firebase.Audience
+                    && Text(variables["CHORD_PUSH_SERVICE_ACCOUNT"]) == firebase.ServiceAccount
+                    && Text(variables["CHORD_NOTIFICATIONS_ENVIRONMENT"]) == firebase.Environment
+                    && Render(variables["CHORD_NOTIFICATIONS_QUEUE"]) == "NotificationsQueue"
+                    && main.Named("NotificationsSenderFunction")["Properties"]!["Code"]!.ToJsonString()
+                        == main.Named("ApiFunction")["Properties"]!["Code"]!.ToJsonString(),
+                "the sender is the API's program, given its tables, its queue and the stage's Firebase project");
+            var role = main.Named("PushProofSenderRole")["Properties"]!;
+            var trust = role["AssumeRolePolicyDocument"]!["Statement"]!.AsArray().Single()!;
+            Require(
+                Text(role["RoleName"]) == settings.SenderRoleName
+                    && trust["Principal"]!.ToJsonString() == """{"Service":"lambda.amazonaws.com"}"""
+                    && Render(main.Named("NotificationsSenderFunction")["Properties"]!["Role"]) == "PushProofSenderRole",
+                "the sender runs as the role with the name Google trusts, which is for Lambda alone");
+        }
+
+        var tagged = main.Resources
+            .Where(resource => resource.Value!["Properties"]?["Tags"] is JsonArray tags
+                && tags.Any(tag => Text(tag!["Key"]) == Infra.Notifications.CostTagKey
+                    && Text(tag["Value"]) == Infra.Notifications.CostTagValue))
+            .Where(resource => Text(resource.Value!["Type"]) is not ("AWS::IAM::Role" or "AWS::Lambda::EventSourceMapping"))
+            .Select(resource => Short(resource.Key))
+            .Order(StringComparer.Ordinal);
+        var expected = new[] { "StorageNotificationsTable", "InboxWorkerFunction", "InboxWorkerLogs" }
+            .Concat(settings.Firebase is null
+                ? Array.Empty<string>()
+                : new[] { "NotificationsQueue", "NotificationsDeadLetters", "NotificationsSenderFunction", "NotificationsSenderLogs" })
+            .Order(StringComparer.Ordinal);
+        Require(tagged.SequenceEqual(expected),
+            $"the notifications' table, queues and functions carry its cost tag, and has: {string.Join(", ", tagged)}");
     }
 
     private static void Push(Template main, Settings settings)
     {
-        var there = main.Resources.Any(resource => Short(resource.Key).StartsWith("PushProof", StringComparison.Ordinal));
+        // The sender's role keeps the logical id it had as the proof's own role, so it is not one of the proof's parts.
+        var there = main.Resources.Any(resource => Short(resource.Key).StartsWith("PushProof", StringComparison.Ordinal)
+            && Short(resource.Key) != "PushProofSenderRole");
         Require(there == settings.PushProof && !(there && settings.IsProduction),
             "the push proof is there only where it is asked for, and never in production");
         if (!there)
@@ -103,12 +213,9 @@ internal static partial class Checks
             return;
         }
 
-        var role = main.Named("PushProofSenderRole")["Properties"]!;
-        var trust = role["AssumeRolePolicyDocument"]!["Statement"]!.AsArray().Single()!;
         Require(
-            Text(role["RoleName"]) == $"chord-account-push-sender-{settings.Stage}"
-                && trust["Principal"]!.ToJsonString() == """{"Service":"lambda.amazonaws.com"}""",
-            "the push sender's role has the name Google trusts, and is for Lambda alone");
+            Render(main.Named("PushProofSenderFunction")["Properties"]!["Role"]) == "PushProofSenderRole",
+            "the push proof runs as the sender's role, which Google trusts by its name");
         Require(
             Text(main.Named("PushProofSenderFunction")["Properties"]!["FunctionName"]) == $"chord-account-push-proof-sender-{settings.Stage}",
             "the push proof's function has the fixed name the Push proof workflow invokes");
@@ -127,7 +234,8 @@ internal static partial class Checks
             "the push proof is given the dev stage's Firebase project, provider and service account, and nothing else");
         Require(
             !main.OfType("AWS::Lambda::Url").Any()
-                && !main.OfType("AWS::Lambda::EventSourceMapping").Any()
+                && main.OfType("AWS::Lambda::EventSourceMapping").All(mapping =>
+                    Render(mapping.Resource["Properties"]!["FunctionName"]) == "NotificationsSenderFunction")
                 && main.OfType("AWS::Lambda::Permission").All(permission =>
                     IsFunctionOtherThan(main, "PushProofSenderFunction", permission.Resource["Properties"]!["FunctionName"])),
             "no resource-based permission lets anything invoke the push proof, and every permission refers to the function it is for");
@@ -183,19 +291,29 @@ internal static partial class Checks
         Require(!edge.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");
         Require(edge.OfType("AWS::CertificateManager::Certificate").Count() == 1, "there is one certificate");
 
-        var budget = edge.Single("AWS::Budgets::Budget");
-        var notifications = budget["NotificationsWithSubscribers"]!.AsArray()
-            .Select(notification => $"{Text(notification!["Notification"]!["NotificationType"])} "
-                + $"{Text(notification["Notification"]!["Threshold"])} "
-                + Render(notification["Subscribers"]!.AsArray().Single()!["Address"]))
-            .Order();
-        Require(
-            Text(budget["Budget"]!["BudgetType"]) == "COST"
-                && Text(budget["Budget"]!["TimeUnit"]) == "MONTHLY"
-                && Text(budget["Budget"]!["BudgetLimit"]!["Amount"]) == settings.RelayBudget.ToString(System.Globalization.CultureInfo.InvariantCulture)
-                && budget["Budget"]!["CostFilters"]!.ToJsonString() == """{"Service":["AWS IoT"]}"""
-                && notifications.SequenceEqual(new[] { "ACTUAL 80 BudgetTopic", "FORECASTED 100 BudgetTopic" }),
-            $"the budget of ${settings.RelayBudget} a month for IoT notifies at 80% spent and at all of it forecast");
+        Require(edge.OfType("AWS::Budgets::Budget").Count() == 2, "there are two budgets, the relay's and the notifications'");
+        void Budget(string name, string amount, string filters, string topic, string what)
+        {
+            var budget = edge.Named(name)["Properties"]!;
+            var notifications = budget["NotificationsWithSubscribers"]!.AsArray()
+                .Select(notification => $"{Text(notification!["Notification"]!["NotificationType"])} "
+                    + $"{Text(notification["Notification"]!["Threshold"])} "
+                    + Render(notification["Subscribers"]!.AsArray().Single()!["Address"]))
+                .Order();
+            Require(
+                Text(budget["Budget"]!["BudgetType"]) == "COST"
+                    && Text(budget["Budget"]!["TimeUnit"]) == "MONTHLY"
+                    && Text(budget["Budget"]!["BudgetLimit"]!["Amount"]) == amount
+                    && budget["Budget"]!["CostFilters"]!.ToJsonString() == filters
+                    && notifications.SequenceEqual(new[] { $"ACTUAL 80 {topic}", $"FORECASTED 100 {topic}" }),
+                $"the budget of ${amount} a month for {what} notifies at 80% spent and at all of it forecast");
+        }
+
+        Budget("RelayBudget", settings.RelayBudget.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            """{"Service":["AWS IoT"]}""", "BudgetTopic", "IoT");
+        Budget("NotificationBudget", "50",
+            $$"""{"TagKeyValue":["user:{{Infra.Notifications.CostTagKey}}${{Infra.Notifications.CostTagValue}}"]}""",
+            "NotificationBudgetTopic", "what the notifications' cost tag covers");
     }
 
     private static void Tables(Template main)
@@ -395,20 +513,31 @@ internal static partial class Checks
 
     private static void Functions(Template main, Settings settings)
     {
-        var expected = new (string, string[], int, int?)[]
+        var sender = settings.Firebase is not null;
+        var queueing = sender ? QueueingGrants : Array.Empty<string>();
+        // The sender's role, which the push proof shares, holds what both are given.
+        var senderGrants = SenderGrants.Concat(settings.PushProof ? PushProofGrants : Array.Empty<string>()).ToArray();
+        var expected = new (string Name, string[] Grants, int Timeout, int? Reserved, string Role)[]
         {
-            ("Issuer", IssuerGrants, 29, 20), ("Api", ApiGrants, 29, 50), ("Sweeper", SweeperGrants, 300, 1),
-            ("RelayAuthorizer", AuthorizerGrants, 5, 10), ("DeviceCodePrune", DeviceCodePruneGrants, 60, null),
-            ("InboxWorker", InboxWorkerGrants, 60, null),
+            ("Issuer", IssuerGrants, 29, 20, "IssuerRole"), ("Api", ApiGrants.Concat(queueing).ToArray(), 29, 50, "ApiRole"),
+            ("Sweeper", SweeperGrants, 300, 1, "SweeperRole"),
+            ("RelayAuthorizer", AuthorizerGrants, 5, 10, "RelayAuthorizerRole"),
+            ("DeviceCodePrune", DeviceCodePruneGrants, 60, null, "DeviceCodePruneRole"),
+            ("InboxWorker", InboxWorkerGrants.Concat(queueing).ToArray(), 60, null, "InboxWorkerRole"),
         };
+        if (sender)
+        {
+            expected = expected.Append(("NotificationsSender", senderGrants, 30, null, "PushProofSenderRole")).ToArray();
+        }
+
         if (settings.PushProof)
         {
-            expected = expected.Append(("PushProofSender", PushProofGrants, 30, null)).ToArray();
+            expected = expected.Append(("PushProofSender", senderGrants, 30, null, "PushProofSenderRole")).ToArray();
         }
 
         Require(main.Resources.Count(resource => Short(resource.Key).EndsWith("Function", StringComparison.Ordinal)
             && Text(resource.Value!["Type"]) == "AWS::Lambda::Function") == expected.Length, $"there are {expected.Length} functions");
-        foreach (var (name, grants, timeout, reserved) in expected)
+        foreach (var (name, grants, timeout, reserved, roleName) in expected)
         {
             var function = main.Named($"{name}Function")["Properties"]!;
             Require(
@@ -419,12 +548,13 @@ internal static partial class Checks
                     + (settings.ReserveConcurrency && reserved is not null ? $"with {reserved} reserved" : "with no reserved concurrency"));
             Require(function["Timeout"]!.GetValue<int>() == timeout, $"{name} times out after {timeout} seconds");
 
-            var role = main.Named($"{name}Role")["Properties"]!;
-            Require(role["ManagedPolicyArns"] is null && role["Policies"] is null,
-                $"{name}'s role has only its default policy");
+            var role = main.Named(roleName)["Properties"]!;
+            Require(role["ManagedPolicyArns"] is null && role["Policies"] is null
+                    && Render(function["Role"]) == roleName,
+                $"{name} runs as {roleName}, which has only its default policy");
             var statements = main.OfType("AWS::IAM::Policy")
                 .Where(policy => policy.Resource["Properties"]!["Roles"]!.AsArray()
-                    .Any(attached => Render(attached) == $"{name}Role"))
+                    .Any(attached => Render(attached) == roleName))
                 .SelectMany(policy => Statements(policy.Resource["Properties"]!))
                 .ToList();
             Require(statements.All(statement =>
@@ -482,6 +612,23 @@ internal static partial class Checks
             {
                 Require(Condition("dynamodb:DeleteItem", "StorageNotificationsTable") == AccountPartitions,
                     "the inbox worker deletes only in the accounts' partitions of the notifications table");
+                Require(Condition("dynamodb:Query", "StorageAccountTableV2") == AccountAttributes("'pk','sk','push'"),
+                    "the inbox worker reads only the keys of the account partitions, and whether an item holds a registration");
+            }
+            else if (name == "NotificationsSender")
+            {
+                Require(
+                    Condition("dynamodb:BatchGetItem", "StorageAccountTableV2")
+                        == AccountAttributes("'pk','sk','generation','push','ttl'")
+                        && Condition("dynamodb:UpdateItem", "StorageAccountTableV2") == AccountAttributes("'pk','sk','push'"),
+                    "the sender reads only what it checks of the account partitions, and writes only a registration");
+                Require(
+                    Condition("dynamodb:BatchGetItem", "StorageNotificationsTable")
+                        == Quoted("{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['ACCOUNT#*','SENDER']},"
+                            + "'ForAllValues:StringEquals':{'dynamodb:Attributes':"
+                            + "['pk','sk','stopped','host','state','created','expires','gen']},"
+                            + "'Null':{'dynamodb:LeadingKeys':'false','dynamodb:Attributes':'false'}}"),
+                    "the sender reads the stop switch and an event without its envelope");
             }
             else if (name == "Sweeper")
             {
@@ -505,16 +652,18 @@ internal static partial class Checks
             main.Named($"{name}Function")["Properties"]!["Environment"]!.ToJsonString();
         Require(Environment("Api") == Environment("Sweeper"), "the sweep is given what the API is given");
 
-        // No stage has a sender, and the service says that notifications are off until it has one.
-        Require(
-            !Environment("Api").Contains("CHORD_NOTIFICATIONS_ACCOUNTS", StringComparison.Ordinal)
-                && !Environment("Api").Contains("CHORD_NOTIFICATIONS_ENVIRONMENT", StringComparison.Ordinal),
-            "notifications are on for no account");
-
         // The authorizer applies the relay's settings as GET /v1/relay does.
         JsonObject Variables(string name) =>
             main.Named($"{name}Function")["Properties"]!["Environment"]!["Variables"]!.AsObject();
         var api = Variables("Api");
+
+        // The API takes registrations for the stage's Firebase project, queues for its sender, and turns
+        // notifications on for the listed accounts alone.
+        Require(
+            api["CHORD_NOTIFICATIONS_ACCOUNTS"]?.ToString() == (settings.NotificationAccounts.Length > 0 ? settings.NotificationAccounts : null)
+                && api["CHORD_NOTIFICATIONS_ENVIRONMENT"]?.ToString() == settings.Firebase?.Environment
+                && (sender ? Render(api["CHORD_NOTIFICATIONS_QUEUE"]) == "NotificationsQueue" : api["CHORD_NOTIFICATIONS_QUEUE"] is null),
+            "the API is given the notifications' accounts, the stage's Firebase project and its queue, where there are");
         var authorizer = Variables("RelayAuthorizer");
         var relayAccounts = settings.RelayAccounts.Length > 0 ? settings.RelayAccounts : null;
         Require(Text(api["CHORD_RELAY_HOST"]) == settings.RelayDomain
@@ -567,17 +716,18 @@ internal static partial class Checks
             inbox.Select(variable => variable.Key).Order().SequenceEqual(new[]
             {
                 "CHORD_ACCOUNT_TABLE", "CHORD_NOTIFICATIONS_TABLE", "RUST_LOG",
-            })
+            }.Concat(sender ? new[] { "CHORD_NOTIFICATIONS_QUEUE" } : Array.Empty<string>()).Order())
+                && (!sender || Render(inbox["CHORD_NOTIFICATIONS_QUEUE"]) == "NotificationsQueue")
                 && Render(api["CHORD_NOTIFICATIONS_TABLE"]) == "StorageNotificationsTable"
                 && Render(inbox["CHORD_NOTIFICATIONS_TABLE"]) == "StorageNotificationsTable"
                 && main.Named("InboxWorkerFunction")["Properties"]!["Code"]!.ToJsonString()
                     == main.Named("ApiFunction")["Properties"]!["Code"]!.ToJsonString(),
-            "the inbox worker is the API's program, given its tables and nothing else");
+            "the inbox worker is the API's program, given its tables and its queue and nothing else");
         var behind = main.Named("InboxBehind")["Properties"]!;
         Require(
             Render(behind["LogGroupName"]) == "InboxWorkerLogs"
-                && Text(behind["FilterPattern"]) == "?\"chord_inbox_long_due\" ?\"chord_inbox_unreadable\"",
-            "the inbox worker's log is watched for items long due and for an index it cannot read");
+                && Text(behind["FilterPattern"]) == "?\"chord_inbox_long_due\" ?\"chord_inbox_unreadable\" ?\"chord_inbox_failed\"",
+            "the inbox worker's log is watched for items long due, for an index it cannot read and for messages it could not queue");
 
         var served = main.OfType("AWS::ApiGatewayV2::Integration")
             .Select(integration => Render(integration.Resource["Properties"]!["IntegrationUri"]));
@@ -778,8 +928,15 @@ internal static partial class Checks
                 $"{Infra.Relay.PublishQuota * 30} GreaterThanThreshold RelayAlarms",
                 "1000 GreaterThanThreshold IssuerAlarms",
                 "0 GreaterThanThreshold NotificationAlarms",
-            }.Order()),
-            "three alarms, at half of each quota, one on codes the issuer does not know and one on the inbox worker, notify the operators");
+                "0 GreaterThanThreshold NotificationAlarms",
+                "1 LessThanThreshold NotificationAlarms",
+            }.Concat(settings.Firebase is null ? Array.Empty<string>() : new[]
+            {
+                "0 GreaterThanThreshold NotificationAlarms",
+                "0 GreaterThanThreshold NotificationAlarms",
+            }).Order()),
+            "three alarms at half of each quota, one on codes the issuer does not know, three on the inbox worker, "
+                + "and where there is a sender one on its failures and one on the dead-letter queue, notify the operators");
 
         // The roles GitHub's workflows assume: the block's always, the probe's only where it is asked for.
         var subject = $"{settings.GitHubSubject}:environment:{settings.GitHubEnvironment}";
@@ -822,6 +979,13 @@ internal static partial class Checks
             $"dynamodb:UpdateItem StorageAccountTableV2 {Attributes("'pk','sk','relay_blocked'")}",
             $"dynamodb:Query StorageAccountTableV2 {Attributes("'pk','sk'")}",
             $"iot:DeleteConnection {IotClients}",
+        });
+
+        GitHubRole("NotificationsStopRole", settings.Staged("chord-account-push-stop"), new[]
+        {
+            $"cloudformation:DescribeStacks {stack}",
+            $"dynamodb:DeleteItem StorageNotificationsTable {StopSwitch}",
+            $"dynamodb:PutItem StorageNotificationsTable {StopSwitch}",
         });
 
         var probe = main.Resources.Any(resource => Short(resource.Key) == "RelayProbeRole");
@@ -871,6 +1035,17 @@ internal static partial class Checks
     /// <summary>The condition that a request names keys of the accounts' partitions and no others.</summary>
     private const string AccountPartitions =
         """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*"]},"Null":{"dynamodb:LeadingKeys":"false"}}""";
+
+    /// <summary>The condition that a request names only the stop switch's partition, and only the switch's attributes.</summary>
+    private static readonly string StopSwitch = Quoted(
+        "{'ForAllValues:StringEquals':{'dynamodb:LeadingKeys':['SENDER'],'dynamodb:Attributes':['pk','sk','stopped']},"
+        + "'Null':{'dynamodb:LeadingKeys':'false'}}");
+
+    /// <summary>The condition that a request names keys of the accounts' partitions and only the attributes given.</summary>
+    private static string AccountAttributes(string attributes) => Quoted(
+        "{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['ACCOUNT#*']},"
+        + $"'ForAllValues:StringEquals':{{'dynamodb:Attributes':[{attributes}]}},"
+        + "'Null':{'dynamodb:LeadingKeys':'false','dynamodb:Attributes':'false'}}");
 
     /// <summary>JSON written with single quotes, as the template writes it with double ones.</summary>
     private static string Quoted(string json) => json.Replace('\'', '"');
