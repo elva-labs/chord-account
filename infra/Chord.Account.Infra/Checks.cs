@@ -76,7 +76,7 @@ internal static partial class Checks
         Edge(edge, settings);
         Require(!main.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");
         Tables(main);
-        Buckets(main);
+        Buckets(main, settings);
         Keys(main, settings);
         Functions(main, settings);
         Apis(main, $"https://{settings.Domain}/");
@@ -214,11 +214,13 @@ internal static partial class Checks
         Table("StorageKeyRingTable", "id:S", "");
     }
 
-    private static void Buckets(Template main)
+    private static void Buckets(Template main, Settings settings)
     {
         var policies = main.OfType("AWS::S3::BucketPolicy").ToList();
         var buckets = main.OfType("AWS::S3::Bucket").ToList();
-        Require(buckets.Count == 2, "there are two buckets");
+        var state = buckets.Where(bucket => Short(bucket.Id).StartsWith("TofuState", StringComparison.Ordinal)).ToList();
+        Require(buckets.Count == (settings.IsProduction ? 2 : 3), $"there are {(settings.IsProduction ? "two" : "three")} buckets");
+        TofuState(main, settings, state);
         foreach (var (id, resource) in buckets)
         {
             var block = resource["Properties"]!["PublicAccessBlockConfiguration"]?.AsObject();
@@ -247,6 +249,55 @@ internal static partial class Checks
                 && Text(transition["StorageClass"]) == "STANDARD_IA"
                 && transition["TransitionInDays"]!.ToString() == "30",
             "objects over 128 KiB move to Infrequent Access after 30 days");
+    }
+
+    /// <summary>
+    /// The bucket for the OpenTofu state is on every stage but production, whatever the push proof is set to, and
+    /// nothing in the stack is granted access to it.
+    /// </summary>
+    private static void TofuState(Template main, Settings settings, List<(string Id, JsonNode Resource)> state)
+    {
+        if (settings.IsProduction)
+        {
+            Require(state.Count == 0 && !main.Resources.Any(resource =>
+                    resource.Value!.ToJsonString().Contains("tofu-state", StringComparison.Ordinal)),
+                "production has no bucket for OpenTofu state");
+            return;
+        }
+
+        Require(state.Count == 1, "there is one bucket for OpenTofu state");
+        var (id, bucket) = state.Single();
+        var properties = bucket["Properties"]!;
+        Require(
+            Text(properties["BucketName"]) == $"chord-account-{settings.Stage}-tofu-state"
+                && Text(bucket["DeletionPolicy"]) == "Retain"
+                && Text(bucket["UpdateReplacePolicy"]) == "Retain",
+            "the state bucket is named for the stage and kept when the stack or the bucket goes");
+        Require(
+            Text(properties["VersioningConfiguration"]?["Status"]) == "Enabled",
+            "the state bucket is versioned");
+        var encryption = properties["BucketEncryption"]!["ServerSideEncryptionConfiguration"]!.AsArray().Single()!;
+        Require(
+            Text(encryption["ServerSideEncryptionByDefault"]!["SSEAlgorithm"]) == "AES256",
+            "the state bucket is encrypted with S3's own keys");
+        var rule = properties["LifecycleConfiguration"]!["Rules"]!.AsArray().Single()!;
+        Require(
+            Text(rule["Status"]) == "Enabled"
+                && rule["NoncurrentVersionExpiration"]!["NoncurrentDays"]!.ToString() == "90"
+                && rule["ExpirationInDays"] is null
+                && rule["Transitions"] is null,
+            "old versions of the state expire after 90 days and the current one never does");
+        // Public access and plain HTTP are held for every bucket by Buckets. What refers to this one is its own policy.
+        var others = main.Resources.Where(resource => resource.Key != id
+            && !(Text(resource.Value!["Type"]) == "AWS::S3::BucketPolicy"
+                && Render(resource.Value["Properties"]!["Bucket"]) == Short(id)));
+        Require(
+            !others.Any(resource => resource.Value!.ToJsonString().Contains(Short(id), StringComparison.Ordinal)
+                || resource.Value.ToJsonString().Contains("tofu-state", StringComparison.Ordinal))
+                && main.OfType("AWS::S3::BucketPolicy").Where(policy => Render(policy.Resource["Properties"]!["Bucket"]) == Short(id))
+                    .SelectMany(policy => Statements(policy.Resource["Properties"]!))
+                    .All(statement => Text(statement["Effect"]) == "Deny"),
+            "nothing in the stack is granted access to the state bucket");
     }
 
     private static void Keys(Template main, Settings settings)

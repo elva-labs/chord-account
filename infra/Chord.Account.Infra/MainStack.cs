@@ -7,13 +7,16 @@ using Amazon.CDK.AWS.Events.Targets;
 using Amazon.CDK.AwsApigatewayv2Authorizers;
 using Amazon.CDK.AwsApigatewayv2Integrations;
 using Amazon.CDK.AWS.Logs;
+using Amazon.CDK.AWS.S3;
 using Constructs;
 using HttpMethod = Amazon.CDK.AWS.Apigatewayv2.HttpMethod;
 
 namespace Chord.Account.Infra;
 
 /// <summary>
-/// The issuer, the sync API, their storage, the pages, the relay, and what puts them under one domain.
+/// The issuer, the sync API, their storage, the pages, the relay, and what puts them under one domain. A stage other
+/// than production also holds the bucket for the OpenTofu state of what Google holds for the push proof; production's
+/// Google side is not in OpenTofu, so its template has no such bucket.
 /// </summary>
 internal sealed class MainStack : Stack
 {
@@ -146,12 +149,36 @@ internal sealed class MainStack : Stack
             _ = new CfnOutput(this, "SigningKey", new CfnOutputProps { Value = storage.SigningKey.KeyArn });
         }
 
+        if (!settings.IsProduction)
+        {
+            _ = TofuState(settings);
+        }
+
         if (settings.PushProof)
         {
             var proof = new PushProof(this, "PushProof", settings, CodePath(settings, "push-proof"));
             _ = new CfnOutput(this, "PushProofFunction", new CfnOutputProps { Value = proof.Function.FunctionName });
         }
     }
+
+    /// <summary>
+    /// The bucket the state of <c>infra/google</c> is kept in. It does not depend on the push proof, since removing what
+    /// Google holds needs the state, and no function or role of the service is given access to it.
+    /// </summary>
+    private Bucket TofuState(Settings settings) =>
+        new(this, "TofuState", new BucketProps
+        {
+            BucketName = $"chord-account-{settings.Stage}-tofu-state",
+            BlockPublicAccess = BlockPublicAccess.BLOCK_ALL,
+            Encryption = BucketEncryption.S3_MANAGED,
+            EnforceSSL = true,
+            Versioned = true,
+            RemovalPolicy = RemovalPolicy.RETAIN,
+            LifecycleRules = new ILifecycleRule[]
+            {
+                new LifecycleRule { NoncurrentVersionExpiration = Duration.Days(90) },
+            },
+        });
 
     private ServiceFunction Issuer(Settings settings, Storage storage, string issuerUrl, string originSecret)
     {

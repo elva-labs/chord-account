@@ -116,7 +116,7 @@ Its value is in no template, but anyone who can read a function's configuration 
 
 ## What outlives the stack
 
-The tables, the bucket for transcripts and assets, the KMS keys, the GitHub hash key and the client secret are retained when the main stack is deleted. The account table also has point-in-time recovery: it can be restored, as a new table, to any moment in the last 35 days, and deleted items stay in that history for as long. A re-created stack makes new, empty ones, without any existing account, unless the retained resources are imported into it, as `cdk import` does.
+The tables, the bucket for transcripts and assets, the KMS keys, the GitHub hash key and the client secret are retained when the main stack is deleted, as is a stage's bucket for OpenTofu state. The account table also has point-in-time recovery: it can be restored, as a new table, to any moment in the last 35 days, and deleted items stay in that history for as long. A re-created stack makes new, empty ones, without any existing account, unless the retained resources are imported into it, as `cdk import` does.
 
 The account table and the bucket for transcripts and assets are the second of each. The first pair holds the accounts made before wire 0.2.0, in a shape the API no longer reads. The stack no longer manages them, and they are retained, with the table's deletion protection still on, until they are deleted by hand.
 
@@ -136,7 +136,7 @@ aws secretsmanager delete-secret --region eu-north-1 --secret-id chord-account/g
 
 The dev stage is a second, separate deployment of the whole service, for trying changes before they reach production. It has its own AWS account, tables, keys, bucket, functions, distribution and certificate, so an account made on it exists only there. The Deploy dev workflow deploys it from whichever branch it is started on, only when started by hand.
 
-The CDK app takes the stage from the `stage` context value, which is `prod` when not given. Production's names do not depend on it. Any other stage adds its name to the stack names (`ChordAccount-dev`, `ChordAccountEdge-dev`), to the client secret's name (`chord-account/github-app-client-secret-dev`) and to the web ACL's metric names, so two stages can stand in one account. Everything else in the stacks has a name CloudFormation generates from the stack's.
+The CDK app takes the stage from the `stage` context value, which is `prod` when not given. Production's names do not depend on it. Any other stage adds its name to the stack names (`ChordAccount-dev`, `ChordAccountEdge-dev`), to the client secret's name (`chord-account/github-app-client-secret-dev`) and to the web ACL's metric names, so two stages can stand in one account. The bucket for the OpenTofu state is named `chord-account-<stage>-tofu-state`. Everything else in the stacks has a name CloudFormation generates from the stack's.
 
 It has, of its own:
 
