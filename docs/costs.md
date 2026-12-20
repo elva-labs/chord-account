@@ -172,6 +172,8 @@ Session record writes are the largest single item: 15,000 writes of 47 units are
 
 Yearly rotation of the key ring key adds $1 a month after the first rotation and another $1 after the second. The DNS zone ($0.50 a month, shared with whatever else the domain serves), the deployment tooling's own storage and unsolicited traffic are not included. AWS's announced WAF pricing from February keeps requests at $0.60 per million.
 
+The [inbox worker](design.md#the-inbox-worker) adds about $0.12 a month, which the totals do not include: $0.10 for its alarm, and about $0.02 for 43,800 runs, taken as 50 ms each at 256 MB.
+
 ## At 100, 1,000 and 10,000 users
 
 The mix is 10% Power Users, 60% Developers and 30% Hobbyists, which averages about $0.46 per user with sync on and $0.29 with it off. Totals include today's $11.63; subtract $0.70 from February 2027.

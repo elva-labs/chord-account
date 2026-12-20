@@ -33,6 +33,7 @@ internal static partial class Checks
         ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:ConditionCheckItem dynamodb:DeleteItem "
             + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTableV2"),
         ("dynamodb:Query", "StorageAccountTableV2/index/sweep"),
+        ("dynamodb:BatchGetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageNotificationsTable"),
         ("s3:GetObject s3:PutObject", "StorageBucketV2/a/*"),
         ("s3:GetObject s3:PutObject", "StorageBucketV2/t/*"),
         ("iot:DeleteConnection", IotClients));
@@ -52,9 +53,15 @@ internal static partial class Checks
         ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:ConditionCheckItem dynamodb:DeleteItem "
             + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTableV2"),
         ("dynamodb:Query", "StorageAccountTableV2/index/sweep"),
+        ("dynamodb:BatchWriteItem dynamodb:Query", "StorageNotificationsTable"),
         ("s3:DeleteObject", "StorageBucketV2/a/*"),
         ("s3:DeleteObject", "StorageBucketV2/t/*"),
         ("s3:ListBucket", "StorageBucketV2"));
+
+    private static readonly string[] InboxWorkerGrants = Grants(
+        ("logs:CreateLogStream logs:PutLogEvents", "InboxWorkerLogs"),
+        ("dynamodb:BatchGetItem dynamodb:DeleteItem", "StorageNotificationsTable"),
+        ("dynamodb:Query", "StorageNotificationsTable/index/due"));
 
     public static void Run(CloudAssembly assembly, Settings settings)
     {
@@ -194,7 +201,7 @@ internal static partial class Checks
     private static void Tables(Template main)
     {
         var tables = main.OfType("AWS::DynamoDB::Table").ToList();
-        Require(tables.Count == 3, "there are three tables");
+        Require(tables.Count == 4, "there are four tables");
         foreach (var (id, resource) in tables)
         {
             var table = resource["Properties"]!;
@@ -225,6 +232,10 @@ internal static partial class Checks
         }
 
         Table("StorageAccountTableV2", "pk:S sk:S", "ttl", "sweep sweep_pk:S sweep_due:N KEYS_ONLY");
+        Table("StorageNotificationsTable", "pk:S sk:S", "ttl", "due due_pk:S due:N KEYS_ONLY");
+        Require(
+            main.Named("StorageNotificationsTable")["Properties"]!["StreamSpecification"] is null,
+            "the notifications table has no stream");
         Table(
             "StorageOpenIddictTable", "PartitionKey:S SortKey:S", "ttl",
             "ApplicationId-index ApplicationId:S SortKey:S ALL", "Subject-index Subject:S SearchKey:S ALL");
@@ -388,6 +399,7 @@ internal static partial class Checks
         {
             ("Issuer", IssuerGrants, 29, 20), ("Api", ApiGrants, 29, 50), ("Sweeper", SweeperGrants, 300, 1),
             ("RelayAuthorizer", AuthorizerGrants, 5, 10), ("DeviceCodePrune", DeviceCodePruneGrants, 60, null),
+            ("InboxWorker", InboxWorkerGrants, 60, null),
         };
         if (settings.PushProof)
         {
@@ -460,8 +472,21 @@ internal static partial class Checks
                         == """{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["DEVICECODE"]},"Null":{"dynamodb:LeadingKeys":"false"}}""",
                     "the prune reaches only the approved device codes in the account table");
             }
+            else if (name == "Api")
+            {
+                Require(Condition("dynamodb:PutItem", "StorageNotificationsTable") == AccountPartitions
+                        && Condition("dynamodb:UpdateItem", "StorageNotificationsTable") == AccountPartitions,
+                    "the API writes only the accounts' partitions of the notifications table, and not the stop switch");
+            }
+            else if (name == "InboxWorker")
+            {
+                Require(Condition("dynamodb:DeleteItem", "StorageNotificationsTable") == AccountPartitions,
+                    "the inbox worker deletes only in the accounts' partitions of the notifications table");
+            }
             else if (name == "Sweeper")
             {
+                Require(Condition("dynamodb:BatchWriteItem", "StorageNotificationsTable") == AccountPartitions,
+                    "the sweep writes only the accounts' partitions of the notifications table");
                 Require(Condition("s3:ListBucket", "StorageBucketV2") == """{"StringLike":{"s3:prefix":["a/*","t/*"]}}""",
                     "listing is held to the account prefixes");
             }
@@ -479,6 +504,12 @@ internal static partial class Checks
         string Environment(string name) =>
             main.Named($"{name}Function")["Properties"]!["Environment"]!.ToJsonString();
         Require(Environment("Api") == Environment("Sweeper"), "the sweep is given what the API is given");
+
+        // No stage has a sender, and the service says that notifications are off until it has one.
+        Require(
+            !Environment("Api").Contains("CHORD_NOTIFICATIONS_ACCOUNTS", StringComparison.Ordinal)
+                && !Environment("Api").Contains("CHORD_NOTIFICATIONS_ENVIRONMENT", StringComparison.Ordinal),
+            "notifications are on for no account");
 
         // The authorizer applies the relay's settings as GET /v1/relay does.
         JsonObject Variables(string name) =>
@@ -507,7 +538,7 @@ internal static partial class Checks
 
         var rules = main.OfType("AWS::Events::Rule").Select(rule => rule.Resource["Properties"]!).ToList();
         JsonNode Target(JsonNode rule) => rule["Targets"]!.AsArray().Single()!;
-        Require(rules.Count == 2, "there are two schedules");
+        Require(rules.Count == 3, "there are three schedules");
         var sweep = rules.Single(rule => Render(Target(rule)["Arn"]) == "SweeperFunction");
         Require(
             Text(sweep["ScheduleExpression"]) == "rate(1 hour)"
@@ -525,6 +556,28 @@ internal static partial class Checks
                 && main.Named("DeviceCodePruneFunction")["Properties"]!["Code"]!.ToJsonString()
                     == main.Named("IssuerFunction")["Properties"]!["Code"]!.ToJsonString(),
             "the prune is the issuer's binary, given its task and its tables and nothing else");
+
+        var work = rules.Single(rule => Render(Target(rule)["Arn"]) == "InboxWorkerFunction");
+        Require(
+            Text(work["ScheduleExpression"]) == "rate(1 minute)"
+                && Text(Target(work)["Input"]) == """{"source":"chord.inbox"}""",
+            "the inbox worker runs every minute");
+        var inbox = Variables("InboxWorker");
+        Require(
+            inbox.Select(variable => variable.Key).Order().SequenceEqual(new[]
+            {
+                "CHORD_ACCOUNT_TABLE", "CHORD_NOTIFICATIONS_TABLE", "RUST_LOG",
+            })
+                && Render(api["CHORD_NOTIFICATIONS_TABLE"]) == "StorageNotificationsTable"
+                && Render(inbox["CHORD_NOTIFICATIONS_TABLE"]) == "StorageNotificationsTable"
+                && main.Named("InboxWorkerFunction")["Properties"]!["Code"]!.ToJsonString()
+                    == main.Named("ApiFunction")["Properties"]!["Code"]!.ToJsonString(),
+            "the inbox worker is the API's program, given its tables and nothing else");
+        var behind = main.Named("InboxBehind")["Properties"]!;
+        Require(
+            Render(behind["LogGroupName"]) == "InboxWorkerLogs"
+                && Text(behind["FilterPattern"]) == "?\"chord_inbox_long_due\" ?\"chord_inbox_unreadable\"",
+            "the inbox worker's log is watched for items long due and for an index it cannot read");
 
         var served = main.OfType("AWS::ApiGatewayV2::Integration")
             .Select(integration => Render(integration.Resource["Properties"]!["IntegrationUri"]));
@@ -724,8 +777,9 @@ internal static partial class Checks
                 $"{Infra.Relay.PublishQuota * 30} GreaterThanThreshold RelayAlarms",
                 $"{Infra.Relay.PublishQuota * 30} GreaterThanThreshold RelayAlarms",
                 "1000 GreaterThanThreshold IssuerAlarms",
+                "0 GreaterThanThreshold NotificationAlarms",
             }.Order()),
-            "three alarms, at half of each quota, and one on codes the issuer does not know, notify the operators");
+            "three alarms, at half of each quota, one on codes the issuer does not know and one on the inbox worker, notify the operators");
 
         // The roles GitHub's workflows assume: the block's always, the probe's only where it is asked for.
         var subject = $"{settings.GitHubSubject}:environment:{settings.GitHubEnvironment}";
@@ -813,6 +867,10 @@ internal static partial class Checks
         grants.SelectMany(grant => grant.Actions.Split(' ').Select(action => $"{action} {grant.Resource}")).ToArray();
 
     private static string Text(JsonNode? node) => node?.ToString() ?? "";
+
+    /// <summary>The condition that a request names keys of the accounts' partitions and no others.</summary>
+    private const string AccountPartitions =
+        """{"ForAllValues:StringLike":{"dynamodb:LeadingKeys":["ACCOUNT#*"]},"Null":{"dynamodb:LeadingKeys":"false"}}""";
 
     /// <summary>JSON written with single quotes, as the template writes it with double ones.</summary>
     private static string Quoted(string json) => json.Replace('\'', '"');

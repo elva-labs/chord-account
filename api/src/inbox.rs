@@ -38,7 +38,7 @@ pub async fn run(app: &App, max: usize) -> Value {
         let (page, next) = match due(app, now, start.take()).await {
             Ok(page) => page,
             Err(error) => {
-                tracing::error!(?error, "the inbox worker could not read its index");
+                tracing::error!(?error, "chord_inbox_unreadable");
                 failed += 1;
                 break;
             }
