@@ -265,7 +265,7 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
     if endpoint.needs() == Needs::Nothing {
         return answer_open(app, request, endpoint, &segments).await;
     }
-    let caller = auth::authenticate(app, request.claims()?).await?;
+    let caller = auth::authenticate(app, request.claims()?, &chord_version).await?;
     if endpoint.refuses(caller.claims.client) {
         return Err(ApiError::client_not_allowed());
     }

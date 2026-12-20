@@ -10,7 +10,8 @@ use crate::feed;
 use crate::http::Claims;
 use crate::store::{self, Attrs, Expr, Item, META, Meta, StoredDevice};
 
-/// Last seen is written at most once an hour.
+/// Last seen is written at most once an hour, and at once when the
+/// request's Chord version is not the one stored.
 const LAST_SEEN_EVERY: u64 = 3600;
 
 /// Who is calling, as the table knows them when the request began.
@@ -37,7 +38,9 @@ impl Caller {
     }
 }
 
-pub async fn authenticate(app: &App, claims: Claims) -> Result<Caller> {
+/// Checks the token against the table. `chord_version` is the version the
+/// request reported, which the caller's device record comes to hold.
+pub async fn authenticate(app: &App, claims: Claims, chord_version: &str) -> Result<Caller> {
     let now = app.clock.now();
     let pk = store::pk(&claims.sub);
     let items = store::batch_get(
@@ -70,10 +73,11 @@ pub async fn authenticate(app: &App, claims: Claims) -> Result<Caller> {
         .map(StoredDevice::from_item)
         .transpose()?;
     if let Some(device) = &mut device
-        && now >= device.last_seen + LAST_SEEN_EVERY
+        && (now >= device.last_seen + LAST_SEEN_EVERY || device.chord_version != chord_version)
     {
-        touch(app, &claims, now).await;
+        touch(app, &claims, now, chord_version).await;
         device.last_seen = now;
+        device.chord_version = chord_version.to_owned();
     }
     Ok(Caller {
         claims,
@@ -91,13 +95,15 @@ pub fn signed_out() -> ApiError {
     )
 }
 
-/// Writes the device's last seen. A failure is logged and the request goes
-/// on, since the time is only shown.
-async fn touch(app: &App, claims: &Claims, now: u64) {
+/// Writes the device's last seen and the Chord version its request carried.
+/// A failure is logged and the request goes on, since both are only shown.
+async fn touch(app: &App, claims: &Claims, now: u64, chord_version: &str) {
     let mut expr = Expr::default();
     let pk = expr.name("pk");
     let last_seen = expr.name("last_seen");
+    let version = expr.name("chord_version");
     let value = expr.value(store::n(now));
+    let reported = expr.value(store::s(chord_version));
     let result = app
         .db
         .update_item()
@@ -106,7 +112,7 @@ async fn touch(app: &App, claims: &Claims, now: u64) {
             store::pk(&claims.sub),
             store::device_sk(&claims.did),
         )))
-        .update_expression(format!("SET {last_seen} = {value}"))
+        .update_expression(format!("SET {last_seen} = {value}, {version} = {reported}"))
         .condition_expression(format!("attribute_exists({pk})"))
         .set_expression_attribute_names(expr.names())
         .set_expression_attribute_values(expr.values())
@@ -115,7 +121,7 @@ async fn touch(app: &App, claims: &Claims, now: u64) {
     if let Err(error) = result {
         tracing::warn!(
             error = %aws_sdk_dynamodb::error::DisplayErrorContext(error),
-            "last seen was not written"
+            "last seen and version were not written"
         );
     }
 }

@@ -149,7 +149,7 @@ The keys are written raw, without a length prefix, since each has a fixed length
 
 The API verifies both signatures against the ASPK when a device registers and refuses a certificate that does not verify. The API's check keeps honest mistakes out; it is not what a machine relies on. A machine verifies a certificate itself, against the ASPK it trusts, before it uses a key from it for anything, and it trusts no key that comes without a certificate that verifies. The relay's handshake does the same.
 
-A device's record on the server carries, in clear, its platform (`macos`, `linux`, `windows`, `android`, `ios`; a Chord reads one it does not know as unknown), the Chord version it last reported, when it registered and when it was last seen. Its name, such as "Mac mini", is a label encrypted as above, because a machine's name is personal.
+A device's record on the server carries, in clear, its platform (`macos`, `linux`, `windows`, `android`, `ios`; a Chord reads one it does not know as unknown), the Chord version of its last request, when it registered and when it was last seen. Its name, such as "Mac mini", is a label encrypted as above, because a machine's name is personal.
 
 Any device of the account can rename any other, itself included, so that two machines with the same name can be told apart from either one, and a machine without a screen can be given a name. The renaming device seals the new name as the label of the device it names, under the newest epoch it holds, and sends it with `PATCH /v1/devices/<id>`, or `/me` for itself. The API looks the id up in the caller's account alone and answers `404 not_found` for one that is not registered there, whether it was removed, belongs to another account or never existed. It cannot read a name, so it checks only the label's size, the same for every device; the Chord that seals a name refuses an empty one and one that does not fit. A device reports its own Chord version and nobody else's, so a request that names one for another device is answered `400 bad_request`. What a device may do follows its certificate, never its name, so a rename gives no device any access. A stolen machine can give the others misleading names until it is removed; a rename changes neither the platform, the Chord version and the times the list shows for a device, nor the time in its certificate.
 
@@ -1340,7 +1340,7 @@ The API and the issuer share one DynamoDB table with a string partition key `pk`
 | `POLL#<hash>` | `POLL` | `last`, the time of a device code's last poll, under the base64url SHA-256 of the device code; written by the issuer alone (see [A machine without a browser](#a-machine-without-a-browser)) | ten minutes after the poll |
 | `DEVICECODE` | `<entry id>` | `due`, when the approved device code whose OpenIddict entry has this id stops working; written by the issuer at the approval and deleted with the entry, by the issuer when the code is redeemed and by its scheduled task once `due` has passed | a day after `due` |
 
-Last seen is written at most once an hour per device.
+Last seen is written at most once an hour per device, together with the Chord version of the request, and at once when that version is not the one stored. The relay's authorizer writes neither.
 
 A transcript's life goes up by one each time it is removed, and its segments are keyed by it, so the segments of a transcript removed and begun again never meet those of its earlier life. The life is the server's alone; the wire numbers segments from 1 within the current one.
 

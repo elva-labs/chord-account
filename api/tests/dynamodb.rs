@@ -6805,3 +6805,64 @@ async fn kept_removals_of_unregistered_devices_are_limited_an_hour() {
     assert_eq!(taken.status, 204, "{}", taken.body);
     assert_eq!(account.sort_keys("REMOVAL#").await.len(), 4);
 }
+
+impl Account {
+    /// A request from `device` that reports `version` in its Chord-Version
+    /// header.
+    async fn get_as_version(&self, device: Id, version: &str, path: &str) -> Answer {
+        let mut event = self.event(device, "GET", path, None);
+        event["headers"]["chord-version"] = json!(version);
+        self.answer(event).await
+    }
+
+    /// The Chord version and last seen the table holds for `device`.
+    async fn stored_version(&self, device: Id) -> (String, u64) {
+        let item = self
+            .item(&self.pk(), &format!("DEVICE#{device}"))
+            .await
+            .expect("the device is stored");
+        let text = |name: &str| item[name].as_s().expect("a string").clone();
+        let seen = item["last_seen"].as_n().expect("a number").parse().unwrap();
+        (text("chord_version"), seen)
+    }
+}
+
+#[tokio::test]
+async fn a_device_s_version_follows_its_requests() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    assert_eq!(account.stored_version(a).await, (VERSION.into(), NOW));
+
+    // A request with the stored version inside the hour writes nothing.
+    account.app.clock.advance(60);
+    account.get(a, "/v1/account").await.ok::<Value>(200);
+    assert_eq!(account.stored_version(a).await, (VERSION.into(), NOW));
+
+    // A different version is written at once, with last seen.
+    account
+        .get_as_version(a, "1.5.0", "/v1/account")
+        .await
+        .ok::<Value>(200);
+    assert_eq!(account.stored_version(a).await, ("1.5.0".into(), NOW + 60));
+
+    // A request without a usable version is refused and overwrites nothing.
+    account.app.clock.advance(3600);
+    account
+        .get_as_version(a, "not a version", "/v1/account")
+        .await
+        .error(400, ErrorCode::BadRequest);
+    assert_eq!(account.stored_version(a).await, ("1.5.0".into(), NOW + 60));
+
+    // The hourly touch writes the version of the request too.
+    account
+        .get_as_version(a, "1.5.0", "/v1/account")
+        .await
+        .ok::<Value>(200);
+    assert_eq!(
+        account.stored_version(a).await,
+        ("1.5.0".into(), NOW + 3660)
+    );
+}
