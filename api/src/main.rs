@@ -1,4 +1,8 @@
-use chord_account_api::{App, Clock, Config, Keys, Relay, Storage, handle};
+use std::sync::Arc;
+
+use aws_credential_types::provider::SharedCredentialsProvider;
+use chord_account_api::push::{PushConfig, Sender, Tokens, http_client};
+use chord_account_api::{App, Clock, Config, Keys, Queue, Relay, Storage, handle};
 use lambda_runtime::{Error, LambdaEvent, service_fn};
 use serde_json::Value;
 
@@ -45,10 +49,33 @@ async fn serve() -> Result<(), Error> {
         .as_deref()
         .map(Keys::of_issuer)
         .unwrap_or_default();
+    let queue = match &config.notifications.queue {
+        None => Queue::None,
+        Some(url) => Queue::Sqs {
+            client: aws_sdk_sqs::Client::new(&aws),
+            url: url.clone(),
+        },
+    };
+    // Only the sender's function is given where messages go and as whom.
+    let push = match std::env::var_os("CHORD_PUSH_PROJECT") {
+        None => None,
+        Some(_) => {
+            let push = PushConfig::from_env()?;
+            let http = http_client()?;
+            let credentials = aws
+                .credentials_provider()
+                .map(SharedCredentialsProvider::new)
+                .ok_or("the function has no AWS credentials")?;
+            let tokens = Tokens::new(push.clone(), credentials, http.clone(), Clock::System);
+            Some(Arc::new(Sender::new(&push, tokens, http, Clock::System)))
+        }
+    };
     let app = App {
         db: aws_sdk_dynamodb::Client::new(&aws),
         relay,
         keys,
+        queue,
+        push,
         storage: Storage::S3 {
             client: aws_sdk_s3::Client::new(&aws),
             bucket: config.bucket.clone(),

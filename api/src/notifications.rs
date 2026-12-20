@@ -12,6 +12,7 @@ use chord_account_wire::{
 use crate::App;
 use crate::error::{ApiError, Result};
 use crate::feed::{self, Cancelled};
+use crate::queue::Message;
 use crate::store::{self, Attrs, Expr, Item, malformed};
 
 /// The `due_pk` of every item the inbox worker visits.
@@ -266,9 +267,83 @@ impl StoredEvent {
 /// deletes it after; the inbox worker visits one that is still there after a
 /// minute.
 pub fn outbox_put(table: &str, account: &Id, event: &StoredEvent) -> Result<TransactWriteItem> {
-    let mut item = store::key(store::pk(account), format!("{OUTBOX_PREFIX}{}", event.id));
+    let mut item = outbox_key(account, &event.id);
     due_at(&mut item, event.created + OUTBOX_SECONDS);
     feed::put_in(table, item, None, Expr::default())
+}
+
+pub fn outbox_key(account: &Id, event: &Id) -> Item {
+    store::key(store::pk(account), format!("{OUTBOX_PREFIX}{event}"))
+}
+
+/// Queues a message for each phone of the account that has a registration,
+/// then deletes the event's `OUTBOX` item. The item goes only once every
+/// message was taken, so a failure here leaves it for the inbox worker,
+/// which queues them again: a phone can be woken twice, and none is missed.
+///
+/// A service without a queue has no sender, so nothing would take the
+/// messages: it deletes the item alone.
+pub async fn wake(app: &App, account: &Id, event: &Id) -> Result<()> {
+    if app.queue.is_some() {
+        let messages: Vec<Message> = registered_phones(app, account)
+            .await?
+            .into_iter()
+            .map(|phone| Message {
+                account: *account,
+                event: *event,
+                phone,
+            })
+            .collect();
+        if !messages.is_empty() {
+            app.queue.send(&messages).await?;
+        }
+    }
+    app.db
+        .delete_item()
+        .table_name(table(app)?)
+        .set_key(Some(outbox_key(account, event)))
+        .send()
+        .await?;
+    Ok(())
+}
+
+/// The devices of the account whose item holds a push registration, read by
+/// their keys alone.
+async fn registered_phones(app: &App, account: &Id) -> Result<Vec<Id>> {
+    let mut expr = Expr::default();
+    let pk = expr.name("pk");
+    let sk = expr.name("sk");
+    let push = expr.name("push");
+    let pk_value = expr.value(store::s(store::pk(account)));
+    let device = expr.value(store::s("DEVICE#"));
+    let mut phones = Vec::new();
+    let mut start = None;
+    loop {
+        let output = app
+            .db
+            .query()
+            .table_name(&app.config.table)
+            .key_condition_expression(format!("{pk} = {pk_value} AND begins_with({sk}, {device})"))
+            .filter_expression(format!("attribute_exists({push})"))
+            .projection_expression(format!("{pk}, {sk}"))
+            .set_expression_attribute_names(expr.names())
+            .set_expression_attribute_values(expr.values())
+            .set_exclusive_start_key(start)
+            .consistent_read(true)
+            .send()
+            .await?;
+        for item in output.items.unwrap_or_default() {
+            phones.push(
+                store::sk_rest(&item, "DEVICE#")?
+                    .parse()
+                    .map_err(|_| malformed("sk"))?,
+            );
+        }
+        start = output.last_evaluated_key;
+        if start.is_none() {
+            return Ok(phones);
+        }
+    }
 }
 
 /// The `COUNT` item: the latest minute and UTC day in which the account

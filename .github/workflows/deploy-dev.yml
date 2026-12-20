@@ -71,6 +71,7 @@ jobs:
       ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
       GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
       RELAY_ACCOUNTS: ${{ vars.RELAY_ACCOUNTS }}
+      NOTIFICATION_ACCOUNTS: ${{ vars.NOTIFICATION_ACCOUNTS }}
       ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
       PUSH_PROOF: ${{ vars.PUSH_PROOF }}
     defaults:
@@ -121,7 +122,7 @@ jobs:
           npx cdk deploy "ChordAccountEdge-$STAGE" "ChordAccount-$STAGE" --ci --require-approval never
           -c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "githubClientId=$GH_APP_CLIENT_ID"
           -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL" -c relayProbe=true -c "pushProof=$PUSH_PROOF"
-          -c "deployRole=$AWS_DEPLOY_ROLE_ARN"
+          -c "deployRole=$AWS_DEPLOY_ROLE_ARN" -c "notificationAccounts=$NOTIFICATION_ACCOUNTS"
       - name: Store the GitHub App client secret
         env:
           CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}

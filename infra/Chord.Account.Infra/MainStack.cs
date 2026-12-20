@@ -9,6 +9,7 @@ using Amazon.CDK.AwsApigatewayv2Integrations;
 using Amazon.CDK.AWS.IAM;
 using Amazon.CDK.AWS.Logs;
 using Amazon.CDK.AWS.S3;
+using Amazon.CDK.AWS.SNS;
 using Constructs;
 using HttpMethod = Amazon.CDK.AWS.Apigatewayv2.HttpMethod;
 
@@ -76,12 +77,17 @@ internal sealed class MainStack : Stack
 
         var issuer = Issuer(settings, storage, issuerUrl, originSecret);
         var relay = new Relay(this, "Relay", settings, storage, issuerUrl, zone, CodePath(settings, "api"));
-        var syncEnvironment = SyncEnvironment(settings, storage, originSecret, relay);
+        var notificationAlarms = Relay.AlarmTopic(
+            this, "NotificationAlarms", settings, "Chord account: the notifications' alarms");
+        var notifications = new Notifications(
+            this, "Notifications", settings, storage, notificationAlarms, CodePath(settings, "api"));
+        var syncEnvironment = SyncEnvironment(settings, storage, originSecret, relay, notifications);
         var api = SyncApi(settings, storage, syncEnvironment);
         Relay.AllowEndingConnections(api);
+        notifications.AllowQueueing(api);
         var sweeper = Sweeper(settings, storage, syncEnvironment);
-        var inbox = InboxWorker(settings, storage);
-        InboxAlarm(settings, inbox);
+        var inbox = InboxWorker(settings, storage, notifications);
+        InboxAlarms(settings, inbox, notificationAlarms);
         var prune = DeviceCodePrune(settings, storage, issuerUrl);
         UnknownCodeAlarm(settings, issuer);
 
@@ -165,6 +171,8 @@ internal sealed class MainStack : Stack
 
         // What the relay's workflows read to find the table and the endpoint they work on.
         _ = new CfnOutput(this, "AccountTable", new CfnOutputProps { Value = storage.AccountTable.TableName });
+        // What the stop switch's workflow reads to find the table it writes to.
+        _ = new CfnOutput(this, "NotificationsTable", new CfnOutputProps { Value = storage.NotificationsTable.TableName });
         _ = new CfnOutput(this, "RelayDataEndpoint", new CfnOutputProps { Value = relay.DataEndpoint });
         if (settings.RelayProbe)
         {
@@ -178,7 +186,9 @@ internal sealed class MainStack : Stack
 
         if (settings.PushProof)
         {
-            var proof = new PushProof(this, "PushProof", settings, CodePath(settings, "push-proof"));
+            // Settings refuses the proof on a stage without a Firebase project, which is the stage without a sender.
+            var proof = new PushProof(
+                this, "PushProof", settings, settings.Firebase!, notifications.Sender!.Role, CodePath(settings, "push-proof"));
             _ = new CfnOutput(this, "PushProofFunction", new CfnOutputProps { Value = proof.Function.FunctionName });
         }
     }
@@ -387,15 +397,16 @@ internal sealed class MainStack : Stack
     }
 
     /// <summary>
-    /// An alarm when the inbox worker finds an item that has been due for 15 minutes, or cannot read what is due, in
-    /// two runs of three.
+    /// The inbox worker's alarms: when it finds an item that has been due for 15 minutes, cannot read what is due, or
+    /// fails to hand an intent to wake phones to the queue, in two runs of three; when it fails or times out; and when
+    /// it has not run for five minutes.
     /// </summary>
-    private void InboxAlarm(Settings settings, ServiceFunction inbox)
+    private void InboxAlarms(Settings settings, ServiceFunction inbox, Topic topic)
     {
         var filter = new MetricFilter(this, "InboxBehind", new MetricFilterProps
         {
             LogGroup = inbox.Logs,
-            FilterPattern = FilterPattern.AnyTerm("chord_inbox_long_due", "chord_inbox_unreadable"),
+            FilterPattern = FilterPattern.AnyTerm("chord_inbox_long_due", "chord_inbox_unreadable", "chord_inbox_failed"),
             MetricNamespace = settings.Staged("chord-account"),
             MetricName = "InboxBehind",
             MetricValue = "1",
@@ -403,7 +414,8 @@ internal sealed class MainStack : Stack
         var alarm = new Alarm(this, "InboxBehindAlarm", new AlarmProps
         {
             AlarmDescription = "Chord account: the inbox worker is behind. A notification event, a count or an intent to "
-                + "wake phones has been due for 15 minutes, or the worker cannot read what is due.",
+                + "wake phones has been due for 15 minutes, the worker cannot read what is due, or it could not queue "
+                + "the messages of an intent to wake phones.",
             Metric = filter.Metric(new MetricOptions { Statistic = "Sum", Period = Duration.Minutes(1) }),
             Threshold = 0,
             ComparisonOperator = ComparisonOperator.GREATER_THAN_THRESHOLD,
@@ -411,13 +423,26 @@ internal sealed class MainStack : Stack
             DatapointsToAlarm = 2,
             TreatMissingData = TreatMissingData.NOT_BREACHING,
         });
-        alarm.AddAlarmAction(new SnsAction(Relay.AlarmTopic(
-            this, "NotificationAlarms", settings, "Chord account: the notifications' alarms")));
+        alarm.AddAlarmAction(new SnsAction(topic));
+
+        Notifications.ErrorAlarm(this, "InboxErrorsAlarm", inbox, "the inbox worker", topic);
+
+        var idle = new Alarm(this, "InboxIdleAlarm", new AlarmProps
+        {
+            AlarmDescription = "Chord account: the inbox worker has not run for five minutes, so nothing deletes expired "
+                + "events and no intent to wake phones that a request left is queued.",
+            Metric = inbox.Function.MetricInvocations(new MetricOptions { Statistic = "Sum", Period = Duration.Minutes(5) }),
+            Threshold = 1,
+            ComparisonOperator = ComparisonOperator.LESS_THAN_THRESHOLD,
+            EvaluationPeriods = 1,
+            TreatMissingData = TreatMissingData.BREACHING,
+        });
+        idle.AddAlarmAction(new SnsAction(topic));
     }
 
     /// <summary>The sync API and the sweep are one program, and both are given the same.</summary>
     private static Dictionary<string, string> SyncEnvironment(
-        Settings settings, Storage storage, string originSecret, Relay relay)
+        Settings settings, Storage storage, string originSecret, Relay relay, Notifications notifications)
     {
         var environment = new Dictionary<string, string>(relay.Environment)
         {
@@ -431,6 +456,21 @@ internal sealed class MainStack : Stack
         foreach (var (name, value) in Limits)
         {
             environment[name] = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        if (settings.Firebase is { } firebase)
+        {
+            environment["CHORD_NOTIFICATIONS_ENVIRONMENT"] = firebase.Environment;
+        }
+
+        if (settings.NotificationAccounts.Length > 0)
+        {
+            environment["CHORD_NOTIFICATIONS_ACCOUNTS"] = settings.NotificationAccounts;
+        }
+
+        if (notifications.Queue is { } queue)
+        {
+            environment["CHORD_NOTIFICATIONS_QUEUE"] = queue.QueueUrl;
         }
 
         return environment;
@@ -517,11 +557,23 @@ internal sealed class MainStack : Stack
 
     /// <summary>
     /// The API's program run every minute: it deletes notification events that have expired and counts whose day has
-    /// ended, and visits the intents to wake phones that no request has handled. The schedule is the only caller, and
-    /// it is given the tables' names and nothing else.
+    /// ended, and queues the messages of the intents to wake phones that no request has handled. The schedule is the
+    /// only caller, and it is given the tables' names and the queue's and nothing else.
     /// </summary>
-    private ServiceFunction InboxWorker(Settings settings, Storage storage)
+    private ServiceFunction InboxWorker(Settings settings, Storage storage, Notifications notifications)
     {
+        var environment = new Dictionary<string, string>
+        {
+            ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
+            ["CHORD_NOTIFICATIONS_TABLE"] = storage.NotificationsTable.TableName,
+            // What each run did is logged at info, in counts alone.
+            ["RUST_LOG"] = "warn,chord_account_api=info",
+        };
+        if (notifications.Queue is { } queue)
+        {
+            environment["CHORD_NOTIFICATIONS_QUEUE"] = queue.QueueUrl;
+        }
+
         var inbox = new ServiceFunction(this, "InboxWorker", new ServiceFunctionProps(
             "Chord account: the inbox worker",
             CodePath(settings, "api"),
@@ -530,19 +582,32 @@ internal sealed class MainStack : Stack
             Timeout: Duration.Minutes(1),
             // Two runs at once do no harm: each deletes only what is still due.
             ReservedConcurrency: null,
-            new Dictionary<string, string>
-            {
-                ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
-                ["CHORD_NOTIFICATIONS_TABLE"] = storage.NotificationsTable.TableName,
-                // What each run did is logged at info, in counts alone.
-                ["RUST_LOG"] = "warn,chord_account_api=info",
-            }));
+            environment));
+        Amazon.CDK.Tags.Of(inbox).Add(Notifications.CostTagKey, Notifications.CostTagValue);
 
         inbox.Allow(
             new[] { "dynamodb:BatchGetItem", "dynamodb:DeleteItem" },
             new[] { storage.NotificationsTable.TableArn },
             AccountPartitions());
         inbox.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.NotificationsTable.TableArn}/index/due" });
+        // Finds an account's phones that hold a push registration, by their keys alone.
+        inbox.Allow(
+            new[] { "dynamodb:Query" },
+            new[] { storage.AccountTable.TableArn },
+            new Dictionary<string, object>
+            {
+                ["ForAllValues:StringLike"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { "ACCOUNT#*" } },
+                ["ForAllValues:StringEquals"] = new Dictionary<string, object>
+                {
+                    ["dynamodb:Attributes"] = new[] { "pk", "sk", "push" },
+                },
+                ["Null"] = new Dictionary<string, object>
+                {
+                    ["dynamodb:LeadingKeys"] = "false",
+                    ["dynamodb:Attributes"] = "false",
+                },
+            });
+        notifications.AllowQueueing(inbox);
 
         return inbox;
     }

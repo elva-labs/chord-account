@@ -8,7 +8,7 @@ namespace Chord.Account.Infra;
 
 /// <summary>
 /// One of the service's functions, with a role that holds writing to its own log group and nothing else until
-/// the stack adds to it.
+/// the stack adds to it. A function given the role of another runs as that role, which may also write its log.
 /// </summary>
 internal sealed class ServiceFunction : Construct
 {
@@ -21,7 +21,7 @@ internal sealed class ServiceFunction : Construct
             RemovalPolicy = RemovalPolicy.DESTROY,
         });
         Logs = logs;
-        Role = new Role(this, "Role", new RoleProps
+        Role = props.Role ?? new Role(this, "Role", new RoleProps
         {
             AssumedBy = new ServicePrincipal("lambda.amazonaws.com"),
             RoleName = props.RoleName,
@@ -68,4 +68,5 @@ internal sealed record ServiceFunctionProps(
     int? ReservedConcurrency,
     Dictionary<string, string> Environment,
     string? RoleName = null,
-    string? FunctionName = null);
+    string? FunctionName = null,
+    Role? Role = null);

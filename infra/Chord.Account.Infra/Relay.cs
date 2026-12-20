@@ -351,17 +351,7 @@ internal sealed class Relay : Construct
     /// </summary>
     public static void Budget(Construct scope, Settings settings)
     {
-        var topic = Operators(scope, "BudgetTopic", settings, "Chord account: the relay's budget");
-        topic.AddToResourcePolicy(new PolicyStatement(new PolicyStatementProps
-        {
-            Principals = new IPrincipal[] { new ServicePrincipal("budgets.amazonaws.com") },
-            Actions = new[] { "sns:Publish" },
-            Resources = new[] { topic.TopicArn },
-            Conditions = new Dictionary<string, object>
-            {
-                ["StringEquals"] = new Dictionary<string, object> { ["aws:SourceAccount"] = Aws.ACCOUNT_ID },
-            },
-        }));
+        var topic = BudgetTopic(scope, "BudgetTopic", settings, "Chord account: the relay's budget");
         _ = new CfnBudget(scope, "RelayBudget", new CfnBudgetProps
         {
             Budget = new CfnBudget.BudgetDataProperty
@@ -380,7 +370,24 @@ internal sealed class Relay : Construct
         });
     }
 
-    private static CfnBudget.NotificationWithSubscribersProperty BudgetNotification(
+    /// <summary>A topic that notifies the operators, which AWS Budgets may publish to for the stack's account.</summary>
+    public static Topic BudgetTopic(Construct scope, string id, Settings settings, string name)
+    {
+        var topic = Operators(scope, id, settings, name);
+        topic.AddToResourcePolicy(new PolicyStatement(new PolicyStatementProps
+        {
+            Principals = new IPrincipal[] { new ServicePrincipal("budgets.amazonaws.com") },
+            Actions = new[] { "sns:Publish" },
+            Resources = new[] { topic.TopicArn },
+            Conditions = new Dictionary<string, object>
+            {
+                ["StringEquals"] = new Dictionary<string, object> { ["aws:SourceAccount"] = Aws.ACCOUNT_ID },
+            },
+        }));
+        return topic;
+    }
+
+    public static CfnBudget.NotificationWithSubscribersProperty BudgetNotification(
         string type, int percent, Topic topic) => new()
     {
         Notification = new CfnBudget.NotificationProperty

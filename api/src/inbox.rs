@@ -1,6 +1,6 @@
 //! The inbox worker: the run of every minute that removes the notification
-//! events that have expired and the counts whose day has ended, and visits
-//! the `OUTBOX` items no request has handled.
+//! events that have expired and the counts whose day has ended, and queues
+//! the messages of the `OUTBOX` items no request has handled.
 //!
 //! No key is logged, since it names an account and an event.
 
@@ -70,6 +70,9 @@ pub async fn run(app: &App, max: usize) -> Value {
             None => break,
         }
     }
+    if failed > 0 {
+        tracing::error!(failed, "chord_inbox_failed");
+    }
     tracing::info!(
         visited,
         deleted,
@@ -110,15 +113,21 @@ async fn due(app: &App, now: u64, start: Option<Item>) -> Result<(Vec<Item>, Opt
     Ok((output.items.unwrap_or_default(), output.last_evaluated_key))
 }
 
-/// Handles one item, and says whether it is gone.
+/// Handles one item, and says whether it is gone. An `OUTBOX` item of an
+/// event that still wakes phones has its messages queued and goes; one of an
+/// event that no longer does goes alone.
 async fn visit(app: &App, item: &Item, now: u64) -> Result<bool> {
     let (pk, sk) = (item.str("pk")?, item.str("sk")?);
-    if let Some(event) = sk.strip_prefix(OUTBOX_PREFIX)
-        && is_to_send(app, pk, event, now).await?
-    {
-        // Nothing here queues messages, so the item stays until the event
-        // ends or its time for waking phones has passed.
-        return Ok(false);
+    if let Some(event) = sk.strip_prefix(OUTBOX_PREFIX) {
+        let event: Id = event.parse().map_err(|_| malformed("sk"))?;
+        if is_to_send(app, pk, &event, now).await? {
+            let account: Id = pk
+                .strip_prefix("ACCOUNT#")
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| malformed("pk"))?;
+            notifications::wake(app, &account, &event).await?;
+            return Ok(true);
+        }
     }
     // An event or a count written since the index was read is due later.
     let mut expr = Expr::default();
@@ -139,8 +148,7 @@ async fn visit(app: &App, item: &Item, now: u64) -> Result<bool> {
 
 /// Whether the phones are still to be woken for the event an `OUTBOX` item
 /// names: it waits, and is at most 15 minutes old.
-async fn is_to_send(app: &App, pk: &str, event: &str, now: u64) -> Result<bool> {
-    let event: Id = event.parse().map_err(|_| malformed("sk"))?;
+async fn is_to_send(app: &App, pk: &str, event: &Id, now: u64) -> Result<bool> {
     let key = store::key(pk, format!("{EVENT_PREFIX}{event}"));
     let items = store::batch_get_in(app, notifications::table(app)?, vec![key]).await?;
     let Some(event) = items.first().map(StoredEvent::from_item).transpose()? else {

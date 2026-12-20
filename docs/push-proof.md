@@ -1,6 +1,6 @@
 # Proving that a Lambda role can send through FCM
 
-The push proof is a function on the dev stage that sends one Firebase Cloud Messaging (FCM) message as a Google service account, without a Google key stored anywhere. It shows that Google accepts the function's AWS role. Nothing in the service uses it.
+The push proof is a function on the dev stage that sends one Firebase Cloud Messaging (FCM) message as a Google service account, without a Google key stored anywhere. It shows that Google accepts the function's AWS role. The function runs as the role of the stage's notification sender, which [the design](design.md#waking-the-phones) describes, so a proof that passes shows that the sender's role is trusted too.
 
 It works in three calls to Google:
 
@@ -12,7 +12,7 @@ The service account is needed because Google does not list FCM among the [servic
 
 ## Setting up Google Cloud
 
-What Google holds is the OpenTofu module in `infra/google`: the APIs the proof calls, a custom role that may only send messages, the service account `fcm-sender` that holds it, the workload identity pool `chord-account` with its one AWS provider `aws-lambda`, and the grant that lets the AWS role act as the service account. Every predefined role that may send also manages topic subscriptions or more, which is why the role is a custom one. The names are the ones the function is given in `PushProof.cs`, so they are not to be changed in one place alone.
+What Google holds is the OpenTofu module in `infra/google`: the APIs the proof calls, a custom role that may only send messages, the service account `fcm-sender` that holds it, the workload identity pool `chord-account` with its one AWS provider `aws-lambda`, and the grant that lets the AWS role act as the service account. Every predefined role that may send also manages topic subscriptions or more, which is why the role is a custom one. The names are the ones the CDK app gives the stage's sender and the proof in `Firebase.cs`, so they are not to be changed in one place alone.
 
 The Deploy dev workflow applies it, after the CDK deploy, in a job of the `dev` environment. Nobody applies it from their own machine. The job signs in to AWS as the deploy job does, and to Google through workload identity federation with no key, as the service account `tofu-deployer`. It then runs `tofu init`, `tofu plan` and `tofu apply` in `infra/google`. CI formats and validates the module without reaching Google.
 
@@ -53,11 +53,10 @@ Google trusts the AWS role by its name. Whoever can create a role or deploy a fu
 
 ## Deploying the proof
 
-Set the variable `PUSH_PROOF` of the repository's `dev` environment to `true` and run the Deploy dev workflow. The main stack then also has:
+The dev stage always has the role `chord-account-push-sender-dev`, the notification sender's, which only Lambda may assume. Set the variable `PUSH_PROOF` of the repository's `dev` environment to `true` and run the Deploy dev workflow. The main stack then also has:
 
-- the role `chord-account-push-sender-dev`, which only Lambda may assume and which may only write to the function's log group;
 - the function `chord-account-push-proof-sender-dev`, with 256 MB and a 30 second timeout;
-- its log group, kept for a month;
+- its log group, kept for a month, which the sender's role may also write to;
 - the role `chord-account-push-proof-dev`, which GitHub's OIDC provider lets only the `dev` environment of this repository assume and which may only invoke the function, so the workflow below needs no other permission;
 - the stack output `PushProofFunction`, the function's name.
 
@@ -107,4 +106,4 @@ Any other answer says what failed:
 
 ## Removing it
 
-Set `PUSH_PROOF` to `false` and deploy the dev stage. On Google's side, what the module made stays until it is destroyed, which needs the state in the stage's bucket and a login as `tofu-deployer`; `tofu destroy -var-file=tfvars-dev.tfvars` in `infra/google` then ends the AWS role's access. For 30 days the pool can be restored with `gcloud iam workload-identity-pools undelete`, and until they have passed its id cannot be used for a new one.
+Set `PUSH_PROOF` to `false` and deploy the dev stage. On Google's side, what the module made stays until it is destroyed, which needs the state in the stage's bucket and a login as `tofu-deployer`; `tofu destroy -var-file=tfvars-dev.tfvars` in `infra/google` then ends the AWS role's access, which stops the notification sender of the stage as well. For 30 days the pool can be restored with `gcloud iam workload-identity-pools undelete`, and until they have passed its id cannot be used for a new one.

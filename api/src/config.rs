@@ -154,6 +154,9 @@ pub struct NotificationSettings {
     pub accounts: Accounts,
     /// What the service sends to, which are the registrations it takes.
     pub senders: Vec<PushSender>,
+    /// The URL of the queue messages to phones are put on. A service without
+    /// one has no sender and queues nothing.
+    pub queue: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +337,7 @@ fn notification_settings(lookup: &impl Fn(&str) -> Option<String>) -> Notificati
             })
             .into_iter()
             .collect(),
+        queue: set("CHORD_NOTIFICATIONS_QUEUE"),
     }
 }
 

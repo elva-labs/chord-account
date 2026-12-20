@@ -76,7 +76,8 @@ Repository variables, set under Settings, Secrets and variables, Actions, on the
 | `GH_APP_CLIENT_ID` | yes | The GitHub App's client id. The CDK app refuses a domain without it. |
 | `RESERVE_CONCURRENCY` | no | `true` makes the four functions reserve concurrency, which needs an account limit of at least 181 in `eu-north-1`. Unset, empty or `false`, they reserve none. |
 | `RELAY_ACCOUNTS` | no | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset or empty, none, and the relay is deployed but refuses every connection. |
-| `ALARM_EMAIL` | no | An address the topics for the alarms and the relay's budget send to. It has to confirm each subscription AWS mails it. Unset, the topics have no subscriber. |
+| `NOTIFICATION_ACCOUNTS` | no | The accounts notifications are on for, written as `RELAY_ACCOUNTS` is. Unset or empty, none. Synthesis refuses a list on a stage without a Firebase project, which production has not yet, and while the privacy page does not name Google, as [Notifications](#notifications) says. |
+| `ALARM_EMAIL` | no | An address the topics for the alarms and the budgets send to. It has to confirm each subscription AWS mails it. Unset, the topics have no subscriber. |
 
 One secret, on the `prod` environment:
 
@@ -101,6 +102,7 @@ Sign-in uses a GitHub App with no permissions. Its callback URL is `https://<dom
 3. Start the Deploy workflow by hand with the bootstrap option ticked. It bootstraps both regions and then deploys.
 4. Detach `AdministratorAccess` from the deploy role.
 5. Confirm that `https://<domain>/.well-known/openid-configuration` answers.
+6. Once billing lists the tag key `chord-cost`, up to a day after this deploy, activate it as [The budget](#the-budget) says.
 
 A deployment that is to serve needs an issuer that serves its discovery document and signing keys and that refuses a request without the origin secret. API Gateway reads both at the domain when it creates the sync API's authorizer, so the main stack waits until they answer there before creating it; the design's deployment section describes the wait. The authorizer also fetches the signing keys when it authorizes a request and caches them for up to two hours.
 
@@ -146,6 +148,7 @@ It has, of its own:
 - the GitHub OIDC provider, the deploy role, which only the `dev` environment can assume, and the CDK bootstrap;
 - a public hosted zone, whose name is the stage's domain, delegated from the parent domain's zone;
 - the Google side of the Deploy dev workflow's last job, which [the push proof](push-proof.md#what-google-trusts) describes: a workload identity pool and provider that trust the `dev` environment, and a service account it acts as, made once by hand in the Firebase project;
+- the activation of the cost tag `chord-cost`, as [The budget](#the-budget) says;
 - the `dev` environment of the repository, with the variables and the secrets below.
 
 It shares only the GitHub App, which has a callback URL for each domain, since the issuer sends its own in every request to GitHub. The stage has its own client secret of the App, so that either can be revoked alone.
@@ -157,7 +160,7 @@ The `dev` environment has no deployment branch rule. It holds these variables, w
 | `AWS_ACCOUNT_ID` | The dev account's id. |
 | `AWS_DEPLOY_ROLE_ARN` | The dev account's deploy role, which the workflow assumes and passes to the CDK app as `deployRole`. |
 | `ACCOUNT_DOMAIN` | The stage's domain, such as `chord-dev.example.com`. It is also the hosted zone's name. |
-| `RELAY_ACCOUNTS`, `ALARM_EMAIL` | As for production, and optional. The relay is always on for the probe's own account on this stage. |
+| `RELAY_ACCOUNTS`, `NOTIFICATION_ACCOUNTS`, `ALARM_EMAIL` | As for production, and optional. The relay is always on for the probe's own account on this stage. |
 | `GOOGLE_WORKLOAD_IDENTITY_PROVIDER` | The workload identity provider the Deploy dev workflow signs in to Google through, as `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`. |
 | `GOOGLE_SERVICE_ACCOUNT` | The email of the service account that job acts as. |
 | `PUSH_PROOF` | Optional. `true` adds the [push proof](push-proof.md), a function that shows its role can send to phones through Firebase Cloud Messaging. The CDK app receives it as the context value `pushProof`, and refuses it for production. With it, the stage also has the role the Push proof workflow assumes. |
@@ -280,8 +283,9 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_LIMIT_NOTIFICATIONS_PER_MINUTE` | Notification events created a minute: 10. |
 | `CHORD_LIMIT_NOTIFICATIONS_PER_DAY` | Notification events created a UTC day: 500. |
 | `CHORD_LIMIT_PUSH_REGISTRATIONS_PER_HOUR` | Changes of one phone's push registration an hour: 10. |
-| `CHORD_NOTIFICATIONS_ACCOUNTS` | The accounts notifications are on for, written as `CHORD_RELAY_ACCOUNTS` is. The CDK app does not set it, so they are `off` for every account. |
-| `CHORD_NOTIFICATIONS_ENVIRONMENT` | The Firebase project phones register for, `dev` or `production`. Unset, or with another value, no phone can register. The CDK app does not set it. |
+| `CHORD_NOTIFICATIONS_ACCOUNTS` | The accounts notifications are on for, written as `CHORD_RELAY_ACCOUNTS` is. The CDK app sets it from `notificationAccounts`; unset, they are `off` for every account. |
+| `CHORD_NOTIFICATIONS_ENVIRONMENT` | The Firebase project phones register for, `dev` or `production`. Unset, or with another value, no phone can register. The CDK app sets it on a stage with a Firebase project. |
+| `CHORD_NOTIFICATIONS_QUEUE` | The URL of the queue the API puts messages to phones on. Unset, it queues none and deletes the intent to wake phones alone. The CDK app sets it on a stage with a sender. |
 | `CHORD_RELAY_HOST` | `relay.<domain>`, which `GET /v1/relay` names. Unset, the relay is off for every account. |
 | `CHORD_RELAY_ACCOUNTS` | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset, none. A value that is neither also means none, and the function logs an error when it starts. |
 | `CHORD_RELAY_MIN_VERSION` | The oldest Chord version the relay accepts: `0.0.0` when unset. |
@@ -296,6 +300,7 @@ The sync API's role allows:
 | `dynamodb:Query` | The `sweep` index. |
 | `dynamodb:BatchGetItem`, `Query` | The notifications table. |
 | `dynamodb:PutItem`, `UpdateItem` | The notifications table, in the partitions whose `pk` begins `ACCOUNT#`, which leaves out the stop switch. |
+| `sqs:SendMessage` | The notifications' queue, on a stage with a sender. |
 | `s3:GetObject`, `PutObject` | Objects under `t/` and `a/`. |
 | `iot:DeleteConnection` | Any client of the AWS account's IoT in its region. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
@@ -319,6 +324,36 @@ It has 512 MB, a 5 minute timeout and, when `RESERVE_CONCURRENCY` is on, a reser
 
 ### The inbox worker
 
-The API's program, run as a function of its own, serves no request. Once a minute EventBridge invokes it with `{"source":"chord.inbox"}`, and it does what [the design](design.md#the-inbox-worker) describes. It is given `CHORD_ACCOUNT_TABLE`, which the program needs to start, `CHORD_NOTIFICATIONS_TABLE` and `RUST_LOG`. Its role allows `dynamodb:BatchGetItem` and `DeleteItem` on the notifications table, in the partitions whose `pk` begins `ACCOUNT#`, `dynamodb:Query` on the table's `due` index, and its own log group. It has 256 MB and a one minute timeout, and reserves no concurrency: the schedule is its only caller, and it deletes only what is still due, so two runs that overlap do no harm.
+The API's program, run as a function of its own, serves no request. Once a minute EventBridge invokes it with `{"source":"chord.inbox"}`, and it does what [the design](design.md#the-inbox-worker) describes. It is given `CHORD_ACCOUNT_TABLE`, `CHORD_NOTIFICATIONS_TABLE`, `RUST_LOG` and, on a stage with a sender, `CHORD_NOTIFICATIONS_QUEUE`. Its role allows `dynamodb:BatchGetItem` and `DeleteItem` on the notifications table, in the partitions whose `pk` begins `ACCOUNT#`, `dynamodb:Query` on the table's `due` index, `dynamodb:Query` on the account table in the partitions whose `pk` begins `ACCOUNT#` and for the attributes `pk`, `sk` and `push` alone, `sqs:SendMessage` on the queue where there is one, and its own log group. It has 256 MB and a one minute timeout, and reserves no concurrency: the schedule is its only caller, and it deletes only what is still due, so two runs that overlap do no harm.
 
-Each run logs how many items it visited, deleted, left and failed on. A metric filter on its log counts the lines `chord_inbox_long_due`, from a run that found an item due for more than 15 minutes, and `chord_inbox_unreadable`, from a run that could not read the index. An alarm notifies the `NotificationAlarms` topic, which `ALARM_EMAIL` subscribes to, when two of three minutes have such a line.
+Each run logs how many items it visited, deleted, left and failed on. A metric filter on its log counts the lines `chord_inbox_long_due`, from a run that found an item due for more than 15 minutes, `chord_inbox_unreadable`, from a run that could not read the index, and `chord_inbox_failed`, from a run that failed on an item, such as one whose messages it could not queue. An alarm notifies the `NotificationAlarms` topic, which `ALARM_EMAIL` subscribes to, when two of three minutes have such a line. Two more notify it when the function fails or times out in two minutes of three, and when it has not been invoked for five minutes.
+
+## Notifications
+
+On a stage with a Firebase project, the main stack has the queue of messages to phones, its dead-letter queue and the sender, as the design's [Waking the phones](design.md#waking-the-phones) describes. Only the dev stage has one, `chord-dev-30fd8`, which [the push proof](push-proof.md) set up. The CDK app takes the context value `notificationAccounts`, from `NOTIFICATION_ACCOUNTS`, written as `relayAccounts` is. Synthesis refuses it on a stage without a Firebase project, and on any stage while the privacy page in the asset the pages bucket is filled from lacks its entry for Google: exactly one list item that opens `<li id="recipient-google">` and names Google before it closes. CI synthesises the dev stage with `notificationAccounts=*` twice, once with that entry, given a stand-in when the page has none, which must pass, and once with the marker taken away, which must be refused.
+
+The queue keeps a message 15 minutes, hides one taken for three minutes, and after five receipts moves it to the dead-letter queue, which keeps it a day. Both are encrypted with SQS's own keys and refuse requests without TLS. An alarm notifies `NotificationAlarms` when the dead-letter queue holds any message.
+
+### The sender
+
+The API's program, run as a function of its own that the queue invokes with one message at a time and at most five at once. It reports a message it will try again as a failure of the batch and hides it for the wait. It has 256 MB, a 30 second timeout, and reserves no concurrency, since the queue's limit holds it. It is given `CHORD_ACCOUNT_TABLE`, `CHORD_NOTIFICATIONS_TABLE`, `CHORD_NOTIFICATIONS_QUEUE`, `CHORD_NOTIFICATIONS_ENVIRONMENT`, `RUST_LOG`, and the stage's `CHORD_PUSH_PROJECT`, `CHORD_PUSH_AUDIENCE` and `CHORD_PUSH_SERVICE_ACCOUNT`, which [the push proof](push-proof.md#what-the-function-is-given) describes. Each message's outcome is logged as a `chord_push` line, without an id or an address, but for two that name the line after themselves: `chord_push_refused`, when Google refused the service itself, its trust, its project or the message, and `chord_push_credentials`, when the function had no AWS credentials to show Google.
+
+It runs as the role `chord-account-push-sender-<stage>`, the name Google trusts, which the push proof's function shares where it is on. The role allows:
+
+| Actions | On |
+| --- | --- |
+| `dynamodb:BatchGetItem` | The account table, in the partitions whose `pk` begins `ACCOUNT#`, for `pk`, `sk`, `generation`, `push` and `ttl` alone. |
+| `dynamodb:UpdateItem` | The account table, in the same partitions, for `pk`, `sk` and `push` alone: it removes a registration. |
+| `dynamodb:BatchGetItem` | The notifications table, in the partitions `SENDER` and those whose `pk` begins `ACCOUNT#`, for every attribute but the envelope. |
+| `sqs:ReceiveMessage`, `DeleteMessage`, `ChangeMessageVisibility`, `GetQueueAttributes`, `GetQueueUrl` | The queue. |
+| `logs:CreateLogStream`, `PutLogEvents` | Its log group, and the push proof's where it is on. |
+
+An alarm notifies `NotificationAlarms` when it fails or times out in two minutes of three. Since the sender finishes with a message Google refused, a broken trust fails no invocation and fills no dead-letter queue, so a metric filter on its log counts the lines `chord_push_refused` and `chord_push_credentials`, and another alarm notifies `NotificationAlarms` when five minutes have any.
+
+### The stop switch
+
+The Notifications stop workflow, started by hand with the stage and `stop` or `clear`, puts or deletes the stop switch, the item `SENDER` `STOP` of the notifications table, and takes effect without a deploy. It runs in the stage's environment as the role `chord-account-push-stop`, `chord-account-push-stop-dev` on the dev stage, which may read the main stack's outputs to find the table and may put and delete items in the partition `SENDER` with the attributes `pk`, `sk` and `stopped`, and nothing else. IAM narrows a DynamoDB grant to a partition key and not to a sort key, so the role could write any sort key under `SENDER`; the stop switch is the only item there that the service reads, and an item without `due_pk` is in no index. The stack output `NotificationsTable` names the table. The role exists on every stage, with a sender or without.
+
+### The budget
+
+The edge stack has a budget of 50 dollars a month on the cost tag `chord-cost` with the value `notifications`, which the notifications table, the queues, the sender, the inbox worker and their log groups carry. It notifies the topic for the budget, which `ALARM_EMAIL` subscribes to, when the month's actual cost passes 80% of it and when its forecast passes all of it. A tag counts only once it is activated as a cost allocation tag, and until then the budget counts nothing. Activating it is a step made by hand, once for each AWS account, production's and the dev stage's: after the first deploy that tags a resource, and once billing lists the key `chord-cost`, which takes up to a day, activate it in the AWS console under Billing and Cost Management, Cost allocation tags. When the AWS account is a member of an organization, only the organization's management account can activate tags, so it is activated there. No workflow does this, and the deploy role has no permission for it.

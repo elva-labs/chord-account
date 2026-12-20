@@ -156,3 +156,26 @@ jobs:
             fi
             grep -q "${only#*:} is for a stage other than production" <<<"$refused"
           done
+          # A stage without a Firebase project refuses to turn notifications on.
+          if refused=$(npx cdk synth --ci -c domain=account.example.com -c hostedZone=example.com \
+            -c githubClientId=Iv1.example -c "notificationAccounts=*" 2>&1); then
+            echo "::error::Production synthesised with notifications on."
+            exit 1
+          fi
+          grep -q "notifications are turned on only on a stage with a Firebase project" <<<"$refused"
+          # The dev stage turns notifications on only with a privacy page that has its entry for Google. The page is
+          # given a stand-in entry when it has none, then has the entry's marker taken away.
+          dev=(-c stage=dev -c domain=chord-dev.example.com -c githubClientId=Iv1.example -c relayProbe=true
+            -c deployRole=arn:aws:iam::123456789012:role/chord-account-deploy -c "notificationAccounts=*")
+          grep -q 'id="recipient-google"' ../pages/privacy.html \
+            || perl -0pi -e 's|(\s*)<li><strong>GitHub</strong>|$1<li id="recipient-google"><strong>Google</strong> stands in for the entry.</li>$1<li><strong>GitHub</strong>|' ../pages/privacy.html
+          grep -q 'id="recipient-google"' ../pages/privacy.html
+          npx cdk synth --ci "${dev[@]}"
+          ! grep -rq DUMMY cdk.out || exit 1
+          perl -pi -e 's/ id="recipient-google"//' ../pages/privacy.html
+          if refused=$(npx cdk synth --ci "${dev[@]}" 2>&1); then
+            echo "::error::The dev stage synthesised with notifications on and a privacy page without its entry for Google."
+            exit 1
+          fi
+          grep -q 'notifications are turned on only once the privacy page the stack deploys has one entry' <<<"$refused"
+          git checkout -- ../pages/privacy.html
