@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::App;
 use crate::error::{ApiError, Result};
+use crate::feed::{generation_attr_is, generation_is};
 use crate::routes::transcripts;
 use crate::storage::{self, DELETE_KEYS};
 use crate::store::{
@@ -879,24 +880,6 @@ async fn update(
             }
             _ => Failed::Other(error.into()),
         })
-}
-
-/// The condition that `META` is at `generation`.
-fn generation_is(expr: &mut Expr, generation: u64) -> String {
-    let pk = expr.name("pk");
-    let condition = generation_attr_is(expr, "generation", generation);
-    format!("attribute_exists({pk}) AND {condition}")
-}
-
-/// The condition that the number `name` is `value`, absent counting as 0.
-fn generation_attr_is(expr: &mut Expr, name: &str, value: u64) -> String {
-    let name = expr.name(name);
-    let number = expr.value(store::n(value));
-    if value == 0 {
-        format!("(attribute_not_exists({name}) OR {name} = {number})")
-    } else {
-        format!("{name} = {number}")
-    }
 }
 
 fn due_is(expr: &mut Expr, due: u64) -> String {

@@ -154,7 +154,7 @@ pub fn signature_attrs(name: &str, signature: &HybridSignature) -> [(String, Att
     )
 }
 
-fn malformed(name: &str) -> ApiError {
+pub fn malformed(name: &str) -> ApiError {
     ApiError::internal(format!("an item's {name} is missing or malformed"))
 }
 
@@ -1605,9 +1605,22 @@ pub enum Range {
     Between(String, String),
 }
 
-/// One page of a query, read strongly consistent.
+/// One page of a query of the account table, read strongly consistent.
 pub async fn query_page(
     app: &App,
+    pk: &str,
+    range: &Range,
+    start: Option<Item>,
+    limit: Option<i32>,
+    keys_only: bool,
+) -> Result<(Vec<Item>, Option<Item>)> {
+    query_page_in(app, &app.config.table, pk, range, start, limit, keys_only).await
+}
+
+/// One page of a query of `table`, read strongly consistent.
+pub async fn query_page_in(
+    app: &App,
+    table: &str,
     pk: &str,
     range: &Range,
     start: Option<Item>,
@@ -1633,7 +1646,7 @@ pub async fn query_page(
     let mut query = app
         .db
         .query()
-        .table_name(&app.config.table)
+        .table_name(table)
         .key_condition_expression(condition)
         .set_expression_attribute_names(expr.names())
         .set_expression_attribute_values(expr.values())
@@ -1675,14 +1688,30 @@ pub struct Collected<T> {
 /// 1 MB, so this bounds the bytes a page reads.
 const READ_QUERIES: usize = 32;
 
+/// A page of the account table, read as [`collect_in`] reads one.
+pub async fn collect<T>(
+    app: &App,
+    pk: &str,
+    range: &Range,
+    after_sk: Option<&str>,
+    max_items: usize,
+    max_bytes: usize,
+    read: impl FnMut(&Item) -> Result<Option<(T, usize)>>,
+) -> Result<Collected<T>> {
+    let table = &app.config.table;
+    collect_in(app, table, pk, range, after_sk, max_items, max_bytes, read).await
+}
+
 /// Reads the range after `after_sk` into up to `max_items` values and about
 /// `max_bytes`. `read` turns an item into a value and its weight, or skips it
 /// with `None`. A page reads at most the configured number of items and
 /// `READ_QUERIES` queries, skipped items included, and stops there with
 /// `more` set, so it can hold fewer values than asked for, or none, while
 /// `last_sk` still moves on.
-pub async fn collect<T>(
+#[allow(clippy::too_many_arguments)]
+pub async fn collect_in<T>(
     app: &App,
+    table: &str,
     pk: &str,
     range: &Range,
     after_sk: Option<&str>,
@@ -1709,7 +1738,7 @@ pub async fn collect<T>(
         let left = budget - items_read;
         let limit = if skipped { left } else { wanted.min(left) };
         let limit = i32::try_from(limit).unwrap_or(i32::MAX);
-        let (page, next) = query_page(app, pk, range, start, Some(limit), false).await?;
+        let (page, next) = query_page_in(app, table, pk, range, start, Some(limit), false).await?;
         queries += 1;
         let count = page.len();
         for (index, item) in page.iter().enumerate() {
@@ -1743,8 +1772,15 @@ pub async fn collect<T>(
     }
 }
 
-/// Reads the items with these keys, strongly consistent, in no order.
+/// Reads the account table's items with these keys, strongly consistent, in
+/// no order.
 pub async fn batch_get(app: &App, keys: Vec<Item>) -> Result<Vec<Item>> {
+    batch_get_in(app, &app.config.table, keys).await
+}
+
+/// Reads the items of `table` with these keys, strongly consistent, in no
+/// order.
+pub async fn batch_get_in(app: &App, table: &str, keys: Vec<Item>) -> Result<Vec<Item>> {
     let mut items = Vec::new();
     for chunk in keys.chunks(100) {
         let mut pending = Some(
@@ -1758,15 +1794,15 @@ pub async fn batch_get(app: &App, keys: Vec<Item>) -> Result<Vec<Item>> {
             let output = app
                 .db
                 .batch_get_item()
-                .request_items(&app.config.table, request)
+                .request_items(table, request)
                 .send()
                 .await?;
             if let Some(mut responses) = output.responses {
-                items.extend(responses.remove(&app.config.table).unwrap_or_default());
+                items.extend(responses.remove(table).unwrap_or_default());
             }
             pending = output
                 .unprocessed_keys
-                .and_then(|mut unprocessed| unprocessed.remove(&app.config.table))
+                .and_then(|mut unprocessed| unprocessed.remove(table))
                 .filter(|left| !left.keys.is_empty());
             if pending.is_some() {
                 attempt += 1;
