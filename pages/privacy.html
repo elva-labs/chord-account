@@ -49,6 +49,16 @@
         <li>A list of recent changes, so your other machines can catch up, and hourly counts of requests for rate limits.</li>
       </ul>
 
+      <h3>Notifications on your phone</h3>
+      <p>When a session on one of your computers waits for you, Chord can wake your phone so that it shows a notification. Notifications are not yet offered to every account. Where they are not offered, the server stores none of what follows, and nothing is sent to Google. Where they are offered, they are off until you turn them on for a phone. With them on, the server stores:</p>
+      <ul>
+        <li>For the phone: the address Google's messaging service gave it, which service and build it is for, when it was registered and last refreshed, and for two hours how many times it changed it. A removed address is kept for 35 days in the database's history.</li>
+        <li>For each event: a random id, which computer created it, whether it is waiting, seen or done, when it was created and when it expires, and an encrypted envelope of a fixed size. An event is deleted within 24 hours.</li>
+        <li>For each message to a phone: your account id, the event's id and the phone's id, for at most 15 minutes while it waits to be sent, or for a day when it could not be sent.</li>
+        <li>How many events your account created in its latest minute and that day, written over by each new event.</li>
+      </ul>
+      <p>What the event is about, the session's title, the project, the machine's name and any text are in the envelope, which only your devices can open. The server sees when your sessions wait for you and how soon you react, and from what your computer syncs at the same moment it can often tell which session an event belongs to and whether a turn finished. It does not learn its title, its project or any words.</p>
+
       <h2>What the server stores and cannot read</h2>
       <p>The contents of your settings, agents, session details, project names and repository addresses, notes, transcripts, images and the names of machines and phones are stored only as ciphertext. The server sees how large each one is.</p>
 
@@ -67,6 +77,7 @@
       <ul>
         <li><strong>Amazon Web Services</strong> hosts the service. Data is stored in the Stockholm region (eu-north-1). Requests pass through Amazon's worldwide network, and some of its settings are managed in the United States. <mark class="todo">[processor agreement and safeguards for transfers outside the EU/EEA]</mark></li>
         <li><strong>GitHub</strong> signs you in, and knows that you signed in to Chord. Its own privacy statement applies.</li>
+        <li id="recipient-google"><strong>Google</strong>, only where notifications are offered and only for a phone that has them on, delivers the messages that wake the phone, through Firebase Cloud Messaging. Where notifications are not offered, Google gets nothing. For each message it gets the phone's address, the random id of the event, its priority, how long it may wait, and the time it is sent. It does not get your account id, a device id or anything the event says. Its services on the phone also tell it whether the message arrived, and about the phone and its network. If you are signed in to Google on the phone, Google can tell that you use Chord and when your sessions waited. Turning notifications off for the phone stops this. <mark class="todo">[Google's processor terms and safeguards for transfers outside the EU/EEA]</mark></li>
         <li><mark class="todo">[anyone else with access, and whether data is disclosed on legal request]</mark></li>
       </ul>
 
@@ -82,6 +93,7 @@
         <li>The ticket for a phone's sign-in token: one minute.</li>
         <li>An upload that was never finished: about a day.</li>
         <li>Request counts: two hours.</li>
+        <li>A notification event: until it expires, and 24 hours at most. A message to a phone, with your account id, the event's id and the phone's id: 15 minutes, or a day if it could not be sent.</li>
       </ul>
       <p>Removal after these periods can take up to a few days longer. <mark class="todo">[database and file backups, and log retention, if any]</mark></p>
 
