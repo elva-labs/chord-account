@@ -34,6 +34,12 @@ jobs:
           name: api
           path: out/api
           if-no-files-found: error
+      - run: build/build-push-proof.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: push-proof
+          path: out/push-proof
+          if-no-files-found: error
 
   issuer:
     name: Build the issuer
@@ -64,6 +70,7 @@ jobs:
       GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
       RELAY_ACCOUNTS: ${{ vars.RELAY_ACCOUNTS }}
       ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
+      PUSH_PROOF: ${{ vars.PUSH_PROOF }}
     defaults:
       run:
         working-directory: infra
@@ -86,8 +93,12 @@ jobs:
         with:
           name: issuer
           path: out/issuer
+      - uses: actions/download-artifact@v8
+        with:
+          name: push-proof
+          path: out/push-proof
       # Artifacts lose file modes, and Lambda runs bootstrap as an executable.
-      - run: chmod +x ../out/api/bootstrap ../out/issuer/bootstrap
+      - run: chmod +x ../out/api/bootstrap ../out/issuer/bootstrap ../out/push-proof/bootstrap
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
@@ -107,7 +118,7 @@ jobs:
         run: >-
           npx cdk deploy "ChordAccountEdge-$STAGE" "ChordAccount-$STAGE" --ci --require-approval never
           -c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "githubClientId=$GH_APP_CLIENT_ID"
-          -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL" -c relayProbe=true
+          -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL" -c relayProbe=true -c "pushProof=$PUSH_PROOF"
       - name: Store the GitHub App client secret
         env:
           CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}

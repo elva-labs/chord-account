@@ -685,9 +685,12 @@ name = "chord-account-api"
 version = "0.1.0"
 dependencies = [
  "aws-config",
+ "aws-credential-types",
  "aws-sdk-dynamodb",
  "aws-sdk-iotdataplane",
  "aws-sdk-s3",
+ "aws-sigv4",
+ "aws-smithy-types",
  "base64 0.23.1",
  "chord-account-wire",
  "ed25519-dalek",
@@ -695,6 +698,7 @@ dependencies = [
  "jsonwebtoken",
  "lambda_runtime",
  "ml-dsa",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

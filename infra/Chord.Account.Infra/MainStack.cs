@@ -145,6 +145,12 @@ internal sealed class MainStack : Stack
         {
             _ = new CfnOutput(this, "SigningKey", new CfnOutputProps { Value = storage.SigningKey.KeyArn });
         }
+
+        if (settings.PushProof)
+        {
+            var proof = new PushProof(this, "PushProof", settings, CodePath(settings, "push-proof"));
+            _ = new CfnOutput(this, "PushProofFunction", new CfnOutputProps { Value = proof.Function.FunctionName });
+        }
     }
 
     private ServiceFunction Issuer(Settings settings, Storage storage, string issuerUrl, string originSecret)
