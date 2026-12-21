@@ -406,7 +406,7 @@ internal static partial class Checks
         var policies = main.OfType("AWS::S3::BucketPolicy").ToList();
         var buckets = main.OfType("AWS::S3::Bucket").ToList();
         var state = buckets.Where(bucket => Short(bucket.Id).StartsWith("TofuState", StringComparison.Ordinal)).ToList();
-        Require(buckets.Count == (settings.IsProduction ? 2 : 3), $"there are {(settings.IsProduction ? "two" : "three")} buckets");
+        Require(buckets.Count == 3, "there are three buckets");
         TofuState(main, settings, state);
         foreach (var (id, resource) in buckets)
         {
@@ -439,19 +439,11 @@ internal static partial class Checks
     }
 
     /// <summary>
-    /// The bucket for the OpenTofu state is on every stage but production, whatever the push proof is set to, and
+    /// The bucket for the OpenTofu state is on every stage, whatever the push proof is set to, and
     /// nothing in the stack is granted access to it.
     /// </summary>
     private static void TofuState(Template main, Settings settings, List<(string Id, JsonNode Resource)> state)
     {
-        if (settings.IsProduction)
-        {
-            Require(state.Count == 0 && !main.Resources.Any(resource =>
-                    resource.Value!.ToJsonString().Contains("tofu-state", StringComparison.Ordinal)),
-                "production has no bucket for OpenTofu state");
-            return;
-        }
-
         Require(state.Count == 1, "there is one bucket for OpenTofu state");
         var (id, bucket) = state.Single();
         var properties = bucket["Properties"]!;
