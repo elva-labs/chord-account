@@ -158,7 +158,7 @@ jobs:
           done
           # A stage without a Firebase project refuses to turn notifications on.
           if refused=$(npx cdk synth --ci -c domain=account.example.com -c hostedZone=example.com \
-            -c githubClientId=Iv1.example -c "notificationAccounts=*" 2>&1); then
+            -c githubClientId=Iv1.example -c googleProvider= -c googleServiceAccount= -c "notificationAccounts=*" 2>&1); then
             echo "::error::Production synthesised with notifications on."
             exit 1
           fi
@@ -168,10 +168,20 @@ jobs:
             -c deployRole=arn:aws:iam::123456789012:role/chord-account-deploy)
           provider=projects/987654321012/locations/global/workloadIdentityPools/github/providers/chord-account
           deployer=tofu-deployer@chord-prod-32e67.iam.gserviceaccount.com
-          for partial in googleProvider="$provider" googleServiceAccount="$deployer"; do
-            npx cdk synth --ci "${prod[@]}" -c "$partial"
+          without_sender() {
+            npx cdk synth --ci "${prod[@]}" -c "googleProvider=$1" -c "googleServiceAccount=$2"
             ! grep -q CHORD_PUSH_PROJECT cdk.out/ChordAccount.template.json || exit 1
-          done
+          }
+          without_sender "" ""
+          without_sender "$provider" ""
+          without_sender "" "$deployer"
+          # A configured provider must name the project by number.
+          if refused=$(npx cdk synth --ci "${prod[@]}" -c "googleProvider=${provider/987654321012/chord-prod-32e67}" \
+            -c "googleServiceAccount=$deployer" 2>&1); then
+            echo "::error::Production synthesised with a malformed Google provider."
+            exit 1
+          fi
+          grep -q 'The Google provider and deployer must name the production bootstrap' <<<"$refused"
           prod+=(-c googleProvider="$provider" -c googleServiceAccount="$deployer")
           npx cdk synth --ci "${prod[@]}"
           jq -e 'any(.Resources[] | .Properties.Environment.Variables?;

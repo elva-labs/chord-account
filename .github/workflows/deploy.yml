@@ -73,7 +73,7 @@ jobs:
     needs: [api, issuer]
     runs-on: ubuntu-26.04
     environment: prod
-    # Environment variables become available in this job, after job conditions are evaluated.
+    # This job can read the prod environment's variables after job conditions are evaluated.
     outputs:
       google: ${{ vars.GOOGLE_WORKLOAD_IDENTITY_PROVIDER != '' && vars.GOOGLE_SERVICE_ACCOUNT != '' }}
     permissions:

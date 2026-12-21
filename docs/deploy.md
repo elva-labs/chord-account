@@ -338,7 +338,7 @@ The queue keeps a message 15 minutes, hides one taken for three minutes, and aft
 
 ### Setting up production Firebase
 
-The owner runs these commands once in the existing Firebase project. The GitHub pool must have only this provider because the service account grant applies across the pool. Keep the `prod` environment restricted to `main`. Its jobs can change IAM policies in the project.
+The owner runs these commands once in the existing Firebase project. Keep only this provider in the GitHub pool because another provider in the pool could issue the same subject. Keep the `prod` environment restricted to `main`. Its jobs can change IAM policies in the project.
 
 ```sh
 project=chord-prod-32e67
@@ -352,7 +352,7 @@ gcloud iam workload-identity-pools providers create-oidc chord-account \
   --project="$project" --location=global --workload-identity-pool=github \
   --issuer-uri="https://token.actions.githubusercontent.com" \
   --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.environment=assertion.environment" \
-  --attribute-condition="assertion.repository=='elva-labs/chord-account' && assertion.environment=='prod'"
+  --attribute-condition="assertion.repository_id=='1476021588' && assertion.repository_owner_id=='104144722' && assertion.environment=='prod' && assertion.ref=='refs/heads/main'"
 
 gcloud iam service-accounts create tofu-deployer --project="$project" --display-name="Applies infra/google from the Deploy workflow"
 for role in roles/serviceusage.serviceUsageAdmin roles/iam.roleAdmin roles/iam.serviceAccountAdmin roles/iam.workloadIdentityPoolAdmin roles/resourcemanager.projectIamAdmin; do
@@ -360,7 +360,7 @@ for role in roles/serviceusage.serviceUsageAdmin roles/iam.roleAdmin roles/iam.s
 done
 gcloud iam service-accounts add-iam-policy-binding "$deployer" --project="$project" \
   --role=roles/iam.workloadIdentityUser \
-  --member="principalSet://iam.googleapis.com/$pool/attribute.environment/prod"
+  --member="principal://iam.googleapis.com/$pool/subject/repo:elva-labs@104144722/chord-account@1476021588:environment:prod"
 
 echo "GOOGLE_WORKLOAD_IDENTITY_PROVIDER=$pool/providers/chord-account"
 echo "GOOGLE_SERVICE_ACCOUNT=$deployer"
