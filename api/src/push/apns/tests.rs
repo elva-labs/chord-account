@@ -30,6 +30,20 @@ async fn secrets() -> (Client, VerifyingKey) {
                     return;
                 }
             }
+            let metadata;
+            let body = if request
+                .windows(b"DescribeSecret".len())
+                .any(|w| w == b"DescribeSecret")
+            {
+                metadata = if request.ends_with(br#""empty"}"#) {
+                    "{}".to_owned()
+                } else {
+                    json!({"VersionIdsToStages":{"version":["AWSCURRENT"]}}).to_string()
+                };
+                &metadata
+            } else {
+                &body
+            };
             let answer = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -202,4 +216,42 @@ async fn http2_alert_and_answers() {
     }
     drop(sender);
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_api_only_offers_environments_with_a_current_secret() {
+    let (client, _) = secrets().await;
+    for mask in 0..8 {
+        let mut offered = Vec::new();
+        if mask & 1 != 0 {
+            offered.push(PushSender {
+                provider: PushProvider::Fcm,
+                environment: PushEnvironment::Dev,
+                address_versions: vec![1],
+            });
+        }
+        let lookup = |name: &str| match name {
+            "CHORD_APNS_SANDBOX_SECRET_ARN" if mask & 2 != 0 => Some("sandbox".into()),
+            "CHORD_APNS_PRODUCTION_SECRET_ARN" => {
+                Some(if mask & 4 != 0 { "production" } else { "empty" }.into())
+            }
+            _ => None,
+        };
+        let senders = configure(&mut offered, lookup, || client.clone())
+            .await
+            .unwrap();
+        assert!(senders.is_empty());
+        assert_eq!(offered.len(), (mask as u32).count_ones() as usize);
+        for (bit, env) in [
+            (2, PushEnvironment::Sandbox),
+            (4, PushEnvironment::Production),
+        ] {
+            assert_eq!(
+                offered.iter().any(|s| s.provider == PushProvider::Apns
+                    && s.environment == env
+                    && s.address_versions == [1]),
+                mask & bit != 0
+            );
+        }
+    }
 }

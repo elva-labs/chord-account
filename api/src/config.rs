@@ -312,7 +312,7 @@ fn accounts(lookup: &impl Fn(&str) -> Option<String>, name: &str) -> Accounts {
 
 /// The notifications' settings. `CHORD_NOTIFICATIONS_ENVIRONMENT` names the
 /// Firebase project the service has a sender for, `dev` or `production`.
-/// Unset, or with another value, it has none and takes no registration.
+/// The APNs entries depend on secret metadata checked at startup.
 fn notification_settings(lookup: &impl Fn(&str) -> Option<String>) -> NotificationSettings {
     let set = |name: &str| lookup(name).filter(|value| !value.is_empty());
     let environment = match set("CHORD_NOTIFICATIONS_ENVIRONMENT").as_deref() {
@@ -321,7 +321,7 @@ fn notification_settings(lookup: &impl Fn(&str) -> Option<String>) -> Notificati
         Some("production") => Some(PushEnvironment::Production),
         Some(_) => {
             tracing::error!(
-                "CHORD_NOTIFICATIONS_ENVIRONMENT is not dev or production, so no phone registers"
+                "CHORD_NOTIFICATIONS_ENVIRONMENT is not dev or production, so no Android phone registers"
             );
             None
         }

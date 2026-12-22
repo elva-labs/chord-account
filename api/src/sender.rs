@@ -1,19 +1,19 @@
 //! The sender: the API's program run on messages from the queue, one at a
-//! time. Before each message to FCM it reads the stop switch, the event, the
-//! account and both devices, and drops what no longer stands. What FCM
+//! time. Before each message to a provider it reads the stop switch, the event, the
+//! account and both devices, and drops what no longer stands. What the provider
 //! answers decides whether the message is done, tried again later, or the
 //! phone's registration removed.
 //!
 //! Nothing it logs or returns holds an id, an address, a token or anything
 //! of an event but its state: each line names an outcome and, for a
-//! refusal, Google's status and code.
+//! refusal, the provider's status and public code.
 
 use std::collections::HashMap;
 
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::KeysAndAttributes;
 use chord_account_wire::{
-    NotificationState, NotificationsCapability, NotificationsState, PushRegistration,
+    NotificationState, NotificationsCapability, NotificationsState, PushProvider, PushRegistration,
 };
 use serde_json::{Value, json};
 
@@ -134,9 +134,6 @@ fn failed(now: u64, ends: Option<u64>, error: &ApiError) -> Outcome {
 
 /// Sends the message when everything it depends on still stands.
 async fn deliver(app: &App, message: &Message, now: u64) -> Outcome {
-    let Some(push) = &app.push else {
-        return failed(now, None, &ApiError::internal("the function has no sender"));
-    };
     let (stopped, event) = match read_inbox(app, message).await {
         Ok(read) => read,
         Err(error) => return failed(now, None, &error),
@@ -150,8 +147,8 @@ async fn deliver(app: &App, message: &Message, now: u64) -> Outcome {
     if event.state != NotificationState::Waiting {
         return dropped("ended");
     }
-    let ends = event.created + WAKE_SECONDS;
-    if now >= ends || now >= event.expires {
+    let ends = (event.created + WAKE_SECONDS).min(event.expires);
+    if now >= ends {
         return dropped("expired");
     }
     let phone = match read_account(app, message, &event, now).await {
@@ -159,23 +156,44 @@ async fn deliver(app: &App, message: &Message, now: u64) -> Outcome {
         Ok(Err(reason)) => return dropped(reason),
         Err(error) => return failed(now, Some(ends), &error),
     };
-    if !takes(app, &phone) {
+    let capability = NotificationsCapability {
+        state: NotificationsState::On,
+        senders: app.config.notifications.senders.clone(),
+    };
+    let to = &phone.registration;
+    if !capability.takes(to) {
         return dropped("no_sender");
     }
     if phone.refreshed + STALE_AFTER <= now {
-        if let Err(error) = unregister(app, message, &phone, true).await {
+        if let Err(error) = unregister(app, message, &phone).await {
             tracing::warn!(?error, "a stale registration was not removed");
         }
         return dropped("stale");
     }
-    let to = RegistrationToken::new(phone.address.clone());
-    let result = push
-        .send_within(&to, &message.event.to_string(), ends - now)
-        .await;
+    let result = match to.provider {
+        PushProvider::Fcm => {
+            let Some(sender) = &app.fcm else {
+                return dropped("no_sender");
+            };
+            let token = RegistrationToken::new(to.address.clone());
+            sender
+                .send_within(&token, &message.event.to_string(), ends - now)
+                .await
+        }
+        PushProvider::Apns => {
+            let Some(sender) = app.apns.get(&to.environment) else {
+                return dropped("no_sender");
+            };
+            sender
+                .send(&to.address, phone.refreshed, message.event, ends)
+                .await
+        }
+        PushProvider::Unknown => return dropped("no_sender"),
+    };
     answered(app, message, &phone, result, now, ends).await
 }
 
-/// Acts on what FCM, or Google before it, answered.
+/// Acts on the provider’s answer.
 async fn answered(
     app: &App,
     message: &Message,
@@ -184,18 +202,23 @@ async fn answered(
     now: u64,
     ends: u64,
 ) -> Outcome {
+    let provider = match phone.registration.provider {
+        PushProvider::Fcm => "fcm",
+        PushProvider::Apns => "apns",
+        PushProvider::Unknown => "unknown",
+    };
     let later = |at| Outcome::Later {
         at,
         ends: Some(ends),
     };
     match result {
         Ok(()) => {
-            tracing::info!(outcome = "accepted", "chord_push");
+            tracing::info!(outcome = "accepted", provider, "chord_push");
             Outcome::Done
         }
         Err(PushError::Unregistered) => {
-            tracing::info!(outcome = "unregistered", "chord_push");
-            if let Err(error) = unregister(app, message, phone, false).await {
+            tracing::info!(outcome = "unregistered", provider, "chord_push");
+            if let Err(error) = unregister(app, message, phone).await {
                 tracing::warn!(?error, "an unregistered address was not removed");
             }
             Outcome::Done
@@ -232,21 +255,14 @@ async fn answered(
             later(now + FAILURE_WAIT)
         }
         Err(PushError::InvalidArgument) => {
-            tracing::warn!(
-                outcome = "refused",
-                step = "send",
-                status = 400,
-                code = "INVALID_ARGUMENT",
-                "chord_push"
-            );
+            tracing::warn!(outcome = "invalid_argument", provider, "chord_push");
             Outcome::Done
         }
-        // Google refused the service itself, its trust or its project, so
-        // other messages are likely refused too. The line has a name of its
-        // own, which the sender's alarm counts.
+        // A provider refusal can affect every message. The alarm counts it.
         Err(PushError::Refused { step, status, code }) => {
             tracing::error!(
                 outcome = "refused",
+                provider,
                 step = step.name(),
                 status,
                 code = code.as_deref().unwrap_or(""),
@@ -282,13 +298,10 @@ async fn read_inbox(app: &App, message: &Message) -> Result<(bool, Option<Stored
 }
 
 /// A phone's registration as the sender reads it.
-#[derive(Debug, Clone)]
 struct Registration {
-    provider: String,
-    environment: String,
-    address_version: u32,
-    address: String,
+    registration: PushRegistration,
     refreshed: u64,
+    held: Item,
 }
 
 /// The phone's registration, or why the message is dropped: the account is
@@ -342,45 +355,30 @@ async fn read_account(
     let Some(push) = phone.opt_map("push")? else {
         return Ok(Err("unregistered"));
     };
+    let Ok(registration) = serde_json::from_value(json!({
+        "provider": push.str("provider")?,
+        "environment": push.str("environment")?,
+        "address_version": push.small("address_version")?,
+        "address": push.str("address")?,
+    })) else {
+        return Ok(Err("no_sender"));
+    };
     Ok(Ok(Registration {
-        provider: push.str("provider")?.to_owned(),
-        environment: push.str("environment")?.to_owned(),
-        address_version: push.small("address_version")?,
-        address: push.str("address")?.to_owned(),
+        registration,
         refreshed: push.num("refreshed")?,
+        held: push.clone(),
     }))
 }
 
-/// Whether this service sends to the registration's provider, environment
-/// and address version.
-fn takes(app: &App, phone: &Registration) -> bool {
-    let registration = serde_json::from_value::<PushRegistration>(json!({
-        "provider": phone.provider,
-        "environment": phone.environment,
-        "address_version": phone.address_version,
-        "address": "",
-    }));
-    let capability = NotificationsCapability {
-        state: NotificationsState::On,
-        senders: app.config.notifications.senders.clone(),
-    };
-    registration.is_ok_and(|registration| capability.takes(&registration))
-}
-
-/// Removes the phone's registration on the condition that its item still
-/// holds the address that was sent to, and for a stale one that it was not
-/// refreshed since.
-async fn unregister(app: &App, message: &Message, phone: &Registration, stale: bool) -> Result<()> {
+/// A new registration can reuse the same address under another provider,
+/// environment or refresh time. Only remove the map that was read.
+async fn unregister(app: &App, message: &Message, phone: &Registration) -> Result<()> {
     let mut expr = Expr::default();
     let push = expr.name("push");
-    let address = expr.name("address");
-    let held = expr.value(store::s(&phone.address));
-    let mut condition = format!("{push}.{address} = {held}");
-    if stale {
-        let refreshed = expr.name("refreshed");
-        let at = expr.value(store::n(phone.refreshed));
-        condition = format!("{condition} AND {push}.{refreshed} = {at}");
-    }
+    let held = expr.value(aws_sdk_dynamodb::types::AttributeValue::M(
+        phone.held.clone(),
+    ));
+    let condition = format!("{push} = {held}");
     let key = store::key(
         store::pk(&message.account),
         store::device_sk(&message.phone),

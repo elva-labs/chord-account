@@ -2,8 +2,11 @@
 //! Only the sender reads the signing material. The cache holds the signed
 //! token, so rotation takes effect on renewal.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use aws_sdk_secretsmanager::Client;
-use chord_account_wire::{Id, PushEnvironment};
+use chord_account_wire::{APNS_DEVICE_TOKEN, Id, PushEnvironment, PushProvider, PushSender};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
@@ -45,6 +48,56 @@ fn sign(secret: &str, now: u64) -> Result<Token, PushError> {
         authorization,
         issued: now,
     })
+}
+
+/// The API gets only the secret ARN and can check for a current version
+/// without reading its contents. Only the sending function gets a topic.
+pub async fn configure(
+    offered: &mut Vec<PushSender>,
+    lookup: impl Fn(&str) -> Option<String>,
+    client: impl Fn() -> Client,
+) -> Result<HashMap<PushEnvironment, Arc<Sender>>, PushError> {
+    let mut senders = HashMap::new();
+    for (name, environment) in [
+        ("SANDBOX", PushEnvironment::Sandbox),
+        ("PRODUCTION", PushEnvironment::Production),
+    ] {
+        let Some(secret) =
+            lookup(&format!("CHORD_APNS_{name}_SECRET_ARN")).filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        let secrets = client();
+        if let Some(topic) = lookup(&format!("CHORD_APNS_{name}_TOPIC")).filter(|v| !v.is_empty()) {
+            let sender = Sender::new(environment, topic, secret, secrets, Clock::System)?;
+            senders.insert(environment, Arc::new(sender));
+        } else {
+            let request = secrets.describe_secret().secret_id(secret).send();
+            let ready = tokio::time::timeout(std::time::Duration::from_secs(2), request)
+                .await
+                .is_ok_and(|answer| {
+                    answer.is_ok_and(|metadata| {
+                        metadata.deleted_date().is_none()
+                            && metadata.version_ids_to_stages().is_some_and(|versions| {
+                                versions
+                                    .values()
+                                    .flatten()
+                                    .any(|label| label == "AWSCURRENT")
+                            })
+                    })
+                });
+            if !ready {
+                tracing::warn!(environment = name, "APNs has no current secret available");
+                continue;
+            }
+        }
+        offered.push(PushSender {
+            provider: PushProvider::Apns,
+            environment,
+            address_versions: vec![APNS_DEVICE_TOKEN],
+        });
+    }
+    Ok(senders)
 }
 
 pub struct Sender {

@@ -1099,6 +1099,69 @@ async fn a_push_registration() {
 }
 
 #[tokio::test]
+async fn the_apple_environments_are_independent_of_firebase() {
+    let Some(mut account) = inbox(&[]).await else {
+        return;
+    };
+    let mut apple = PushRegistration {
+        provider: PushProvider::Apns,
+        environment: PushEnvironment::Sandbox,
+        address_version: chord_account_wire::APNS_DEVICE_TOKEN,
+        address: "01Ab".into(),
+    };
+    account
+        .push(PHONE, &apple)
+        .await
+        .error(400, ErrorCode::BadRequest);
+    for environment in [PushEnvironment::Sandbox, PushEnvironment::Production] {
+        let sender = chord_account_wire::PushSender {
+            provider: PushProvider::Apns,
+            environment,
+            address_versions: vec![1],
+        };
+        account.app.config.notifications.senders = vec![sender.clone()];
+        let response: chord_account_wire::Account =
+            account.get(device(HOST), "/v1/account").await.ok(200);
+        assert_eq!(response.notifications.unwrap().senders, [sender]);
+        apple.environment = environment;
+        account.push(PHONE, &apple).await.ok::<Value>(200);
+        let mut wrong = apple.clone();
+        wrong.environment = if environment == PushEnvironment::Sandbox {
+            PushEnvironment::Production
+        } else {
+            PushEnvironment::Sandbox
+        };
+        account
+            .push(PHONE, &wrong)
+            .await
+            .error(400, ErrorCode::BadRequest);
+        for address in ["0", "zz", "00/0"] {
+            let bad = PushRegistration {
+                address: address.into(),
+                ..apple.clone()
+            };
+            account
+                .push(PHONE, &bad)
+                .await
+                .error(400, ErrorCode::BadRequest);
+        }
+        account
+            .push(PHONE, &address("01Ab"))
+            .await
+            .error(400, ErrorCode::BadRequest);
+    }
+    account.app.config.notifications.senders.clear();
+    assert_eq!(
+        account.notifications_state().await,
+        Some(NotificationsState::Off)
+    );
+    account
+        .push(PHONE, &apple)
+        .await
+        .error(404, ErrorCode::NotFound);
+}
+
+#[tokio::test]
 async fn registrations_the_service_has_no_sender_for() {
     let Some(account) = inbox(&[]).await else {
         return;

@@ -52,7 +52,12 @@ pub struct App {
     /// Where messages to phones are queued.
     pub queue: Queue,
     /// What sends them to FCM, in the sender's function alone.
-    pub push: Option<std::sync::Arc<push::Sender>>,
+    pub fcm: Option<std::sync::Arc<push::Sender>>,
+    /// Each Apple environment has its own signing key and connection pool.
+    pub apns: std::collections::HashMap<
+        chord_account_wire::PushEnvironment,
+        std::sync::Arc<push::apns::Sender>,
+    >,
     pub config: Config,
     pub clock: Clock,
 }
