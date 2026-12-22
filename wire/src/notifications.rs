@@ -40,6 +40,9 @@ pub const FCM_REGISTRATION_TOKEN: u32 = 1;
 /// installation id. No sender takes it.
 pub const FCM_INSTALLATION_ID: u32 = 2;
 
+/// The [`PushRegistration::address_version`] of an APNs device token.
+pub const APNS_DEVICE_TOKEN: u32 = 1;
+
 /// What the service has of notifications, in [`crate::Account`]. A service
 /// from before notifications sends none, and a Chord then creates no events
 /// and registers no phone.
@@ -61,12 +64,11 @@ impl NotificationsCapability {
         )
     }
 
-    /// Whether the service takes `registration`. A provider or an
-    /// environment this crate does not know is never taken.
+    /// Whether the service takes `registration`. APNs needs the token's
+    /// own environment and a device token written as hexadecimal bytes.
     pub fn takes(&self, registration: &PushRegistration) -> bool {
         self.is_available()
-            && registration.provider != PushProvider::Unknown
-            && registration.environment != PushEnvironment::Unknown
+            && registration.matches_provider()
             && self.senders.iter().any(|sender| {
                 sender.provider == registration.provider
                     && sender.environment == registration.environment
@@ -106,16 +108,23 @@ pub struct PushSender {
 pub enum PushProvider {
     /// Firebase Cloud Messaging.
     Fcm,
+    /// Apple Push Notification service.
+    Apns,
     #[serde(other)]
     Unknown,
 }
 
-/// Which of the operator's projects at the push service an app was built
-/// for.
+/// The push environment the app registered with. For APNs the signed
+/// app's `aps-environment` entitlement determines this independently of
+/// the account service's stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PushEnvironment {
+    /// The development Firebase project.
     Dev,
+    /// The APNs development environment.
+    Sandbox,
+    /// The production Firebase project or APNs production environment.
     Production,
     #[serde(other)]
     Unknown,
@@ -127,12 +136,30 @@ pub enum PushEnvironment {
 pub struct PushRegistration {
     pub provider: PushProvider,
     pub environment: PushEnvironment,
-    /// What the address is, for the provider, such as
-    /// [`FCM_REGISTRATION_TOKEN`].
+    /// What the address is for this provider, such as
+    /// [`FCM_REGISTRATION_TOKEN`] or [`APNS_DEVICE_TOKEN`].
     pub address_version: u32,
-    /// The address as the push service's library gave it, at most
-    /// [`PUSH_ADDRESS_BYTES`]. Nothing is read from it.
+    /// The opaque FCM address or the APNs device token as two hexadecimal
+    /// digits per byte, at most [`PUSH_ADDRESS_BYTES`] in either case.
     pub address: String,
+}
+
+impl PushRegistration {
+    fn matches_provider(&self) -> bool {
+        use PushEnvironment::{Dev, Production, Sandbox};
+
+        match (self.provider, self.environment) {
+            (PushProvider::Fcm, Dev | Production) => true,
+            (PushProvider::Apns, Sandbox | Production) => {
+                self.address_version == APNS_DEVICE_TOKEN
+                    && !self.address.is_empty()
+                    && self.address.len() <= PUSH_ADDRESS_BYTES
+                    && self.address.len().is_multiple_of(2)
+                    && self.address.bytes().all(|b| b.is_ascii_hexdigit())
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The address is where the phone is reached, so it is not printed.

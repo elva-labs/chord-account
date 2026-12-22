@@ -1220,10 +1220,14 @@ A phone that has notifications on registers where messages for it go. There is o
 
 | Field | Holds |
 |---|---|
-| `provider` | the push service, `fcm` |
-| `environment` | `dev` or `production`: which of the operator's projects at the push service the app was built for |
-| `address_version` | what the address is. For `fcm`, 1 is a registration token, sent in the message's `token` field. 2 is reserved for a Firebase installation id, which no sender takes |
-| `address` | the address as the push service's library gave it, at most 1,024 bytes. Neither the API nor Chord reads anything from it |
+| `provider` | `fcm` for Firebase Cloud Messaging or `apns` for Apple Push Notification service |
+| `environment` | the Firebase project (`dev` or `production`) or the APNs service (`sandbox` or `production`) that issued the token |
+| `address_version` | For `fcm`, 1 is a registration token and 2 is reserved for a Firebase installation id, which no sender takes. For `apns`, 1 is a device token |
+| `address` | at most 1,024 bytes. An FCM address is opaque. An APNs address holds one or more bytes, each written as two ASCII hexadecimal digits in either case, without separators |
+
+The phone takes the APNs environment from the signed app's [`aps-environment` entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment). Development means `sandbox`. TestFlight uses `production` even for an app that talks to the dev stage. Apple issues [tokens of variable length](https://developer.apple.com/documentation/uikit/uiapplicationdelegate/application%28_%3Adidregisterforremotenotificationswithdevicetoken%3A%29) and takes [their bytes in hexadecimal](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns). The wire limit applies to the encoded address.
+
+An APNs alert may carry only the event id and the fixed text “A session needs you”. No stage offers an APNs sender or accepts an APNs registration.
 
 The API takes a registration only from a token issued to `chord-phone`, for the device the token names, and only for a provider, an environment and an address version it has a sender for, which it lists in `GET /v1/account`. Nothing in a request for an event names an address or a phone.
 
@@ -1649,6 +1653,7 @@ Chord reads the feed at launch, when its window gains focus (at most every five 
 - Wire 0.3.0 adds the relay and signed removals: `RelayConfig`, the relay's topics, frame header, kinds, record types and reasons, the removal statement, `RemoveDevice`, `DeclinePairing`, `SignOutEverywhere`, `RemovalPage`, and the removal head in `DeviceList`. Every addition is optional or a new type, so the minimum Chord version does not move. A Chord built with an older wire crate syncs as before, does not use the relay, and removes devices without a statement.
 - Wire 0.4.0 adds phones: the platforms `android` and `ios`, the phone pairing's and the device ticket's requests and answers, the errors `clock_skew` and `time_reused`, the error body's `time`, and a device's `added_by`. Every addition is a new type, a new value of an enum that reads an unknown value as unknown, or optional, so the minimum Chord version does not move. A Chord built with an older wire crate shows a phone's platform as unknown, and cannot add a phone.
 - Wire 0.5.0 adds notifications: `notifications` in `Account`, the push registration, the event's requests and answers, and the content sealed in an event. Every addition is a new type or optional, so the minimum Chord version does not move. [What an older Chord does](#what-an-older-chord-does) says how the versions behave beside each other.
+- Wire 0.6.0 adds APNs to [Registrations](#registrations). A phone or host using 0.5.0 reads `apns` as `Unknown` and still reads the FCM senders. A service using 0.5.0 refuses the unknown provider. The FCM forms stay the same.
 - A Chord ignores kinds it does not know and never deletes them. A feed change of a type it does not know is skipped.
 - Schemas are described in [Schemas](#schemas).
 
