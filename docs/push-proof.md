@@ -14,15 +14,15 @@ The service account is needed because Google does not list FCM among the [servic
 
 What Google holds is the OpenTofu module in `infra/google`: the APIs the proof calls, a custom role that may only send messages, the service account `fcm-sender` that holds it, the workload identity pool `chord-account` with its one AWS provider `aws-lambda`, and the grant that lets the AWS role act as the service account. Every predefined role that may send also manages topic subscriptions or more, which is why the role is a custom one. The names are the ones the CDK app gives the stage's sender and the proof in `Firebase.cs`, so they are not to be changed in one place alone.
 
-The Deploy dev workflow applies it, after the CDK deploy, in a job of the `dev` environment. Nobody applies it from their own machine. The job signs in to AWS as the deploy job does, and to Google through workload identity federation with no key, as the service account `tofu-deployer`. It then runs `tofu init`, `tofu plan` and `tofu apply` in `infra/google`. CI formats and validates the module without reaching Google.
+Deploy dev applies the module after CDK in the `dev` environment. Deploy does the same in `prod` once [production Firebase](deploy.md#setting-up-production-firebase) is configured. Nobody applies it from their own machine. The job signs in to AWS as the deploy job does, and to Google through workload identity federation with no key, as the service account `tofu-deployer`. It then runs `tofu init`, `tofu plan` and `tofu apply` in `infra/google`. CI formats and validates the module without reaching Google.
 
-Each stage has a `backend-<stage>.hcl`, which names the bucket its state is kept in, and a `tfvars-<stage>.tfvars`. The dev stage's project is `chord-dev-30fd8`, whose number is `93345804309`. The AWS account's id is not kept in the repository; the job reads it from the variable `AWS_ACCOUNT_ID` of the `dev` environment.
+Each stage has a `backend-<stage>.hcl`, which names the bucket its state is kept in, and a `tfvars-<stage>.tfvars`. The dev stage's project is `chord-dev-30fd8`, whose number is `93345804309`. Each job reads its AWS account id from `AWS_ACCOUNT_ID`, a repository variable for production and an environment variable for dev.
 
-The state is kept in the S3 bucket `chord-account-<stage>-tofu-state` of the stage's AWS account, since a Firebase project without a billing account can hold no bucket of its own. The stage's main stack holds the bucket, which the Deploy dev workflow makes whether or not the proof is on, since removing what Google holds needs the state. The bucket is private, versioned and retained when the stack is deleted, and its noncurrent versions expire after 90 days. The bucket's policy lets the AWS deploy role read and write the state object and its lock file, and list the bucket, and nothing else; [the deploy notes](deploy.md#the-deploy-role) say how the role is named. Without the role, the job's `tofu init` fails.
+The state is kept in the S3 bucket `chord-account-<stage>-tofu-state` of the stage's AWS account, since a Firebase project without a billing account can hold no bucket of its own. Each stage's main stack creates its bucket independently of Firebase configuration and the dev proof. Removing what Google holds needs the state. The bucket is private, versioned and retained when the stack is deleted, and its noncurrent versions expire after 90 days. The bucket's policy lets the AWS deploy role read and write the state object and its lock file, and list the bucket, and nothing else; [the deploy notes](deploy.md#the-deploy-role) say how the role is named. Without the role, the job's `tofu init` fails.
 
 ### What Google trusts
 
-The job needs a trust that exists before the module can be applied, so it cannot come from the module. It was made once by hand in the project `chord-dev-30fd8`: the APIs it calls, a workload identity pool `github` with an OIDC provider `chord-account` that accepts GitHub's tokens only from the `dev` environment of `elva-labs/chord-account`, and the service account `tofu-deployer`, which that environment may act as. The service account holds the project roles that manage the module's APIs, custom role, service account, pool and IAM bindings.
+Each deploy job needs a trust in its own project before it can apply the module. Follow the [production bootstrap](deploy.md#setting-up-production-firebase) for production. The commands below enable the APIs in `chord-dev-30fd8` and create the `github` pool, its `chord-account` OIDC provider and the `tofu-deployer` service account. The provider accepts GitHub tokens only from the `dev` environment of `elva-labs/chord-account`. The service account holds the project roles that manage the module's APIs, custom role, service account, pool and IAM bindings.
 
 ```sh
 gcloud services enable --project=chord-dev-30fd8 iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudresourcemanager.googleapis.com serviceusage.googleapis.com
@@ -43,13 +43,13 @@ The `dev` environment names them in two variables, `GOOGLE_WORKLOAD_IDENTITY_PRO
 
 Whoever can start the Deploy dev workflow from a branch can change what Google holds in the project through this trust, since the token's subject is the environment and not the branch. The job applies the plan it makes without a pause, and the ids of the pool and of the provider cannot be changed afterwards: the id of a deleted pool or provider cannot be used again for 30 days.
 
-**The pool is for this one provider alone and must never get another.** The grant names a subject of the pool, whichever provider it came through, so a second provider that gave the same subject could act as the service account too. Anything else that needs federation gets a pool of its own.
+The dev grant covers any identity in the GitHub pool with the environment attribute `dev`. Keep that pool dedicated to its GitHub provider.
 
-The subject is the role's name rather than the whole ARN, because the ARN ends in the function's name, which changes when the function is replaced, and because Google allows a subject 127 bytes, which the ARN can exceed.
+In each project's separate AWS pool, the subject is the sender role's name because the ARN ends in the function's name, which changes when the function is replaced, and because Google allows a subject 127 bytes, which the ARN can exceed.
 
 If the Google organisation sets the policy `constraints/iam.workloadIdentityPoolAwsAccounts`, it has to allow the AWS account, or the provider cannot be created. A change to IAM can take a few minutes to apply.
 
-Google trusts the AWS role by its name. Whoever can create a role or deploy a function in the dev stage's AWS account can therefore send messages through `chord-dev-30fd8`.
+Each AWS provider trusts the [sender role](deploy.md#the-sender) by account id and role name. Anyone who can run a function as that role can send through the stage's Firebase project.
 
 ## Deploying the proof
 

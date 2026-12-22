@@ -14,7 +14,7 @@ namespace Chord.Account.Infra;
 /// for the functions, so that synthesis needs nothing but the repository. The functions reserve concurrency only
 /// when the <c>reserveConcurrency</c> context value is <c>true</c>. The relay is on only for the accounts the
 /// <c>relayAccounts</c> context value lists, and for none when it is not given. The <c>deployRole</c> context value
-/// is the ARN of the role the Deploy dev workflow runs as, which the OpenTofu state bucket's policy grants its access.
+/// is the ARN of the role the deploy workflow runs as, which the OpenTofu state bucket's policy grants its access.
 /// Notifications are on only for the accounts the <c>notificationAccounts</c> context value lists, and for none when it
 /// is not given; <see cref="Checks"/> refuses a list on a stage that may not turn them on.
 /// </remarks>
@@ -75,7 +75,7 @@ internal sealed partial record Settings(
             throw new InvalidOperationException("The push proof is for a stage other than production.");
         }
 
-        var firebase = Firebase.Of(stage);
+        var firebase = Firebase.Of(stage, Context(app, "googleProvider"), Context(app, "googleServiceAccount"));
         if (pushProof && firebase is null)
         {
             throw new InvalidOperationException($"The push proof needs a Firebase project, which the stage '{stage}' has not.");
@@ -85,11 +85,6 @@ internal sealed partial record Settings(
         if (deployRole is not null && !RoleArn().IsMatch(deployRole))
         {
             throw new InvalidOperationException($"The deployRole context value is the ARN of an IAM role, not '{deployRole}'.");
-        }
-
-        if (deployRole is not null && stage == Production)
-        {
-            throw new InvalidOperationException("The deploy role's access to the OpenTofu state is for a stage other than production.");
         }
 
         var relayAccounts = Accounts(app, "relayAccounts");

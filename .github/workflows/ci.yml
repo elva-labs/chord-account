@@ -158,24 +158,53 @@ jobs:
           done
           # A stage without a Firebase project refuses to turn notifications on.
           if refused=$(npx cdk synth --ci -c domain=account.example.com -c hostedZone=example.com \
-            -c githubClientId=Iv1.example -c "notificationAccounts=*" 2>&1); then
+            -c githubClientId=Iv1.example -c googleProvider= -c googleServiceAccount= -c "notificationAccounts=*" 2>&1); then
             echo "::error::Production synthesised with notifications on."
             exit 1
           fi
           grep -q "notifications are turned on only on a stage with a Firebase project" <<<"$refused"
-          # The dev stage turns notifications on only with a privacy page that has its entry for Google. The page is
-          # given a stand-in entry when it has none, then has the entry's marker taken away.
+          # Either missing bootstrap variable leaves production without a sender.
+          prod=(-c domain=account.example.com -c hostedZone=example.com -c githubClientId=Iv1.example
+            -c deployRole=arn:aws:iam::123456789012:role/chord-account-deploy)
+          provider=projects/987654321012/locations/global/workloadIdentityPools/github/providers/chord-account
+          deployer=tofu-deployer@chord-prod-32e67.iam.gserviceaccount.com
+          without_sender() {
+            npx cdk synth --ci "${prod[@]}" -c "googleProvider=$1" -c "googleServiceAccount=$2"
+            ! grep -q CHORD_PUSH_PROJECT cdk.out/ChordAccount.template.json || exit 1
+          }
+          without_sender "" ""
+          without_sender "$provider" ""
+          without_sender "" "$deployer"
+          # A configured provider must name the project by number.
+          if refused=$(npx cdk synth --ci "${prod[@]}" -c "googleProvider=${provider/987654321012/chord-prod-32e67}" \
+            -c "googleServiceAccount=$deployer" 2>&1); then
+            echo "::error::Production synthesised with a malformed Google provider."
+            exit 1
+          fi
+          grep -q 'The Google provider and deployer must name the production bootstrap' <<<"$refused"
+          prod+=(-c googleProvider="$provider" -c googleServiceAccount="$deployer")
+          npx cdk synth --ci "${prod[@]}"
+          jq -e 'any(.Resources[] | .Properties.Environment.Variables?;
+            .CHORD_PUSH_PROJECT == "chord-prod-32e67" and
+            .CHORD_PUSH_AUDIENCE == "//iam.googleapis.com/projects/987654321012/locations/global/workloadIdentityPools/chord-account/providers/aws-lambda" and
+            .CHORD_PUSH_SERVICE_ACCOUNT == "fcm-sender@chord-prod-32e67.iam.gserviceaccount.com" and
+            .CHORD_NOTIFICATIONS_ENVIRONMENT == "production")' cdk.out/ChordAccount.template.json
+          # Both stages require the deployed privacy page to name Google.
+          prod+=(-c "notificationAccounts=*")
           dev=(-c stage=dev -c domain=chord-dev.example.com -c githubClientId=Iv1.example -c relayProbe=true
             -c deployRole=arn:aws:iam::123456789012:role/chord-account-deploy -c "notificationAccounts=*")
-          grep -q 'id="recipient-google"' ../pages/privacy.html \
-            || perl -0pi -e 's|(\s*)<li><strong>GitHub</strong>|$1<li id="recipient-google"><strong>Google</strong> stands in for the entry.</li>$1<li><strong>GitHub</strong>|' ../pages/privacy.html
           grep -q 'id="recipient-google"' ../pages/privacy.html
+          npx cdk synth --ci "${prod[@]}"
           npx cdk synth --ci "${dev[@]}"
           ! grep -rq DUMMY cdk.out || exit 1
           perl -pi -e 's/ id="recipient-google"//' ../pages/privacy.html
-          if refused=$(npx cdk synth --ci "${dev[@]}" 2>&1); then
-            echo "::error::The dev stage synthesised with notifications on and a privacy page without its entry for Google."
-            exit 1
-          fi
-          grep -q 'notifications are turned on only once the privacy page the stack deploys has one entry' <<<"$refused"
+          for stage in dev prod; do
+            args=("${dev[@]}")
+            if [ "$stage" = prod ]; then args=("${prod[@]}"); fi
+            if refused=$(npx cdk synth --ci "${args[@]}" 2>&1); then
+              echo "::error::$stage synthesised with notifications on without the Google privacy entry."
+              exit 1
+            fi
+            grep -q 'notifications are turned on only once the privacy page the stack deploys has one entry' <<<"$refused"
+          done
           git checkout -- ../pages/privacy.html

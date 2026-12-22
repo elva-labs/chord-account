@@ -57,7 +57,7 @@ To deploy, it needs only to assume the roles the CDK bootstrap creates, and to s
 }
 ```
 
-The dev stage's deploy role also applies `infra/google`, which keeps its state in the stage's bucket `chord-account-dev-tofu-state`. The role's own policy does not name the bucket: the bucket's policy grants the role, in the same account, `s3:GetObject` and `s3:PutObject` on the state object, the same and `s3:DeleteObject` on its lock file, and `s3:ListBucket` on the bucket, which holds nothing else. The CDK app takes the role's ARN from the context value `deployRole`, which the Deploy dev workflow sets from `AWS_DEPLOY_ROLE_ARN` and which production refuses. Synthesised without it, the bucket has no such grant, and the workflow's Google job fails at `tofu init`.
+Each stage's deploy role also applies `infra/google`, which keeps its state in the stage's bucket `chord-account-<stage>-tofu-state`. The role's own policy does not name the bucket: the bucket's policy grants the role, in the same account, `s3:GetObject` and `s3:PutObject` on the state object, the same and `s3:DeleteObject` on its lock file, and `s3:ListBucket` on the bucket, which holds nothing else. The CDK app takes the role's ARN from the context value `deployRole`, which both deploy workflows set from `AWS_DEPLOY_ROLE_ARN`. Synthesised without it, the bucket has no such grant, and the workflow's Google job fails at `tofu init`.
 
 Bootstrapping creates IAM roles, an S3 bucket and an ECR repository, which this policy does not allow. For the one bootstrap run, attach `AdministratorAccess` to the role as well, and detach it once the run has passed.
 
@@ -76,8 +76,10 @@ Repository variables, set under Settings, Secrets and variables, Actions, on the
 | `GH_APP_CLIENT_ID` | yes | The GitHub App's client id. The CDK app refuses a domain without it. |
 | `RESERVE_CONCURRENCY` | no | `true` makes the four functions reserve concurrency, which needs an account limit of at least 181 in `eu-north-1`. Unset, empty or `false`, they reserve none. |
 | `RELAY_ACCOUNTS` | no | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset or empty, none, and the relay is deployed but refuses every connection. |
-| `NOTIFICATION_ACCOUNTS` | no | The accounts notifications are on for, written as `RELAY_ACCOUNTS` is. Unset or empty, none. Synthesis refuses a list on a stage without a Firebase project, which production has not yet, and while the privacy page does not name Google, as [Notifications](#notifications) says. |
+| `NOTIFICATION_ACCOUNTS` | no | The accounts notifications are on for, written as `RELAY_ACCOUNTS` is. Unset or empty, none. Synthesis refuses a list on a stage without a Firebase project, and while the privacy page does not name Google, as [Notifications](#notifications) says. |
 | `ALARM_EMAIL` | no | An address the topics for the alarms and the budgets send to. It has to confirm each subscription AWS mails it. Unset, the topics have no subscriber. |
+
+The two optional Google variables belong on the `prod` environment. [Setting up production Firebase](#setting-up-production-firebase) gives their values.
 
 One secret, on the `prod` environment:
 
@@ -330,15 +332,49 @@ Each run logs how many items it visited, deleted, left and failed on. A metric f
 
 ## Notifications
 
-On a stage with a Firebase project, the main stack has the queue of messages to phones, its dead-letter queue and the sender, as the design's [Waking the phones](design.md#waking-the-phones) describes. Only the dev stage has one, `chord-dev-30fd8`, which [the push proof](push-proof.md) set up. The CDK app takes the context value `notificationAccounts`, from `NOTIFICATION_ACCOUNTS`, written as `relayAccounts` is. Synthesis refuses it on a stage without a Firebase project, and on any stage while the privacy page in the asset the pages bucket is filled from lacks its entry for Google: exactly one list item that opens `<li id="recipient-google">` and names Google before it closes. CI synthesises the dev stage with `notificationAccounts=*` twice, once with that entry, given a stand-in when the page has none, which must pass, and once with the marker taken away, which must be refused.
+On a stage with a Firebase project, the main stack has the queue of messages to phones, its dead-letter queue and the sender, as the design's [Waking the phones](design.md#waking-the-phones) describes. Dev uses `chord-dev-30fd8`. Production uses `chord-prod-32e67` once [both Google variables](#setting-up-production-firebase) are set. The CDK app takes the context value `notificationAccounts`, from `NOTIFICATION_ACCOUNTS`, written as `relayAccounts` is. Synthesis refuses it on a stage without a Firebase project, and on any stage while the privacy page in the asset the pages bucket is filled from lacks its entry for Google: exactly one list item that opens `<li id="recipient-google">` and names Google before it closes. CI checks both stages with notifications on, then removes the marker and checks that synthesis fails.
 
 The queue keeps a message 15 minutes, hides one taken for three minutes, and after five receipts moves it to the dead-letter queue, which keeps it a day. Both are encrypted with SQS's own keys and refuse requests without TLS. An alarm notifies `NotificationAlarms` when the dead-letter queue holds any message.
+
+### Setting up production Firebase
+
+The owner runs these commands once in the existing Firebase project. Keep only this provider in the GitHub pool because another provider in the pool could issue the same subject. Keep the `prod` environment restricted to `main`. Its jobs can change IAM policies in the project.
+
+```sh
+project=chord-prod-32e67
+deployer="tofu-deployer@$project.iam.gserviceaccount.com"
+gcloud services enable --project="$project" iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudresourcemanager.googleapis.com serviceusage.googleapis.com
+number=$(gcloud projects describe "$project" --format='value(projectNumber)')
+pool="projects/$number/locations/global/workloadIdentityPools/github"
+
+gcloud iam workload-identity-pools create github --project="$project" --location=global --display-name="GitHub Actions"
+gcloud iam workload-identity-pools providers create-oidc chord-account \
+  --project="$project" --location=global --workload-identity-pool=github \
+  --issuer-uri="https://token.actions.githubusercontent.com" \
+  --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.environment=assertion.environment" \
+  --attribute-condition="assertion.repository_id=='1476021588' && assertion.repository_owner_id=='104144722' && assertion.environment=='prod' && assertion.ref=='refs/heads/main'"
+
+gcloud iam service-accounts create tofu-deployer --project="$project" --display-name="Applies infra/google from the Deploy workflow"
+for role in roles/serviceusage.serviceUsageAdmin roles/iam.roleAdmin roles/iam.serviceAccountAdmin roles/iam.workloadIdentityPoolAdmin roles/resourcemanager.projectIamAdmin; do
+  gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$deployer" --role="$role" --condition=None
+done
+gcloud iam service-accounts add-iam-policy-binding "$deployer" --project="$project" \
+  --role=roles/iam.workloadIdentityUser \
+  --member="principal://iam.googleapis.com/$pool/subject/repo:elva-labs@104144722/chord-account@1476021588:environment:prod"
+
+echo "GOOGLE_WORKLOAD_IDENTITY_PROVIDER=$pool/providers/chord-account"
+echo "GOOGLE_SERVICE_ACCOUNT=$deployer"
+```
+
+Set the two variables printed above on the repository's `prod` environment. Leave `NOTIFICATION_ACCOUNTS` unset. The Deploy job passes them to CDK as `googleProvider` and `googleServiceAccount` and tells the Google job whether both are present. With either missing, production has no Firebase configuration and the Google job is skipped. The stack keeps the state bucket even then so the state survives removal of the variables.
+
+CDK reads the project number from the GitHub provider to form the sender's audience for the separate AWS provider. After the stacks deploy, the Google job applies `infra/google` at the same commit, using `backend-prod.hcl` and `tfvars-prod.tfvars`. Check that it succeeded before setting any notification accounts. The [push proof](push-proof.md) runs only on dev.
 
 ### The sender
 
 The API's program, run as a function of its own that the queue invokes with one message at a time and at most five at once. It reports a message it will try again as a failure of the batch and hides it for the wait. It has 256 MB, a 30 second timeout, and reserves no concurrency, since the queue's limit holds it. It is given `CHORD_ACCOUNT_TABLE`, `CHORD_NOTIFICATIONS_TABLE`, `CHORD_NOTIFICATIONS_QUEUE`, `CHORD_NOTIFICATIONS_ENVIRONMENT`, `RUST_LOG`, and the stage's `CHORD_PUSH_PROJECT`, `CHORD_PUSH_AUDIENCE` and `CHORD_PUSH_SERVICE_ACCOUNT`, which [the push proof](push-proof.md#what-the-function-is-given) describes. Each message's outcome is logged as a `chord_push` line, without an id or an address, but for two that name the line after themselves: `chord_push_refused`, when Google refused the service itself, its trust, its project or the message, and `chord_push_credentials`, when the function had no AWS credentials to show Google.
 
-It runs as the role `chord-account-push-sender-<stage>`, the name Google trusts, which the push proof's function shares where it is on. The role allows:
+It runs as `chord-account-push-sender` in production and `chord-account-push-sender-<stage>` elsewhere, the name Google trusts, which the push proof's function shares where it is on. The role allows:
 
 | Actions | On |
 | --- | --- |

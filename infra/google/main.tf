@@ -1,6 +1,6 @@
 # What lets one AWS role send through Firebase Cloud Messaging as a Google
 # service account, with no Google key stored anywhere. The names here are the
-# ones the CDK app gives the function, in PushProof.cs.
+# ones the CDK app gives the function, in Firebase.cs.
 
 data "google_project" "this" {
   project_id = var.project
