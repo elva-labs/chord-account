@@ -1997,6 +1997,90 @@ fn capability() -> NotificationsCapability {
 }
 
 const CAPABILITY_JSON: &str = r#"{"state":"on","senders":[{"provider":"fcm","environment":"production","address_versions":[1]}]}"#;
+const FCM_JSON: &str = r#"{"provider":"fcm","environment":"production","address_version":1,"address":"dGhl:APA91b-address_1"}"#;
+const MIXED_JSON: &str = r#"{"state":"on","senders":[{"provider":"apns","environment":"sandbox","address_versions":[1]},{"provider":"fcm","environment":"production","address_versions":[1]},{"provider":"apns","environment":"production","address_versions":[1]}]}"#;
+const APNS_JSON: &str =
+    r#"{"provider":"apns","environment":"production","address_version":1,"address":"00aB12ef"}"#;
+
+/// The push types as wire 0.5.0 reads and writes them.
+mod wire050 {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Provider {
+        Fcm,
+        #[serde(other)]
+        Unknown,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Environment {
+        Dev,
+        Production,
+        #[serde(other)]
+        Unknown,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Sender {
+        provider: Provider,
+        environment: Environment,
+        #[serde(default)]
+        address_versions: Vec<u32>,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Capability {
+        state: NotificationsState,
+        #[serde(default)]
+        senders: Vec<Sender>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Registration {
+        provider: Provider,
+        environment: Environment,
+        address_version: u32,
+        address: String,
+    }
+
+    #[test]
+    fn older_clients_keep_the_fcm_sender_and_the_service_reads_apns_as_unknown() {
+        let fcm = Sender {
+            provider: Provider::Fcm,
+            environment: Environment::Production,
+            address_versions: vec![1],
+        };
+        let mixed: Capability = serde_json::from_str(MIXED_JSON).unwrap();
+        assert_eq!(mixed.state, NotificationsState::On);
+        assert_eq!(mixed.senders[0].provider, Provider::Unknown);
+        assert_eq!(mixed.senders[0].environment, Environment::Unknown);
+        assert_eq!(mixed.senders[1], fcm);
+        assert_eq!(mixed.senders[2].provider, Provider::Unknown);
+        assert_eq!(mixed.senders[2].environment, Environment::Production);
+        let apns: Registration = serde_json::from_str(APNS_JSON).unwrap();
+        assert_eq!(apns.provider, Provider::Unknown);
+        assert_eq!(apns.environment, Environment::Production);
+
+        pin(
+            &Capability {
+                state: NotificationsState::On,
+                senders: vec![fcm],
+            },
+            CAPABILITY_JSON,
+        );
+        let old = Registration {
+            provider: Provider::Fcm,
+            environment: Environment::Production,
+            address_version: 1,
+            address: registration().address,
+        };
+        assert_eq!(serde_json::to_string(&old).unwrap(), FCM_JSON);
+    }
+}
 
 fn registration() -> PushRegistration {
     PushRegistration {
@@ -2095,10 +2179,7 @@ fn notifications_capability() {
 
 #[test]
 fn push_registrations() {
-    pin(
-        &registration(),
-        r#"{"provider":"fcm","environment":"production","address_version":1,"address":"dGhl:APA91b-address_1"}"#,
-    );
+    pin(&registration(), FCM_JSON);
     pin(
         &PushRegistration {
             environment: PushEnvironment::Dev,
