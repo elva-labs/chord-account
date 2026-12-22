@@ -76,16 +76,17 @@ Repository variables, set under Settings, Secrets and variables, Actions, on the
 | `GH_APP_CLIENT_ID` | yes | The GitHub App's client id. The CDK app refuses a domain without it. |
 | `RESERVE_CONCURRENCY` | no | `true` makes the four functions reserve concurrency, which needs an account limit of at least 181 in `eu-north-1`. Unset, empty or `false`, they reserve none. |
 | `RELAY_ACCOUNTS` | no | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset or empty, none, and the relay is deployed but refuses every connection. |
-| `NOTIFICATION_ACCOUNTS` | no | The accounts notifications are on for, written as `RELAY_ACCOUNTS` is. Unset or empty, none. See [Notifications](#notifications) for the sender and privacy checks. |
+| `NOTIFICATION_ACCOUNTS` | no | The accounts notifications are on for, written as `RELAY_ACCOUNTS` is. Production uses the `prod` environment secret of the same name first and falls back to the variable when the secret is unset or empty. Keep lists of account ids in the secret so GitHub masks them in the public log. With both unset or empty, notifications are off. See [Notifications](#notifications) for the sender and privacy checks. |
 | `ALARM_EMAIL` | no | An address the topics for the alarms and the budgets send to. It has to confirm each subscription AWS mails it. Unset, the topics have no subscriber. |
 
 The optional [APNs settings](#setting-up-apns) belong on the environment of the stage that sends alerts. The two optional Google variables belong on the `prod` environment. [Setting up production Firebase](#setting-up-production-firebase) gives their values.
 
-One secret, on the `prod` environment:
+Secrets, on the `prod` environment:
 
 | Secret | Value |
 | --- | --- |
 | `GH_APP_CLIENT_SECRET` | A client secret of the GitHub App. |
+| `NOTIFICATION_ACCOUNTS` | Optional, as described above. |
 
 The CDK app receives the domain, the hosted zone and the client id as context values named `domain`, `hostedZone` and `githubClientId`. A fourth, `reserveConcurrency`, is `true` or `false` and is `false` when not given. A fifth, `minChordVersion`, sets the oldest Chord that may sync. `cdk.json` sets it to `1.0.0-beta.20`, the first Chord built with wire 0.2.1, and the workflow does not pass it; it is `0.0.0` when given nowhere. A sixth, `stage`, names the deployment and is `prod` when not given; [the dev stage](#the-dev-stage) says what it changes. [The relay](#the-relay) has context values of its own. Without `domain`, `npx cdk synth` uses a placeholder domain and stand-ins for the functions, so it needs nothing built. The client secret never passes through the CDK or CloudFormation. The main stack creates an empty Secrets Manager secret named `chord-account/github-app-client-secret`, and after each deploy the workflow writes the environment secret into it. When that secret does not exist yet, the step is skipped.
 
@@ -373,7 +374,7 @@ CDK reads the project number from the GitHub provider to form the sender's audie
 
 ### Setting up APNs
 
-Before rolling back a stage that sends only through Apple, clear `NOTIFICATION_ACCOUNTS` in the stage’s GitHub environment. Without a Firebase project the older stack has no sender and refuses a nonempty list.
+Before rolling back a stage that sends only through Apple, clear the `NOTIFICATION_ACCOUNTS` variable for that stage. For production, also clear the `prod` environment secret of the same name. Without a Firebase project the older stack has no sender and refuses a nonempty list.
 
 Leave the APNs variables unset until the key is stored. CDK creates no Apple secret. Repeat these steps separately for each environment.
 
