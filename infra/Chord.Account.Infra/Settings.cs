@@ -36,11 +36,14 @@ internal sealed partial record Settings(
     bool PushProof,
     string? DeployRole,
     string NotificationAccounts,
-    Firebase? Firebase)
+    Firebase? Firebase,
+    Apns[] Apple)
 {
     public const string EdgeRegion = "us-east-1";
     public const string MainRegion = "eu-north-1";
     public const string Production = "prod";
+
+    public bool HasSender => Firebase is not null || Apple.Length > 0;
 
     public static Settings From(App app)
     {
@@ -124,8 +127,38 @@ internal sealed partial record Settings(
             pushProof,
             deployRole,
             notificationAccounts,
-            firebase);
+            firebase,
+            AppleSettings(app, stage).ToArray());
     }
+
+    private static IEnumerable<Apns> AppleSettings(App app, string stage)
+    {
+        foreach (var name in new[] { "Sandbox", "Production" })
+        {
+            var arn = Context(app, $"apns{name}SecretArn");
+            var topic = Context(app, $"apns{name}Topic");
+            if (arn is null)
+            {
+                continue;
+            }
+
+            var account = Environment("CDK_DEFAULT_ACCOUNT");
+            var environment = name.ToLowerInvariant();
+            if (arn.Split(':') is not ["arn", "aws", "secretsmanager", MainRegion, var owner, "secret", var secret]
+                || owner.Length != 12 || !owner.All(char.IsAsciiDigit) || (account is not null && owner != account)
+                || secret.Length < 7 || secret[..^6] != $"chord-account/{stage}/apns-{environment}-"
+                || !secret[^6..].All(char.IsAsciiLetterOrDigit)
+                || topic is null || !BundleId().IsMatch(topic))
+            {
+                throw new InvalidOperationException($"APNs {environment} needs the stage secret's complete ARN and the app's bundle id.");
+            }
+
+            yield return new Apns(environment, arn, topic);
+        }
+    }
+
+    [GeneratedRegex(@"\A[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\z")]
+    private static partial Regex BundleId();
 
     /// <summary>A list of accounts: <c>*</c>, or account ids separated by commas, written without spaces; empty for none.</summary>
     private static string Accounts(App app, string name)
@@ -223,4 +256,11 @@ internal sealed partial record Settings(
 
     private static string? Environment(string name) =>
         System.Environment.GetEnvironmentVariable(name) is { Length: > 0 } value ? value : null;
+}
+
+/// <summary>One topic-specific key supplied by the stage owner.</summary>
+internal sealed record Apns(string Environment, string SecretArn, string Topic)
+{
+    public string SecretVariable => $"CHORD_APNS_{Environment.ToUpperInvariant()}_SECRET_ARN";
+    public string TopicVariable => $"CHORD_APNS_{Environment.ToUpperInvariant()}_TOPIC";
 }

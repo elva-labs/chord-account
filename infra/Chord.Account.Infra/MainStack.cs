@@ -84,6 +84,12 @@ internal sealed class MainStack : Stack
         var api = SyncApi(settings, storage, syncEnvironment);
         Relay.AllowEndingConnections(api);
         notifications.AllowQueueing(api);
+        foreach (var apple in settings.Apple)
+        {
+            api.Function.AddEnvironment(apple.SecretVariable, apple.SecretArn);
+            api.Allow(new[] { "secretsmanager:DescribeSecret" }, new[] { apple.SecretArn });
+        }
+
         var sweeper = Sweeper(settings, storage, syncEnvironment);
         var inbox = InboxWorker(settings, storage, notifications);
         InboxAlarms(settings, inbox, notificationAlarms);
@@ -182,7 +188,7 @@ internal sealed class MainStack : Stack
 
         if (settings.PushProof)
         {
-            // Settings refuses the proof on a stage without a Firebase project, which is the stage without a sender.
+            // Settings refuses the proof on a stage without a Firebase project.
             var proof = new PushProof(
                 this, "PushProof", settings, settings.Firebase!, notifications.Sender!.Role, CodePath(settings, "push-proof"));
             _ = new CfnOutput(this, "PushProofFunction", new CfnOutputProps { Value = proof.Function.FunctionName });

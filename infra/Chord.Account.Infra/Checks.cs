@@ -75,10 +75,6 @@ internal static partial class Checks
         ("sqs:ChangeMessageVisibility sqs:DeleteMessage sqs:GetQueueAttributes sqs:GetQueueUrl sqs:ReceiveMessage",
             "NotificationsQueue"));
 
-    /// <summary>The bold name the privacy page gives Google among the recipients, as the gate looks for it.</summary>
-    /// <summary>The opening tag of the privacy page's entry for Google among those who handle the data.</summary>
-    public const string PrivacyGoogleEntry = "<li id=\"recipient-google\">";
-
     public static void Run(CloudAssembly assembly, Settings settings)
     {
         var stacks = assembly.Stacks.ToDictionary(stack => stack.StackName);
@@ -128,47 +124,51 @@ internal static partial class Checks
         return File.Exists(file) ? File.ReadAllText(file) : null;
     }
 
-    /// <summary>Whether the privacy page has its entry for Google, and the entry names it.</summary>
-    public static bool NamesGoogle(string? privacy)
+    /// <summary>Whether the privacy page has its entry for a provider, and the entry names it.</summary>
+    private static bool NamesProvider(string? privacy, string name)
     {
+        var entry = $"<li id=\"recipient-{name.ToLowerInvariant()}\">";
         if (privacy is null)
         {
             return false;
         }
 
-        var start = privacy.IndexOf(PrivacyGoogleEntry, StringComparison.Ordinal);
-        if (start < 0 || privacy.IndexOf(PrivacyGoogleEntry, start + 1, StringComparison.Ordinal) >= 0)
+        var start = privacy.IndexOf(entry, StringComparison.Ordinal);
+        if (start < 0 || privacy.IndexOf(entry, start + 1, StringComparison.Ordinal) >= 0)
         {
             return false;
         }
 
         var end = privacy.IndexOf("</li>", start, StringComparison.Ordinal);
-        return end > start && privacy[start..end].Contains("Google", StringComparison.Ordinal);
+        return end > start && privacy[start..end].Contains(name, StringComparison.Ordinal);
     }
 
     /// <summary>
     /// Notifications are on for an account only on a stage with a sender, and only once the privacy page the stage
-    /// serves names Google among its recipients. The queues, the sender and the inbox worker are as the design gives
+    /// serves names each provider among its recipients. The queues, the sender and the inbox worker are as the design gives
     /// them, and share the notifications' cost tag with their table.
     /// </summary>
     private static void Notifications(Template main, Settings settings, string? privacy)
     {
         if (settings.NotificationAccounts.Length > 0)
         {
-            Require(settings.Firebase is not null,
-                $"notifications are turned on only on a stage with a Firebase project, which '{settings.Stage}' has not");
-            Require(NamesGoogle(privacy),
-                "notifications are turned on only once the privacy page the stack deploys has one entry "
-                    + $"{PrivacyGoogleEntry} that names Google among those who handle the data");
+            Require(settings.HasSender,
+                "notifications are turned on only on a stage with a Firebase project or an APNs key");
+            foreach (var provider in new[] { "Google", "Apple" })
+            {
+                var configured = provider == "Google" ? settings.Firebase is not null : settings.Apple.Length > 0;
+                Require(!configured || NamesProvider(privacy, provider),
+                    $"notifications are turned on only once the privacy page the stack deploys has one entry for {provider}");
+            }
         }
 
         var queues = main.OfType("AWS::SQS::Queue").ToList();
         var mappings = main.OfType("AWS::Lambda::EventSourceMapping").Select(mapping => mapping.Resource["Properties"]!).ToList();
-        if (settings.Firebase is null)
+        if (!settings.HasSender)
         {
             Require(queues.Count == 0 && mappings.Count == 0
                     && !main.Resources.Any(resource => Short(resource.Key).StartsWith("NotificationsSender", StringComparison.Ordinal)),
-                "a stage without a Firebase project has no queue and no sender");
+                "a stage without a provider has no queue and no sender");
         }
         else
         {
@@ -196,22 +196,33 @@ internal static partial class Checks
                 "the sender takes the queue's messages one at a time, five at most at once for the service");
 
             var variables = main.Named("NotificationsSenderFunction")["Properties"]!["Environment"]!["Variables"]!.AsObject();
-            var firebase = settings.Firebase;
-            Require(
-                variables.Select(variable => variable.Key).Order(StringComparer.Ordinal).SequenceEqual(new[]
-                {
-                    "CHORD_ACCOUNT_TABLE", "CHORD_NOTIFICATIONS_ENVIRONMENT", "CHORD_NOTIFICATIONS_QUEUE",
-                    "CHORD_NOTIFICATIONS_TABLE", "CHORD_PUSH_AUDIENCE", "CHORD_PUSH_PROJECT",
-                    "CHORD_PUSH_SERVICE_ACCOUNT", "RUST_LOG",
-                })
-                    && Text(variables["CHORD_PUSH_PROJECT"]) == firebase.Project
-                    && Text(variables["CHORD_PUSH_AUDIENCE"]) == firebase.Audience
-                    && Text(variables["CHORD_PUSH_SERVICE_ACCOUNT"]) == firebase.ServiceAccount
-                    && Text(variables["CHORD_NOTIFICATIONS_ENVIRONMENT"]) == firebase.Environment
+            var names = new List<string>
+            {
+                "CHORD_ACCOUNT_TABLE", "CHORD_NOTIFICATIONS_QUEUE", "CHORD_NOTIFICATIONS_TABLE", "RUST_LOG",
+            };
+            if (settings.Firebase is { } firebase)
+            {
+                names.AddRange(["CHORD_NOTIFICATIONS_ENVIRONMENT", "CHORD_PUSH_PROJECT", "CHORD_PUSH_AUDIENCE", "CHORD_PUSH_SERVICE_ACCOUNT"]);
+                Require(Text(variables["CHORD_PUSH_PROJECT"]) == firebase.Project
+                        && Text(variables["CHORD_PUSH_AUDIENCE"]) == firebase.Audience
+                        && Text(variables["CHORD_PUSH_SERVICE_ACCOUNT"]) == firebase.ServiceAccount
+                        && Text(variables["CHORD_NOTIFICATIONS_ENVIRONMENT"]) == firebase.Environment,
+                    "the sender uses the stage's Firebase project");
+            }
+
+            foreach (var apple in settings.Apple)
+            {
+                names.AddRange([apple.SecretVariable, apple.TopicVariable]);
+                Require(Text(variables[apple.SecretVariable]) == apple.SecretArn
+                        && Text(variables[apple.TopicVariable]) == apple.Topic,
+                    "the sender has a separate secret reference and topic for each APNs environment");
+            }
+
+            Require(variables.Select(variable => variable.Key).Order().SequenceEqual(names.Order())
                     && Render(variables["CHORD_NOTIFICATIONS_QUEUE"]) == "NotificationsQueue"
                     && main.Named("NotificationsSenderFunction")["Properties"]!["Code"]!.ToJsonString()
                         == main.Named("ApiFunction")["Properties"]!["Code"]!.ToJsonString(),
-                "the sender is the API's program, given its tables, its queue and the stage's Firebase project");
+                "the sender is the API's program, given its tables, its queue and the stage's providers");
             var role = main.Named("PushProofSenderRole")["Properties"]!;
             var trust = role["AssumeRolePolicyDocument"]!["Statement"]!.AsArray().Single()!;
             Require(
@@ -223,7 +234,7 @@ internal static partial class Checks
             Require(
                 Render(refused["LogGroupName"]) == "NotificationsSenderLogs"
                     && Text(refused["FilterPattern"]) == "?\"chord_push_refused\" ?\"chord_push_credentials\"",
-                "the sender's log is watched for Google's refusals and for credentials it could not show");
+                "the sender's log is watched for provider refusals and for credentials it could not show");
         }
 
         var tagged = main.Resources
@@ -234,7 +245,7 @@ internal static partial class Checks
             .Select(resource => Short(resource.Key))
             .Order(StringComparer.Ordinal);
         var expected = new[] { "StorageNotificationsTable", "InboxWorkerFunction", "InboxWorkerLogs" }
-            .Concat(settings.Firebase is null
+            .Concat(!settings.HasSender
                 ? Array.Empty<string>()
                 : new[] { "NotificationsQueue", "NotificationsDeadLetters", "NotificationsSenderFunction", "NotificationsSenderLogs" })
             .Order(StringComparer.Ordinal);
@@ -546,13 +557,16 @@ internal static partial class Checks
 
     private static void Functions(Template main, Settings settings)
     {
-        var sender = settings.Firebase is not null;
+        var sender = settings.HasSender;
         var queueing = sender ? QueueingGrants : Array.Empty<string>();
         // The sender's role, which the push proof shares, holds what both are given.
-        var senderGrants = SenderGrants.Concat(settings.PushProof ? PushProofGrants : Array.Empty<string>()).ToArray();
+        var senderGrants = SenderGrants.Concat(settings.PushProof ? PushProofGrants : Array.Empty<string>())
+            .Concat(settings.Apple.Select(apple => $"secretsmanager:GetSecretValue {apple.SecretArn}")).ToArray();
+        var apiGrants = ApiGrants.Concat(queueing)
+            .Concat(settings.Apple.Select(apple => $"secretsmanager:DescribeSecret {apple.SecretArn}")).ToArray();
         var expected = new (string Name, string[] Grants, int Timeout, int? Reserved, string Role)[]
         {
-            ("Issuer", IssuerGrants, 29, 20, "IssuerRole"), ("Api", ApiGrants.Concat(queueing).ToArray(), 29, 50, "ApiRole"),
+            ("Issuer", IssuerGrants, 29, 20, "IssuerRole"), ("Api", apiGrants, 29, 50, "ApiRole"),
             ("Sweeper", SweeperGrants, 300, 1, "SweeperRole"),
             ("RelayAuthorizer", AuthorizerGrants, 5, 10, "RelayAuthorizerRole"),
             ("DeviceCodePrune", DeviceCodePruneGrants, 60, null, "DeviceCodePruneRole"),
@@ -650,6 +664,15 @@ internal static partial class Checks
             }
             else if (name == "NotificationsSender")
             {
+                foreach (var apple in settings.Apple)
+                {
+                    var condition = JsonNode.Parse(Condition("secretsmanager:GetSecretValue", apple.SecretArn));
+                    var source = condition?["ArnEquals"]?["lambda:SourceFunctionArn"]?["Fn::GetAtt"]?.AsArray();
+                    Require(source is { Count: 2 } && Short(Text(source[0])) == "NotificationsSenderFunction"
+                            && Text(source[1]) == "Arn",
+                        "only the sender function can read the APNs key, even when the proof shares its role");
+                }
+
                 Require(
                     Condition("dynamodb:BatchGetItem", "StorageAccountTableV2")
                         == AccountAttributes("'pk','sk','generation','push','ttl'")
@@ -681,17 +704,20 @@ internal static partial class Checks
             }
         }
 
-        string Environment(string name) =>
-            main.Named($"{name}Function")["Properties"]!["Environment"]!.ToJsonString();
-        Require(Environment("Api") == Environment("Sweeper"), "the sweep is given what the API is given");
-
         // The authorizer applies the relay's settings as GET /v1/relay does.
         JsonObject Variables(string name) =>
             main.Named($"{name}Function")["Properties"]!["Environment"]!["Variables"]!.AsObject();
         var api = Variables("Api");
 
-        // The API takes registrations for the stage's Firebase project, queues for its sender, and turns
-        // notifications on for the listed accounts alone.
+        var shared = api.DeepClone().AsObject();
+        foreach (var apple in settings.Apple)
+        {
+            Require(Text(api[apple.SecretVariable]) == apple.SecretArn && api[apple.TopicVariable] is null,
+                "the API can check for a current APNs secret without sending");
+            shared.Remove(apple.SecretVariable);
+        }
+
+        Require(JsonNode.DeepEquals(shared, Variables("Sweeper")), "the sweep shares the API settings except APNs");
         Require(
             api["CHORD_NOTIFICATIONS_ACCOUNTS"]?.ToString() == (settings.NotificationAccounts.Length > 0 ? settings.NotificationAccounts : null)
                 && api["CHORD_NOTIFICATIONS_ENVIRONMENT"]?.ToString() == settings.Firebase?.Environment
@@ -963,14 +989,14 @@ internal static partial class Checks
                 "0 GreaterThanThreshold NotificationAlarms",
                 "0 GreaterThanThreshold NotificationAlarms",
                 "1 LessThanThreshold NotificationAlarms",
-            }.Concat(settings.Firebase is null ? Array.Empty<string>() : new[]
+            }.Concat(!settings.HasSender ? Array.Empty<string>() : new[]
             {
                 "0 GreaterThanThreshold NotificationAlarms",
                 "0 GreaterThanThreshold NotificationAlarms",
                 "0 GreaterThanThreshold NotificationAlarms",
             }).Order()),
             "three alarms at half of each quota, one on codes the issuer does not know, three on the inbox worker, "
-                + "and where there is a sender one on its failures, one on Google's refusals and one on the dead-letter "
+                + "and where there is a sender one on its failures, one on provider refusals and one on the dead-letter "
                 + "queue, notify the operators");
 
         // The roles GitHub's workflows assume: the block's always, the probe's only where it is asked for.
