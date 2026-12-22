@@ -101,6 +101,7 @@ impl std::error::Error for PushError {}
 /// a token goes only where the configuration says.
 pub fn http_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
+        .http1_only()
         .timeout(CALL_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()

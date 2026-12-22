@@ -99,6 +99,7 @@ impl Keys {
     /// slash, publishes.
     pub fn of_issuer(issuer: &str) -> Self {
         let http = reqwest::Client::builder()
+            .http1_only()
             .timeout(FETCH_TIMEOUT)
             .build()
             .ok();
@@ -414,6 +415,34 @@ fn answer(app: &App, allowed: &Allowed) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn issuer_and_google_offer_only_http_1_1() {
+        use tokio::io::AsyncReadExt;
+        // Inspect the ALPN extension in the first TLS record, before
+        // either client can send an HTTP request.
+        let keys = Keys::of_issuer("https://localhost/");
+        for client in [
+            keys.0.http.clone().unwrap(),
+            crate::push::http_client().unwrap(),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("https://{}/", listener.local_addr().unwrap());
+            let hello = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut header = [0; 5];
+                socket.read_exact(&mut header).await.unwrap();
+                let mut record = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+                socket.read_exact(&mut record).await.unwrap();
+                let alpn = b"\x00\x10\x00\x0b\x00\x09\x08http/1.1";
+                assert!(record.windows(alpn.len()).any(|bytes| bytes == alpn));
+            };
+            tokio::select! {
+                () = hello => (),
+                _ = client.get(url).send() => panic!("missing TLS handshake"),
+            }
+        }
+    }
 
     #[test]
     fn the_version_is_read_from_the_user_name() {
