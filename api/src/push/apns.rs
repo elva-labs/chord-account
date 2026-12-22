@@ -50,29 +50,46 @@ fn sign(secret: &str, now: u64) -> Result<Token, PushError> {
     })
 }
 
-/// The API gets only the secret ARN and can check for a current version
-/// without reading its contents. Only the sending function gets a topic.
-pub async fn configure(
-    offered: &mut Vec<PushSender>,
-    lookup: impl Fn(&str) -> Option<String>,
-    client: impl Fn() -> Client,
-) -> Result<HashMap<PushEnvironment, Arc<Sender>>, PushError> {
-    let mut senders = HashMap::new();
-    for (name, environment) in [
-        ("SANDBOX", PushEnvironment::Sandbox),
-        ("PRODUCTION", PushEnvironment::Production),
-    ] {
-        let Some(secret) =
-            lookup(&format!("CHORD_APNS_{name}_SECRET_ARN")).filter(|v| !v.is_empty())
-        else {
-            continue;
-        };
-        let secrets = client();
-        if let Some(topic) = lookup(&format!("CHORD_APNS_{name}_TOPIC")).filter(|v| !v.is_empty()) {
-            let sender = Sender::new(environment, topic, secret, secrets, Clock::System)?;
-            senders.insert(environment, Arc::new(sender));
-        } else {
-            let request = secrets.describe_secret().secret_id(secret).send();
+type Senders = HashMap<PushEnvironment, Arc<Sender>>;
+
+struct Check {
+    environment: PushEnvironment,
+    secret: String,
+    client: Client,
+}
+
+/// Only unavailable environments need another metadata lookup.
+#[derive(Default)]
+pub struct Pending {
+    checks: Vec<Check>,
+    next: u64,
+}
+
+fn capability(environment: PushEnvironment) -> PushSender {
+    PushSender {
+        provider: PushProvider::Apns,
+        environment,
+        address_versions: vec![APNS_DEVICE_TOKEN],
+    }
+}
+
+impl Pending {
+    pub fn due(&self, now: u64) -> bool {
+        !self.checks.is_empty() && now >= self.next
+    }
+
+    pub async fn refresh(&mut self, offered: &mut Vec<PushSender>, now: u64) {
+        if !self.due(now) {
+            return;
+        }
+        self.next = now + 60;
+        let mut index = 0;
+        while let Some(check) = self.checks.get(index) {
+            let request = check
+                .client
+                .describe_secret()
+                .secret_id(&check.secret)
+                .send();
             let ready = tokio::time::timeout(std::time::Duration::from_secs(2), request)
                 .await
                 .is_ok_and(|answer| {
@@ -86,18 +103,51 @@ pub async fn configure(
                             })
                     })
                 });
-            if !ready {
-                tracing::warn!(environment = name, "APNs has no current secret available");
-                continue;
+            if ready {
+                offered.push(capability(check.environment));
+                self.checks.remove(index);
+            } else {
+                tracing::warn!(environment = ?check.environment, "APNs has no current secret available");
+                index += 1;
             }
         }
-        offered.push(PushSender {
-            provider: PushProvider::Apns,
-            environment,
-            address_versions: vec![APNS_DEVICE_TOKEN],
-        });
     }
-    Ok(senders)
+}
+
+/// The API gets only the secret ARN and can check for a current version
+/// without reading its contents. Only the sending function gets a topic.
+pub async fn configure(
+    offered: &mut Vec<PushSender>,
+    lookup: impl Fn(&str) -> Option<String>,
+    client: impl Fn() -> Client,
+    clock: Clock,
+) -> Result<(Senders, Pending), PushError> {
+    let mut pending = Pending::default();
+    let mut senders = HashMap::new();
+    for (name, environment) in [
+        ("SANDBOX", PushEnvironment::Sandbox),
+        ("PRODUCTION", PushEnvironment::Production),
+    ] {
+        let Some(secret) =
+            lookup(&format!("CHORD_APNS_{name}_SECRET_ARN")).filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        let secrets = client();
+        if let Some(topic) = lookup(&format!("CHORD_APNS_{name}_TOPIC")).filter(|v| !v.is_empty()) {
+            let sender = Sender::new(environment, topic, secret, secrets, clock.clone())?;
+            senders.insert(environment, Arc::new(sender));
+            offered.push(capability(environment));
+        } else {
+            pending.checks.push(Check {
+                environment,
+                secret,
+                client: secrets,
+            });
+        }
+    }
+    pending.refresh(offered, clock.now()).await;
+    Ok((senders, pending))
 }
 
 pub struct Sender {

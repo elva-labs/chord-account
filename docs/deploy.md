@@ -373,6 +373,8 @@ CDK reads the project number from the GitHub provider to form the sender's audie
 
 ### Setting up APNs
 
+Before rolling back a stage that sends only through Apple, clear `NOTIFICATION_ACCOUNTS` in the stage’s GitHub environment. Without a Firebase project the older stack has no sender and refuses a nonempty list.
+
 Leave the APNs variables unset until the key is stored. CDK creates no Apple secret. Repeat these steps separately for each environment.
 
 1. An **Admin** is the least privileged role Apple allows to [create a private key](https://developer.apple.com/help/account/keys/create-a-private-key/). In Certificates, Identifiers & Profiles, open Keys and add a key. Enable only Apple Push Notification service. Choose Configure, **Topic Specific**, just the app’s bundle id and one environment. Use Sandbox for development builds and Production for TestFlight and the App Store. Check the signed app’s `aps-environment` entitlement. Keep the key id and the team id from Membership details. Apple lets you download the `.p8` only once. Save it on encrypted storage outside the checkout and any synced folder.
@@ -393,7 +395,7 @@ print(client.create_secret(Name=f"chord-account/{stage}/apns-{env}",
                            SecretString=json.dumps(value))["ARN"])
 ```
 
-3. In the stage’s GitHub environment set the topic to the bundle id, then set the full [secret ARN](https://docs.aws.amazon.com/secretsmanager/latest/userguide/whats-in-a-secret.html), including its six-character suffix. Use `APNS_SANDBOX_TOPIC` and `APNS_SANDBOX_SECRET_ARN` or `APNS_PRODUCTION_TOPIC` and `APNS_PRODUCTION_SECRET_ARN`. The workflows pass these to CDK as `apnsSandboxTopic`, `apnsSandboxSecretArn`, `apnsProductionTopic` and `apnsProductionSecretArn`. Keep the account list unchanged. After CI deploys, check the provider and environment in `GET /v1/account`. The API checks for a current secret version at startup. Only a send tests the key. Check the sender alarm before widening the account list.
+3. In the stage’s GitHub environment set the topic to the bundle id, then set the full [secret ARN](https://docs.aws.amazon.com/secretsmanager/latest/userguide/whats-in-a-secret.html), including its six-character suffix. Use `APNS_SANDBOX_TOPIC` and `APNS_SANDBOX_SECRET_ARN` or `APNS_PRODUCTION_TOPIC` and `APNS_PRODUCTION_SECRET_ARN`. The workflows pass these to CDK as `apnsSandboxTopic`, `apnsSandboxSecretArn`, `apnsProductionTopic` and `apnsProductionSecretArn`. Keep the account list unchanged. After CI deploys, check the provider and environment in `GET /v1/account`. The API checks for a current secret version at startup and retries missing or failed checks on the next invocation after a minute. Only a send tests the key. Check the sender alarm before widening the account list.
 
 ### The sender
 

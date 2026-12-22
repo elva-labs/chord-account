@@ -23,6 +23,7 @@ async fn secrets() -> (Client, VerifyingKey) {
         .endpoint_url(format!("http://{}", listener.local_addr().unwrap()))
         .build();
     tokio::spawn(async move {
+        let mut recovering = true;
         while let Ok((mut socket, _)) = listener.accept().await {
             let mut request = vec![];
             while !request.ends_with(b"}") {
@@ -35,7 +36,9 @@ async fn secrets() -> (Client, VerifyingKey) {
                 .windows(b"DescribeSecret".len())
                 .any(|w| w == b"DescribeSecret")
             {
-                metadata = if request.ends_with(br#""empty"}"#) {
+                metadata = if request.ends_with(br#""empty"}"#)
+                    || (request.ends_with(br#""recover"}"#) && std::mem::take(&mut recovering))
+                {
                     "{}".to_owned()
                 } else {
                     json!({"VersionIdsToStages":{"version":["AWSCURRENT"]}}).to_string()
@@ -237,7 +240,7 @@ async fn the_api_only_offers_environments_with_a_current_secret() {
             }
             _ => None,
         };
-        let senders = configure(&mut offered, lookup, || client.clone())
+        let (senders, _) = configure(&mut offered, lookup, || client.clone(), Clock::fixed(NOW))
             .await
             .unwrap();
         assert!(senders.is_empty());
@@ -254,4 +257,33 @@ async fn the_api_only_offers_environments_with_a_current_secret() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn missing_metadata_recovers_once_after_a_minute() {
+    let (client, _) = secrets().await;
+    let mut offered = Vec::new();
+    let (_, mut pending) = configure(
+        &mut offered,
+        |name| match name {
+            "CHORD_APNS_SANDBOX_SECRET_ARN" => Some("recover".into()),
+            "CHORD_APNS_PRODUCTION_SECRET_ARN" => Some("production".into()),
+            _ => None,
+        },
+        || client.clone(),
+        Clock::fixed(NOW),
+    )
+    .await
+    .unwrap();
+    pending.refresh(&mut offered, NOW + 59).await;
+    assert_eq!(offered, [capability(PushEnvironment::Production)]);
+    pending.refresh(&mut offered, NOW + 60).await;
+    assert_eq!(
+        offered,
+        [
+            capability(PushEnvironment::Production),
+            capability(PushEnvironment::Sandbox)
+        ]
+    );
+    assert!(!pending.due(NOW + 3600));
 }

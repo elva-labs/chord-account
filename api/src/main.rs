@@ -79,10 +79,11 @@ async fn serve() -> Result<(), Error> {
             Some(Arc::new(Sender::new(&push, tokens, http, Clock::System)))
         }
     };
-    let apns = apns::configure(
+    let (apns, pending) = apns::configure(
         &mut config.notifications.senders,
         |name| std::env::var(name).ok(),
         || aws_sdk_secretsmanager::Client::new(&aws),
+        Clock::System,
     )
     .await?;
     let app = App {
@@ -99,9 +100,23 @@ async fn serve() -> Result<(), Error> {
         config,
         clock: Clock::System,
     };
-    let app = &app;
+    // Take a consistent sender list for each invocation. No lock is held
+    // while the request runs.
+    let state = tokio::sync::Mutex::new((Arc::new(app), pending));
+    let state = &state;
     lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| async move {
-        Ok::<Value, Error>(handle(app, event.payload).await)
+        let app = {
+            let mut state = state.lock().await;
+            let (app, pending) = &mut *state;
+            let now = app.clock.now();
+            if pending.due(now) {
+                pending
+                    .refresh(&mut Arc::make_mut(app).config.notifications.senders, now)
+                    .await;
+            }
+            Arc::clone(app)
+        };
+        Ok::<Value, Error>(handle(&app, event.payload).await)
     }))
     .await
 }
