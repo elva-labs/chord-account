@@ -2166,13 +2166,91 @@ fn notifications_capability() {
 
     // Two values this crate does not know are not the same value.
     let newer: NotificationsCapability = serde_json::from_str(
-        r#"{"state":"on","senders":[{"provider":"apns","environment":"sandbox","address_versions":[1]}]}"#,
+        r#"{"state":"on","senders":[{"provider":"other","environment":"staging","address_versions":[1]}]}"#,
     )
     .unwrap();
     assert!(newer.is_available());
     assert!(!newer.takes(&PushRegistration {
         provider: PushProvider::Unknown,
         environment: PushEnvironment::Unknown,
+        ..registration()
+    }));
+}
+
+#[test]
+fn apns_and_fcm_share_the_sender_list() {
+    let production = PushSender {
+        provider: PushProvider::Apns,
+        environment: PushEnvironment::Production,
+        address_versions: vec![APNS_DEVICE_TOKEN],
+    };
+    let sandbox = PushSender {
+        environment: PushEnvironment::Sandbox,
+        ..production.clone()
+    };
+    let mut mixed = capability();
+    mixed.senders.insert(0, sandbox);
+    mixed.senders.push(production);
+    pin(&mixed, MIXED_JSON);
+
+    let mut phone = PushRegistration {
+        provider: PushProvider::Apns,
+        environment: PushEnvironment::Production,
+        address_version: APNS_DEVICE_TOKEN,
+        address: "00aB12ef".into(),
+    };
+    pin(&phone, APNS_JSON);
+    assert_eq!(
+        format!("{phone:?}"),
+        r#"PushRegistration { provider: Apns, environment: Production, address_version: 1, address: ".." }"#
+    );
+    assert!(mixed.takes(&registration()));
+    assert!(mixed.takes(&phone));
+    assert!(!capability().takes(&phone));
+
+    phone.environment = PushEnvironment::Sandbox;
+    pin(
+        &phone,
+        r#"{"provider":"apns","environment":"sandbox","address_version":1,"address":"00aB12ef"}"#,
+    );
+    assert!(mixed.takes(&phone));
+    mixed.senders.remove(0);
+    assert!(!mixed.takes(&phone));
+}
+
+#[test]
+fn apns_takes_only_hexadecimal_bytes_in_an_apple_environment() {
+    let mut sender = NotificationsCapability {
+        state: NotificationsState::On,
+        senders: vec![PushSender {
+            provider: PushProvider::Apns,
+            environment: PushEnvironment::Production,
+            address_versions: vec![APNS_DEVICE_TOKEN],
+        }],
+    };
+    let mut phone: PushRegistration = serde_json::from_str(APNS_JSON).unwrap();
+    for bad in ["", "a", "123", "gg", "0x12", "00 1", "<ab>", "aa\r\n", "é"] {
+        phone.address = bad.into();
+        assert!(!sender.takes(&phone));
+    }
+    phone.address = "ab".repeat(PUSH_ADDRESS_BYTES / 2 + 1);
+    assert!(!sender.takes(&phone));
+    for bytes in [1, 32, 33, PUSH_ADDRESS_BYTES / 2] {
+        phone.address = "aB".repeat(bytes);
+        assert!(sender.takes(&phone));
+    }
+    phone.address_version = 2;
+    assert!(!sender.takes(&phone));
+    phone.address_version = APNS_DEVICE_TOKEN;
+    for environment in [PushEnvironment::Dev, PushEnvironment::Unknown] {
+        phone.environment = environment;
+        sender.senders[0].environment = environment;
+        assert!(!sender.takes(&phone));
+    }
+    let mut fcm = capability();
+    fcm.senders[0].environment = PushEnvironment::Sandbox;
+    assert!(!fcm.takes(&PushRegistration {
+        environment: PushEnvironment::Sandbox,
         ..registration()
     }));
 }
@@ -2436,7 +2514,7 @@ fn a_chord_and_a_service_from_before_notifications() {
 fn a_newer_version_s_notifications_are_read_for_what_is_known() {
     assert_eq!(
         serde_json::from_str::<NotificationsCapability>(
-            r#"{"state":"waking_up","senders":[{"provider":"apns","environment":"sandbox"}]}"#
+            r#"{"state":"waking_up","senders":[{"provider":"other","environment":"staging"}]}"#
         )
         .unwrap(),
         NotificationsCapability {
