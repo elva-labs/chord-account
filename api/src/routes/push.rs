@@ -101,9 +101,7 @@ pub async fn register(ctx: &Context<'_>) -> Result<Response> {
         return Err(notifications::not_available());
     }
     // A deserialization error can quote the address.
-    let registration: PushRegistration = ctx
-        .request
-        .json()
+    let registration: PushRegistration = serde_json::from_slice(&ctx.request.body)
         .map_err(|_| ApiError::bad_request("Invalid push registration."))?;
     check_size(
         "The address",

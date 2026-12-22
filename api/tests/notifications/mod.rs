@@ -1184,6 +1184,12 @@ async fn registrations_the_service_has_no_sender_for() {
             .await
             .error(400, ErrorCode::BadRequest);
     }
+    let malformed = with(|body| body["address_version"] = json!("deadbeef"));
+    let error = account
+        .phone(PHONE, "PUT", REGISTRATION, Some(malformed))
+        .await
+        .error(400, ErrorCode::BadRequest);
+    assert!(!error.message.contains("deadbeef"));
     let long = "x".repeat(PUSH_ADDRESS_BYTES + 1);
     account
         .push(PHONE, &address(&long))

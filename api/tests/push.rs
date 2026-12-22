@@ -363,6 +363,17 @@ async fn an_unregistered_token_is_told_from_an_invalid_message() {
 }
 
 #[tokio::test]
+async fn an_echoed_address_is_not_a_provider_error_code() {
+    let google = Google::start(NOW);
+    let sender = google.sender();
+    let address = "deadbeef";
+    google.fcm_answers([refusal(400, address, Some(address))]);
+    let device = chord_account_api::push::RegistrationToken::new(address.into());
+    let error = sender.dry_run(&device, "id").await.unwrap_err();
+    assert!(!format!("{error} {error:?}").contains(address));
+}
+
+#[tokio::test]
 async fn a_refusal_before_fcm_names_its_step() {
     let google = Google::start(NOW);
     let sender = google.sender();
