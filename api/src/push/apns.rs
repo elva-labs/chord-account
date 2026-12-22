@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aws_sdk_secretsmanager::Client;
+use aws_sdk_secretsmanager::error::ProvideErrorMetadata;
 use chord_account_wire::{APNS_DEVICE_TOKEN, Id, PushEnvironment, PushProvider, PushSender};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
@@ -283,14 +284,27 @@ impl Sender {
     }
 
     async fn read_token(&self) -> Result<Token, PushError> {
-        let value = self
+        let request = self
             .secrets
             .get_secret_value()
             .secret_id(&self.secret)
-            .send()
+            .send();
+        // Bound the entire read, including SDK retries. Only failures that
+        // require fixing the secret or its permissions pause the sender.
+        let value = tokio::time::timeout(CALL_TIMEOUT, request)
             .await
-            .map_err(|error| match error.as_service_error() {
-                Some(e) if !e.is_internal_service_error() => PushError::BadKey,
+            .map_err(|_| PushError::Unreachable(Step::ApnsKey))?
+            .map_err(|error| match error.code() {
+                Some(
+                    "AccessDenied"
+                    | "AccessDeniedException"
+                    | "NotAuthorized"
+                    | "DecryptionFailure"
+                    | "InvalidParameterException"
+                    | "InvalidRequestException"
+                    | "ResourceNotFoundException"
+                    | "ValidationException",
+                ) => PushError::BadKey,
                 _ => PushError::Unreachable(Step::ApnsKey),
             })?;
         sign(

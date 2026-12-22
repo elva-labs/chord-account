@@ -10,8 +10,18 @@ use tokio::net::TcpListener;
 const NOW: u64 = 1_800_000_000;
 const DEVICE: &str = "0123456789aBcD";
 
+enum KeyReply {
+    Key,
+    Error(u16, &'static str),
+    Stall,
+}
+
 /// A local Secrets Manager that supplies a test-only signing key.
 async fn secrets() -> (Client, VerifyingKey, Arc<AtomicUsize>) {
+    secrets_with(Vec::new()).await
+}
+
+async fn secrets_with(replies: Vec<KeyReply>) -> (Client, VerifyingKey, Arc<AtomicUsize>) {
     let reads = Arc::new(AtomicUsize::new(0));
     let count = reads.clone();
     let key = p256::SecretKey::from_slice(&[7; 32]).unwrap();
@@ -21,12 +31,15 @@ async fn secrets() -> (Client, VerifyingKey, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = aws_sdk_secretsmanager::Config::builder()
         .behavior_version_latest()
+        .retry_config(aws_sdk_secretsmanager::config::retry::RetryConfig::disabled())
         .region(Region::new("eu-north-1"))
         .credentials_provider(Credentials::new("local", "local", None, None, "test"))
         .endpoint_url(format!("http://{}", listener.local_addr().unwrap()))
         .build();
     tokio::spawn(async move {
         let mut recovering = true;
+        let mut replies = replies.into_iter();
+        let mut stalled = Vec::new();
         while let Ok((mut socket, _)) = listener.accept().await {
             let mut request = vec![];
             while !request.ends_with(b"}") {
@@ -35,14 +48,14 @@ async fn secrets() -> (Client, VerifyingKey, Arc<AtomicUsize>) {
                 }
             }
             let metadata;
-            let mut status = "200 OK";
+            let mut status = 200;
             let body = if request
                 .windows(b"DescribeSecret".len())
                 .any(|w| w == b"DescribeSecret")
             {
                 metadata = if request.ends_with(br#""recover"}"#) && std::mem::take(&mut recovering)
                 {
-                    status = "400 Bad Request";
+                    status = 400;
                     json!({"__type":"ResourceNotFoundException"}).to_string()
                 } else if request.ends_with(br#""empty"}"#) {
                     "{}".to_owned()
@@ -52,10 +65,21 @@ async fn secrets() -> (Client, VerifyingKey, Arc<AtomicUsize>) {
                 &metadata
             } else {
                 count.fetch_add(1, Ordering::SeqCst);
-                &body
+                match replies.next().unwrap_or(KeyReply::Key) {
+                    KeyReply::Key => &body,
+                    KeyReply::Error(http_status, code) => {
+                        status = http_status;
+                        metadata = json!({"__type":code}).to_string();
+                        &metadata
+                    }
+                    KeyReply::Stall => {
+                        stalled.push(socket);
+                        continue;
+                    }
+                }
             };
             let answer = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} Test\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(answer.as_bytes()).await.unwrap();
@@ -355,7 +379,14 @@ async fn apple(replies: Vec<(u16, &'static str)>) -> (String, Attempts) {
 }
 
 async fn scripted(replies: Vec<(u16, &'static str)>) -> (Sender, Attempts, Arc<AtomicUsize>) {
-    let (client, _, reads) = secrets().await;
+    scripted_with_keys(replies, Vec::new()).await
+}
+
+async fn scripted_with_keys(
+    replies: Vec<(u16, &'static str)>,
+    keys: Vec<KeyReply>,
+) -> (Sender, Attempts, Arc<AtomicUsize>) {
+    let (client, _, reads) = secrets_with(keys).await;
     let mut sender = Sender::new(
         PushEnvironment::Production,
         "example.app".into(),
@@ -367,6 +398,95 @@ async fn scripted(replies: Vec<(u16, &'static str)>) -> (Sender, Attempts, Arc<A
     let (origin, attempts) = apple(replies).await;
     sender.origin = origin;
     (sender, attempts, reads)
+}
+
+#[tokio::test]
+async fn age_renewal_replaces_the_pool_even_on_a_recently_used_connection() {
+    let (sender, mut attempts, reads) = scripted(vec![(200, ""); 3]).await;
+    for (advance, connection) in [(0, 1), (2999, 1), (1, 2)] {
+        sender.clock.advance(advance);
+        sender
+            .send(DEVICE, NOW, Id::from([1; 16]), sender.clock.now() + 900)
+            .await
+            .unwrap();
+        assert_eq!(attempts.try_recv().unwrap().connection, connection);
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn temporary_key_read_errors_leave_the_next_attempt_free_to_retry() {
+    for (status, code) in [
+        (400, "ThrottlingException"),
+        (429, "Throttling"),
+        (503, "ServiceUnavailable"),
+        (500, "InternalFailure"),
+        (500, "InternalServiceError"),
+        (400, "ExpiredTokenException"),
+        (403, "ExpiredToken"),
+        (400, "RequestExpired"),
+    ] {
+        let (sender, mut attempts, reads) =
+            scripted_with_keys(vec![(200, "")], vec![KeyReply::Error(status, code)]).await;
+        let send = || sender.send(DEVICE, NOW, Id::from([1; 16]), NOW + 900);
+        assert_eq!(
+            send().await,
+            Err(PushError::Unreachable(Step::ApnsKey)),
+            "{code}"
+        );
+        assert!(attempts.try_recv().is_err());
+        send().await.unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn denied_or_unusable_secrets_pause_key_reads_for_twenty_minutes() {
+    for code in [
+        "AccessDeniedException",
+        "ResourceNotFoundException",
+        "DecryptionFailure",
+        "InvalidRequestException",
+    ] {
+        let (sender, _attempts, reads) =
+            scripted_with_keys(vec![(200, "")], vec![KeyReply::Error(400, code)]).await;
+        let send = || sender.send(DEVICE, NOW, Id::from([1; 16]), sender.clock.now() + 900);
+        assert_eq!(send().await, Err(PushError::BadKey), "{code}");
+        sender.clock.advance(1199);
+        assert_eq!(send().await, Err(PushError::BadKey));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        sender.clock.advance(1);
+        send().await.unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn both_initial_and_forced_key_reads_time_out_without_pausing_the_sender() {
+    async fn check(after_rejection: bool) {
+        let mut keys = Vec::new();
+        let mut replies = Vec::new();
+        if after_rejection {
+            keys.push(KeyReply::Key);
+            replies.push((403, "ExpiredProviderToken"));
+        }
+        keys.push(KeyReply::Stall);
+        replies.push((200, ""));
+        let (sender, _attempts, reads) = scripted_with_keys(replies, keys).await;
+        let send = || sender.send(DEVICE, NOW, Id::from([1; 16]), NOW + 900);
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(8), send())
+            .await
+            .unwrap();
+        assert_eq!(result, Err(PushError::Unreachable(Step::ApnsKey)));
+        assert!(start.elapsed() >= Duration::from_secs(5));
+        send().await.unwrap();
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2 + usize::from(after_rejection)
+        );
+    }
+    tokio::join!(check(false), check(true));
 }
 
 #[tokio::test]
