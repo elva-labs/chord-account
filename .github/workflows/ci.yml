@@ -156,13 +156,13 @@ jobs:
             fi
             grep -q "${only#*:} is for a stage other than production" <<<"$refused"
           done
-          # A stage without a Firebase project refuses to turn notifications on.
+          # A stage without a push provider refuses to turn notifications on.
           if refused=$(npx cdk synth --ci -c domain=account.example.com -c hostedZone=example.com \
             -c githubClientId=Iv1.example -c googleProvider= -c googleServiceAccount= -c "notificationAccounts=*" 2>&1); then
             echo "::error::Production synthesised with notifications on."
             exit 1
           fi
-          grep -q "notifications are turned on only on a stage with a Firebase project" <<<"$refused"
+          grep -q "notifications are turned on only on a stage with a Firebase project or an APNs key" <<<"$refused"
           # Either missing bootstrap variable leaves production without a sender.
           prod=(-c domain=account.example.com -c hostedZone=example.com -c githubClientId=Iv1.example
             -c deployRole=arn:aws:iam::123456789012:role/chord-account-deploy)
@@ -175,6 +175,20 @@ jobs:
           without_sender "" ""
           without_sender "$provider" ""
           without_sender "" "$deployer"
+          # Apple alone, then both Apple environments alongside Firebase and the dev proof.
+          arn=arn:aws:secretsmanager:eu-north-1:123456789012:secret:chord-account
+          apple=("${prod[@]}" -c "notificationAccounts=*" -c apnsProductionTopic=com.example.app
+            -c "apnsProductionSecretArn=$arn/prod/apns-production-Ab1234")
+          npx cdk synth --ci "${apple[@]}"
+          ! grep -q CHORD_PUSH_PROJECT cdk.out/ChordAccount.template.json || exit 1
+          grep -q CHORD_APNS_PRODUCTION_TOPIC cdk.out/ChordAccount.template.json
+          npx cdk synth --ci -c stage=dev -c domain=chord-dev.example.com -c githubClientId=Iv1.example \
+            -c "notificationAccounts=*" -c pushProof=true -c apnsSandboxTopic=com.example.dev \
+            -c "apnsSandboxSecretArn=$arn/dev/apns-sandbox-Ab1234" -c apnsProductionTopic=com.example.app \
+            -c "apnsProductionSecretArn=$arn/dev/apns-production-Cd5678"
+          grep -q 'lambda:SourceFunctionArn' cdk.out/ChordAccount-dev.template.json
+          grep -q CHORD_APNS_SANDBOX_TOPIC cdk.out/ChordAccount-dev.template.json
+          grep -q CHORD_APNS_PRODUCTION_TOPIC cdk.out/ChordAccount-dev.template.json
           # A configured provider must name the project by number.
           if refused=$(npx cdk synth --ci "${prod[@]}" -c "googleProvider=${provider/987654321012/chord-prod-32e67}" \
             -c "googleServiceAccount=$deployer" 2>&1); then
@@ -197,6 +211,12 @@ jobs:
           npx cdk synth --ci "${prod[@]}"
           npx cdk synth --ci "${dev[@]}"
           ! grep -rq DUMMY cdk.out || exit 1
+          perl -pi -e 's/ id="recipient-apple"//' ../pages/privacy.html
+          if refused=$(npx cdk synth --ci "${apple[@]}" 2>&1); then
+            echo "::error::APNs synthesised without the Apple privacy entry."
+            exit 1
+          fi
+          grep -q 'has one entry for Apple' <<<"$refused"
           perl -pi -e 's/ id="recipient-google"//' ../pages/privacy.html
           for stage in dev prod; do
             args=("${dev[@]}")

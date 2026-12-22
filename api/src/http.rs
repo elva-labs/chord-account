@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::error::{ApiError, Result};
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Event {
     #[serde(default)]
@@ -29,7 +29,7 @@ struct Event {
     is_base64_encoded: bool,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 struct Context {
     #[serde(default)]
     http: HttpContext,
@@ -37,19 +37,19 @@ struct Context {
     authorizer: Option<Authorizer>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 struct HttpContext {
     #[serde(default)]
     method: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 struct Authorizer {
     #[serde(default)]
     jwt: Option<Jwt>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 struct Jwt {
     #[serde(default)]
     claims: HashMap<String, Value>,
@@ -90,7 +90,6 @@ pub struct Claims {
     pub client: Client,
 }
 
-#[derive(Debug)]
 pub struct Request {
     pub method: String,
     pub path: String,

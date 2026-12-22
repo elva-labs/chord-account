@@ -12,7 +12,7 @@ using Constructs;
 namespace Chord.Account.Infra;
 
 /// <summary>
-/// What wakes the phones beside the inbox and its worker: on a stage with a Firebase project, the queue of messages,
+/// What wakes the phones beside the inbox and its worker: on a stage with a push provider, the queue of messages,
 /// its dead-letter queue and the sender, and on every stage the role of the workflow that sets the stop switch. The
 /// table, the queues and the two functions share a cost tag, which the budget in the edge stack filters on.
 /// </summary>
@@ -67,7 +67,7 @@ internal sealed class Notifications : Construct
             },
         }));
 
-        if (settings.Firebase is not { } firebase)
+        if (!settings.HasSender)
         {
             return;
         }
@@ -89,6 +89,27 @@ internal sealed class Notifications : Construct
             DeadLetterQueue = new DeadLetterQueue { Queue = DeadLetters, MaxReceiveCount = Tries },
         });
 
+        var environment = new Dictionary<string, string>
+        {
+            ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
+            ["CHORD_NOTIFICATIONS_TABLE"] = storage.NotificationsTable.TableName,
+            ["CHORD_NOTIFICATIONS_QUEUE"] = Queue.QueueUrl,
+            ["RUST_LOG"] = "warn,chord_account_api=info",
+        };
+        if (settings.Firebase is { } firebase)
+        {
+            environment["CHORD_NOTIFICATIONS_ENVIRONMENT"] = firebase.Environment;
+            environment["CHORD_PUSH_PROJECT"] = firebase.Project;
+            environment["CHORD_PUSH_AUDIENCE"] = firebase.Audience;
+            environment["CHORD_PUSH_SERVICE_ACCOUNT"] = firebase.ServiceAccount;
+        }
+
+        foreach (var apple in settings.Apple)
+        {
+            environment[apple.SecretVariable] = apple.SecretArn;
+            environment[apple.TopicVariable] = apple.Topic;
+        }
+
         Sender = new ServiceFunction(this, "Sender", new ServiceFunctionProps(
             "Chord account: the notification sender",
             codePath,
@@ -96,27 +117,41 @@ internal sealed class Notifications : Construct
             Timeout: Duration.Seconds(30),
             // The queue's event source holds it to five messages at a time.
             ReservedConcurrency: null,
-            new Dictionary<string, string>
-            {
-                ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
-                ["CHORD_NOTIFICATIONS_TABLE"] = storage.NotificationsTable.TableName,
-                ["CHORD_NOTIFICATIONS_QUEUE"] = Queue.QueueUrl,
-                ["CHORD_NOTIFICATIONS_ENVIRONMENT"] = firebase.Environment,
-                ["CHORD_PUSH_PROJECT"] = firebase.Project,
-                ["CHORD_PUSH_AUDIENCE"] = firebase.Audience,
-                ["CHORD_PUSH_SERVICE_ACCOUNT"] = firebase.ServiceAccount,
-                // Each message's outcome is logged at info, without an id.
-                ["RUST_LOG"] = "warn,chord_account_api=info",
-            },
+            environment,
             RoleName: settings.SenderRoleName));
         ((CfnRole)Sender.Role.Node.DefaultChild!).OverrideLogicalId(SenderRoleLogicalId);
+
+        if (settings.Apple.Length > 0)
+        {
+            // The dev push proof shares the role. Only requests made by the sender function may read keys.
+            // A separate policy can reference the function ARN without a dependency cycle.
+            _ = new Amazon.CDK.AWS.IAM.Policy(this, "AppleKeys", new Amazon.CDK.AWS.IAM.PolicyProps
+            {
+                Roles = new[] { Sender.Role },
+                Statements = new[]
+                {
+                    new PolicyStatement(new PolicyStatementProps
+                    {
+                        Actions = new[] { "secretsmanager:GetSecretValue" },
+                        Resources = settings.Apple.Select(apple => apple.SecretArn).ToArray(),
+                        Conditions = new Dictionary<string, object>
+                        {
+                            ["ArnEquals"] = new Dictionary<string, object>
+                            {
+                                ["lambda:SourceFunctionArn"] = Sender.Function.FunctionArn,
+                            },
+                        },
+                    }),
+                },
+            });
+        }
 
         // META, DEVICE and REVOKED, and of them only what it checks.
         Sender.Allow(
             new[] { "dynamodb:BatchGetItem" },
             new[] { storage.AccountTable.TableArn },
             Attributes(new[] { "ACCOUNT#*" }, SenderAccountAttributes));
-        // Removes a registration FCM no longer knows, or one not refreshed for 270 days.
+        // Removes a registration the provider no longer knows, or one not refreshed for 270 days.
         Sender.Allow(
             new[] { "dynamodb:UpdateItem" },
             new[] { storage.AccountTable.TableArn },
@@ -157,21 +192,27 @@ internal sealed class Notifications : Construct
         deadLetters.AddAlarmAction(new SnsAction(alarms));
         ErrorAlarm(this, "SenderErrorsAlarm", Sender, "the notification sender", alarms);
 
-        // The sender finishes with a message Google refused, so a broken trust fails no invocation and fills no
+        // The sender finishes with a message a provider refused, so a broken trust fails no invocation and fills no
         // dead-letter queue; its log lines are counted instead.
         var refused = new MetricFilter(this, "SenderRefused", new MetricFilterProps
         {
             LogGroup = Sender.Logs,
-            FilterPattern = FilterPattern.AnyTerm("chord_push_refused", "chord_push_credentials"),
+            FilterPattern = settings.Apple.Length == 0
+                ? FilterPattern.AnyTerm("chord_push_refused", "chord_push_credentials")
+                : FilterPattern.AnyTerm("chord_push_refused", "chord_push_credentials", "chord_push_apns_server_error"),
             MetricNamespace = settings.Staged("chord-account"),
             MetricName = "SenderRefused",
             MetricValue = "1",
         });
         var refusedAlarm = new Alarm(this, "SenderRefusedAlarm", new AlarmProps
         {
-            AlarmDescription = "Chord account: Google refused the notification sender, or the sender had no AWS "
-                + "credentials to show it. The trust between the AWS account and the Firebase project, or the "
-                + "project's settings, is likely broken, and every message is dropped until it is mended.",
+            AlarmDescription = settings.Apple.Length == 0
+                ? "Chord account: Google refused the notification sender, or the sender had no AWS "
+                    + "credentials to show it. The trust between the AWS account and the Firebase project, or the "
+                    + "project's settings, is likely broken, and every message is dropped until it is mended."
+                : "Chord account: check the sender log for the failed provider and step. "
+                    + "For APNs check Apple service status, the key, environment and topic."
+                    + (settings.Firebase is null ? "" : " For Firebase check the Google trust and project."),
             Metric = refused.Metric(new MetricOptions { Statistic = "Sum", Period = Duration.Minutes(5) }),
             Threshold = 0,
             ComparisonOperator = ComparisonOperator.GREATER_THAN_THRESHOLD,

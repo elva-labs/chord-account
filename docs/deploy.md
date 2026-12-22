@@ -76,10 +76,10 @@ Repository variables, set under Settings, Secrets and variables, Actions, on the
 | `GH_APP_CLIENT_ID` | yes | The GitHub App's client id. The CDK app refuses a domain without it. |
 | `RESERVE_CONCURRENCY` | no | `true` makes the four functions reserve concurrency, which needs an account limit of at least 181 in `eu-north-1`. Unset, empty or `false`, they reserve none. |
 | `RELAY_ACCOUNTS` | no | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset or empty, none, and the relay is deployed but refuses every connection. |
-| `NOTIFICATION_ACCOUNTS` | no | The accounts notifications are on for, written as `RELAY_ACCOUNTS` is. On `prod`, a secret of the same name on the environment is used first. Keep a list of ids there, since GitHub leaves secrets out of the public log. With both unset or empty, none. Synthesis refuses a list on a stage without a Firebase project, and while the privacy page does not name Google, as [Notifications](#notifications) says. |
+| `NOTIFICATION_ACCOUNTS` | no | The accounts notifications are on for, written as `RELAY_ACCOUNTS` is. Production uses the `prod` environment secret of the same name first and falls back to the variable when the secret is unset or empty. Keep lists of account ids in the secret so GitHub masks them in the public log. With both unset or empty, notifications are off. See [Notifications](#notifications) for the sender and privacy checks. |
 | `ALARM_EMAIL` | no | An address the topics for the alarms and the budgets send to. It has to confirm each subscription AWS mails it. Unset, the topics have no subscriber. |
 
-The two optional Google variables belong on the `prod` environment. [Setting up production Firebase](#setting-up-production-firebase) gives their values.
+The optional [APNs settings](#setting-up-apns) belong on the environment of the stage that sends alerts. The two optional Google variables belong on the `prod` environment. [Setting up production Firebase](#setting-up-production-firebase) gives their values.
 
 Secrets, on the `prod` environment:
 
@@ -287,7 +287,7 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_LIMIT_NOTIFICATIONS_PER_DAY` | Notification events created a UTC day: 500. |
 | `CHORD_LIMIT_PUSH_REGISTRATIONS_PER_HOUR` | Changes of one phone's push registration an hour: 10. |
 | `CHORD_NOTIFICATIONS_ACCOUNTS` | The accounts notifications are on for, written as `CHORD_RELAY_ACCOUNTS` is. The CDK app sets it from `notificationAccounts`; unset, they are `off` for every account. |
-| `CHORD_NOTIFICATIONS_ENVIRONMENT` | The Firebase project phones register for, `dev` or `production`. Unset, or with another value, no phone can register. The CDK app sets it on a stage with a Firebase project. |
+| `CHORD_NOTIFICATIONS_ENVIRONMENT` | The Firebase project phones register for, `dev` or `production`. Unset, or with another value, no Android phone can register. The CDK app sets it on a stage with a Firebase project. |
 | `CHORD_NOTIFICATIONS_QUEUE` | The URL of the queue the API puts messages to phones on. Unset, it queues none and deletes the intent to wake phones alone. The CDK app sets it on a stage with a sender. |
 | `CHORD_RELAY_HOST` | `relay.<domain>`, which `GET /v1/relay` names. Unset, the relay is off for every account. |
 | `CHORD_RELAY_ACCOUNTS` | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset, none. A value that is neither also means none, and the function logs an error when it starts. |
@@ -304,6 +304,7 @@ The sync API's role allows:
 | `dynamodb:BatchGetItem`, `Query` | The notifications table. |
 | `dynamodb:PutItem`, `UpdateItem` | The notifications table, in the partitions whose `pk` begins `ACCOUNT#`, which leaves out the stop switch. |
 | `sqs:SendMessage` | The notifications' queue, on a stage with a sender. |
+| `secretsmanager:DescribeSecret` | Only the configured APNs secrets, to check for a current version. |
 | `s3:GetObject`, `PutObject` | Objects under `t/` and `a/`. |
 | `iot:DeleteConnection` | Any client of the AWS account's IoT in its region. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
@@ -333,7 +334,7 @@ Each run logs how many items it visited, deleted, left and failed on. A metric f
 
 ## Notifications
 
-On a stage with a Firebase project, the main stack has the queue of messages to phones, its dead-letter queue and the sender, as the design's [Waking the phones](design.md#waking-the-phones) describes. Dev uses `chord-dev-30fd8`. Production uses `chord-prod-32e67` once [both Google variables](#setting-up-production-firebase) are set. The CDK app takes the context value `notificationAccounts`, from `NOTIFICATION_ACCOUNTS`, written as `relayAccounts` is. Synthesis refuses it on a stage without a Firebase project, and on any stage while the privacy page in the asset the pages bucket is filled from lacks its entry for Google: exactly one list item that opens `<li id="recipient-google">` and names Google before it closes. CI checks both stages with notifications on, then removes the marker and checks that synthesis fails.
+With Firebase or APNs configured, the main stack has the queue of messages to phones, its dead-letter queue and the sender. See [Waking the phones](design.md#waking-the-phones). Dev uses Firebase project `chord-dev-30fd8`. Production uses `chord-prod-32e67` once [both Google variables](#setting-up-production-firebase) are set. Either stage can also send directly through Apple. CDK takes `notificationAccounts` from `NOTIFICATION_ACCOUNTS`. A nonempty list requires a sender and one marked entry on the deployed privacy page per configured recipient, `recipient-google` for Firebase and `recipient-apple` for APNs. CI checks the page in the deployment asset.
 
 The queue keeps a message 15 minutes, hides one taken for three minutes, and after five receipts moves it to the dead-letter queue, which keeps it a day. Both are encrypted with SQS's own keys and refuse requests without TLS. An alarm notifies `NotificationAlarms` when the dead-letter queue holds any message.
 
@@ -371,9 +372,35 @@ Set the two variables printed above on the repository's `prod` environment. Leav
 
 CDK reads the project number from the GitHub provider to form the sender's audience for the separate AWS provider. After the stacks deploy, the Google job applies `infra/google` at the same commit, using `backend-prod.hcl` and `tfvars-prod.tfvars`. Check that it succeeded before setting any notification accounts. The [push proof](push-proof.md) runs only on dev.
 
+### Setting up APNs
+
+Before rolling back a stage that sends only through Apple, clear the `NOTIFICATION_ACCOUNTS` variable for that stage. For production, also clear the `prod` environment secret of the same name. Without a Firebase project the older stack has no sender and refuses a nonempty list.
+
+Leave the APNs variables unset until the key is stored. CDK creates no Apple secret. Repeat these steps separately for each environment.
+
+1. An **Admin** is the least privileged role Apple allows to [create a private key](https://developer.apple.com/help/account/keys/create-a-private-key/). In Certificates, Identifiers & Profiles, open Keys and add a key. Enable only Apple Push Notification service. Choose Configure, **Topic Specific**, just the app’s bundle id and one environment. Use Sandbox for development builds and Production for TestFlight and the App Store. Check the signed app’s `aps-environment` entitlement. Keep the key id and the team id from Membership details. Apple lets you download the `.p8` only once. Save it on encrypted storage outside the checkout and any synced folder.
+2. On a private terminal with Python 3 and Boto3, select the stage owner’s AWS profile and verify the account. Save the following as a local script and run it without shell tracing or SDK debug logging. It reads the file directly, prompts without echo for the ids and [creates the secret](https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/secretsmanager/client/create_secret.html) in Stockholm. Only the ARN is printed. Keep the file and values out of chat, GitHub, command arguments and shell history.
+
+```python
+import getpass, json, pathlib, boto3
+
+stage = input("Stage (dev or prod) ")
+env = input("APNs (sandbox or production) ")
+if stage not in ("dev", "prod") or env not in ("sandbox", "production"):
+    raise SystemExit("Check the stage and environment")
+path = pathlib.Path(getpass.getpass("Path to .p8 ")).expanduser()
+value = dict(key_id=getpass.getpass("Key ID "), team_id=getpass.getpass("Team ID "),
+             p8=path.read_text(encoding="ascii"))
+client = boto3.client("secretsmanager", region_name="eu-north-1")
+print(client.create_secret(Name=f"chord-account/{stage}/apns-{env}",
+                           SecretString=json.dumps(value))["ARN"])
+```
+
+3. In the stage’s GitHub environment set the topic to the bundle id, then set the full [secret ARN](https://docs.aws.amazon.com/secretsmanager/latest/userguide/whats-in-a-secret.html), including its six-character suffix. Use `APNS_SANDBOX_TOPIC` and `APNS_SANDBOX_SECRET_ARN` or `APNS_PRODUCTION_TOPIC` and `APNS_PRODUCTION_SECRET_ARN`. The workflows pass these to CDK as `apnsSandboxTopic`, `apnsSandboxSecretArn`, `apnsProductionTopic` and `apnsProductionSecretArn`. Keep the account list unchanged. After CI deploys, check the provider and environment in `GET /v1/account`. The API checks for a current secret version at startup and retries missing or failed checks on the next invocation after a minute. Only a send tests the key. Check the sender alarm before widening the account list.
+
 ### The sender
 
-The API's program, run as a function of its own that the queue invokes with one message at a time and at most five at once. It reports a message it will try again as a failure of the batch and hides it for the wait. It has 256 MB, a 30 second timeout, and reserves no concurrency, since the queue's limit holds it. It is given `CHORD_ACCOUNT_TABLE`, `CHORD_NOTIFICATIONS_TABLE`, `CHORD_NOTIFICATIONS_QUEUE`, `CHORD_NOTIFICATIONS_ENVIRONMENT`, `RUST_LOG`, and the stage's `CHORD_PUSH_PROJECT`, `CHORD_PUSH_AUDIENCE` and `CHORD_PUSH_SERVICE_ACCOUNT`, which [the push proof](push-proof.md#what-the-function-is-given) describes. Each message's outcome is logged as a `chord_push` line, without an id or an address, but for two that name the line after themselves: `chord_push_refused`, when Google refused the service itself, its trust, its project or the message, and `chord_push_credentials`, when the function had no AWS credentials to show Google.
+The API's program, run as a function of its own that the queue invokes with one message at a time and at most five at once. It reports a message it will try again as a failure of the batch and hides it for the wait. It has 256 MB, a 30 second timeout, and reserves no concurrency, since the queue's limit holds it. It gets `CHORD_ACCOUNT_TABLE`, `CHORD_NOTIFICATIONS_TABLE`, `CHORD_NOTIFICATIONS_QUEUE` and `RUST_LOG`. Firebase adds `CHORD_NOTIFICATIONS_ENVIRONMENT` and [the Google settings](push-proof.md#what-the-function-is-given). Each configured APNs environment adds its two variables above with a `CHORD_` prefix. The API gets only the ARN variables. The sender logs outcomes without ids or addresses. A provider refusal logs `chord_push_refused`. Missing AWS credentials or an unusable Apple key logs `chord_push_credentials`.
 
 It runs as `chord-account-push-sender` in production and `chord-account-push-sender-<stage>` elsewhere, the name Google trusts, which the push proof's function shares where it is on. The role allows:
 
@@ -382,10 +409,13 @@ It runs as `chord-account-push-sender` in production and `chord-account-push-sen
 | `dynamodb:BatchGetItem` | The account table, in the partitions whose `pk` begins `ACCOUNT#`, for `pk`, `sk`, `generation`, `push` and `ttl` alone. |
 | `dynamodb:UpdateItem` | The account table, in the same partitions, for `pk`, `sk` and `push` alone: it removes a registration. |
 | `dynamodb:BatchGetItem` | The notifications table, in the partitions `SENDER` and those whose `pk` begins `ACCOUNT#`, for every attribute but the envelope. |
+| `secretsmanager:GetSecretValue` | The configured APNs secrets, restricted by [`lambda:SourceFunctionArn`](https://docs.aws.amazon.com/lambda/latest/dg/permissions-source-function-arn.html) to the sender function. The push proof cannot read them. |
 | `sqs:ReceiveMessage`, `DeleteMessage`, `ChangeMessageVisibility`, `GetQueueAttributes`, `GetQueueUrl` | The queue. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group, and the push proof's where it is on. |
 
-An alarm notifies `NotificationAlarms` when it fails or times out in two minutes of three. Since the sender finishes with a message Google refused, a broken trust fails no invocation and fills no dead-letter queue, so a metric filter on its log counts the lines `chord_push_refused` and `chord_push_credentials`, and another alarm notifies `NotificationAlarms` when five minutes have any.
+An alarm notifies `NotificationAlarms` when it fails or times out in two minutes of three. A permanent provider refusal can leave the dead-letter queue empty. The sender alarm notifies `NotificationAlarms` on any `chord_push_refused` or `chord_push_credentials` line in five minutes. On stages with APNs it also counts `chord_push_apns_server_error` for every 5xx. Check Apple’s service status for those errors. [Apple requires a 15-minute wait](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns) before sending that payload again, which leaves no time for another attempt.
+
+For APNs `BadDeviceToken` and `DeviceTokenNotForTopic`, check the bundle id and the signed app’s environment against the stage settings. The sender logs `chord_push_refused` when the phone refreshed its registration less than five minutes ago or when the same instance saw either error for a different address in that environment less than 15 minutes ago. Each instance keeps only the last address fingerprint and time in memory per environment. Errors split across instances can go uncounted. Other occurrences log `invalid_argument` without raising the alarm. Neither answer removes the registration or retries the message.
 
 ### The stop switch
 

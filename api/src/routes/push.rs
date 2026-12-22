@@ -23,7 +23,7 @@ use crate::store::{self, Attrs, DAY, Expr, Item};
 const REFRESH: u64 = 30 * DAY;
 
 /// The `push` attribute of a `DEVICE` item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct StoredRegistration {
     provider: String,
     environment: String,
@@ -100,7 +100,9 @@ pub async fn register(ctx: &Context<'_>) -> Result<Response> {
     if !notifications::is_on(ctx.app, &account) {
         return Err(notifications::not_available());
     }
-    let registration: PushRegistration = ctx.request.json()?;
+    // A deserialization error can quote the address.
+    let registration: PushRegistration = serde_json::from_slice(&ctx.request.body)
+        .map_err(|_| ApiError::bad_request("Invalid push registration."))?;
     check_size(
         "The address",
         registration.address.len(),

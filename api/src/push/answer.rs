@@ -54,7 +54,7 @@ pub async fn read(
 }
 
 /// The seconds a `Retry-After` asks for, given as a number or as a date.
-fn retry_after(headers: &HeaderMap, now: u64) -> Option<u64> {
+pub(super) fn retry_after(headers: &HeaderMap, now: u64) -> Option<u64> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     value.parse().ok().or_else(|| {
         let at = DateTime::from_str(value, Format::HttpDate).ok()?.secs();
@@ -78,10 +78,32 @@ fn code(body: &Value) -> Option<String> {
     fcm.or_else(|| error["status"].as_str())
         .or_else(|| error.as_str())
         .filter(|code| {
-            code.len() <= 64
-                && code
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+            // An opaque address can look like an error code. Only named
+            // provider constants are safe to put into a logged error.
+            matches!(
+                *code,
+                "UNSPECIFIED_ERROR"
+                    | "INVALID_ARGUMENT"
+                    | "UNREGISTERED"
+                    | "SENDER_ID_MISMATCH"
+                    | "QUOTA_EXCEEDED"
+                    | "UNAVAILABLE"
+                    | "INTERNAL"
+                    | "THIRD_PARTY_AUTH_ERROR"
+                    | "NOT_FOUND"
+                    | "UNAUTHENTICATED"
+                    | "PERMISSION_DENIED"
+                    | "RESOURCE_EXHAUSTED"
+                    | "FAILED_PRECONDITION"
+                    | "invalid_request"
+                    | "invalid_client"
+                    | "invalid_grant"
+                    | "unauthorized_client"
+                    | "unsupported_grant_type"
+                    | "invalid_scope"
+                    | "invalid_target"
+                    | "access_denied"
+            )
         })
         .map(str::to_owned)
 }

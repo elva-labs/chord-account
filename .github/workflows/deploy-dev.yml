@@ -72,6 +72,10 @@ jobs:
       GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
       RELAY_ACCOUNTS: ${{ vars.RELAY_ACCOUNTS }}
       NOTIFICATION_ACCOUNTS: ${{ vars.NOTIFICATION_ACCOUNTS }}
+      APNS_SANDBOX_SECRET_ARN: ${{ vars.APNS_SANDBOX_SECRET_ARN }}
+      APNS_SANDBOX_TOPIC: ${{ vars.APNS_SANDBOX_TOPIC }}
+      APNS_PRODUCTION_SECRET_ARN: ${{ vars.APNS_PRODUCTION_SECRET_ARN }}
+      APNS_PRODUCTION_TOPIC: ${{ vars.APNS_PRODUCTION_TOPIC }}
       ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
       PUSH_PROOF: ${{ vars.PUSH_PROOF }}
     defaults:
@@ -123,6 +127,8 @@ jobs:
           -c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "githubClientId=$GH_APP_CLIENT_ID"
           -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL" -c relayProbe=true -c "pushProof=$PUSH_PROOF"
           -c "deployRole=$AWS_DEPLOY_ROLE_ARN" -c "notificationAccounts=$NOTIFICATION_ACCOUNTS"
+          -c "apnsSandboxSecretArn=$APNS_SANDBOX_SECRET_ARN" -c "apnsSandboxTopic=$APNS_SANDBOX_TOPIC"
+          -c "apnsProductionSecretArn=$APNS_PRODUCTION_SECRET_ARN" -c "apnsProductionTopic=$APNS_PRODUCTION_TOPIC"
       - name: Store the GitHub App client secret
         env:
           CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}

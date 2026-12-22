@@ -60,7 +60,7 @@ pub fn not_available() -> ApiError {
 /// they also are while the stop switch is on.
 pub fn is_on(app: &App, account: &Id) -> bool {
     let settings = &app.config.notifications;
-    settings.table.is_some() && settings.accounts.includes(account)
+    settings.table.is_some() && !settings.senders.is_empty() && settings.accounts.includes(account)
 }
 
 /// What `GET /v1/account` says of notifications: nothing, from a service

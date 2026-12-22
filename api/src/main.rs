@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use aws_credential_types::provider::SharedCredentialsProvider;
-use chord_account_api::push::{PushConfig, Sender, Tokens, http_client};
+use chord_account_api::push::{PushConfig, Sender, Tokens, apns, http_client};
 use chord_account_api::{App, Clock, Config, Keys, Queue, Relay, Storage, handle};
 use lambda_runtime::{Error, LambdaEvent, service_fn};
 use serde_json::Value;
+use tracing_subscriber::prelude::*;
 
 /// The stack of every thread the runtime starts, the one that serves
 /// requests included. The API's tests run in CI with the same stack, so a
@@ -28,12 +29,20 @@ fn main() -> Result<(), Error> {
 }
 
 async fn serve() -> Result<(), Error> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .without_time()
-        .with_ansi(false)
+    // Transport and runtime diagnostics can contain the device path,
+    // authorization headers and raw request bodies.
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::from_default_env())
+        .with(tracing_subscriber::filter::filter_fn(|meta| {
+            meta.target().starts_with("chord_account_api") || *meta.level() <= tracing::Level::WARN
+        }))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_ansi(false),
+        )
         .init();
-    let config = Config::from_env()?;
+    let mut config = Config::from_env()?;
     let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
     let relay = match &config.relay.data_endpoint {
         None => Relay::None,
@@ -57,7 +66,7 @@ async fn serve() -> Result<(), Error> {
         },
     };
     // Only the sender's function is given where messages go and as whom.
-    let push = match std::env::var_os("CHORD_PUSH_PROJECT") {
+    let fcm = match std::env::var_os("CHORD_PUSH_PROJECT") {
         None => None,
         Some(_) => {
             let push = PushConfig::from_env()?;
@@ -70,12 +79,20 @@ async fn serve() -> Result<(), Error> {
             Some(Arc::new(Sender::new(&push, tokens, http, Clock::System)))
         }
     };
+    let (apns, pending) = apns::configure(
+        &mut config.notifications.senders,
+        |name| std::env::var(name).ok(),
+        || aws_sdk_secretsmanager::Client::new(&aws),
+        Clock::System,
+    )
+    .await?;
     let app = App {
         db: aws_sdk_dynamodb::Client::new(&aws),
         relay,
         keys,
         queue,
-        push,
+        fcm,
+        apns,
         storage: Storage::S3 {
             client: aws_sdk_s3::Client::new(&aws),
             bucket: config.bucket.clone(),
@@ -83,9 +100,23 @@ async fn serve() -> Result<(), Error> {
         config,
         clock: Clock::System,
     };
-    let app = &app;
+    // Take a consistent sender list for each invocation. No lock is held
+    // while the request runs.
+    let state = tokio::sync::Mutex::new((Arc::new(app), pending));
+    let state = &state;
     lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| async move {
-        Ok::<Value, Error>(handle(app, event.payload).await)
+        let app = {
+            let mut state = state.lock().await;
+            let (app, pending) = &mut *state;
+            let now = app.clock.now();
+            if pending.due(now) {
+                pending
+                    .refresh(&mut Arc::make_mut(app).config.notifications.senders, now)
+                    .await;
+            }
+            Arc::clone(app)
+        };
+        Ok::<Value, Error>(handle(&app, event.payload).await)
     }))
     .await
 }

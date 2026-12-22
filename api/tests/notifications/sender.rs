@@ -13,7 +13,7 @@ const ADDRESS: &str = "phone-registration-token";
 async fn sending() -> Option<(Account, Google)> {
     let mut account = inbox(&[]).await?;
     let google = Google::start_on(account.app.clock.clone());
-    account.app.push = Some(Arc::new(google.sender()));
+    account.app.fcm = Some(Arc::new(google.sender()));
     account
         .push(PHONE, &address(ADDRESS))
         .await

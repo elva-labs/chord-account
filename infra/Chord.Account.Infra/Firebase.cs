@@ -2,7 +2,7 @@ namespace Chord.Account.Infra;
 
 /// <summary>
 /// A stage's Firebase project, which phones of that stage's app register with and its notification sender sends
-/// through. A stage without one has no queue and no sender, and cannot turn notifications on.
+/// through.
 /// </summary>
 /// <param name="Project">The project's id.</param>
 /// <param name="Audience">The workload identity provider that trusts the stage's sender role.</param>
