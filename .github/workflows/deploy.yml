@@ -89,7 +89,8 @@ jobs:
       AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
       GOOGLE_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GOOGLE_WORKLOAD_IDENTITY_PROVIDER }}
       GOOGLE_SERVICE_ACCOUNT: ${{ vars.GOOGLE_SERVICE_ACCOUNT }}
-      NOTIFICATION_ACCOUNTS: ${{ vars.NOTIFICATION_ACCOUNTS }}
+      # An account id must not show in the public log, so a list of ids is a secret.
+      NOTIFICATION_ACCOUNTS: ${{ secrets.NOTIFICATION_ACCOUNTS || vars.NOTIFICATION_ACCOUNTS }}
       ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
     defaults:
       run:
