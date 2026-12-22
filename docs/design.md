@@ -1305,6 +1305,10 @@ The messages are queued before the `OUTBOX` item is deleted, so no message is lo
 
 FCM is asked for high priority because ordinary messages wait while a phone sleeps. Android lowers the priority of an app that is often woken and shows nothing, which is why the host holds events back before it creates them and why an event that ends sends nothing.
 
+For an iPhone the sender uses [Apple’s HTTP/2 interface](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns). Each environment has its own connection pool, topic-specific key and [ES256 provider token](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns). The sender reads the key from Secrets Manager when it needs a token and reuses the token for 50 minutes. It posts to `/3/device/<address>` at `api.sandbox.push.apple.com` for sandbox and `api.push.apple.com` for production. The topic is the app’s bundle id. The push type is `alert`, priority 10 for immediate attention. The expiry is the event’s creation time plus 900 seconds, in seconds since 1970. The collapse id is the event id, so retries of one alert can merge. The body holds only `aps.alert` with “A session needs you” and `id` with the event id in base64url.
+
+[APNs accepts](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns) a message with 200. A 410 with `Unregistered` or `ExpiredToken` ends a registration unless the phone refreshed it after Apple’s invalidation time. The sender waits on a 429 as for FCM and keeps the same provider token. Apple’s wait of 15 minutes after a server error leaves no time for another try. A bad address, request, topic or key ends the attempt without removing the registration. A lost connection follows the same retry rule as for FCM.
+
 What FCM answers decides what happens to the message:
 
 | Answer | The sender |

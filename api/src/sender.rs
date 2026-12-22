@@ -217,9 +217,16 @@ async fn answered(
             tracing::warn!(outcome = "unreadable", step = step.name(), "chord_push");
             later(now + FAILURE_WAIT)
         }
-        // The function's own AWS credentials, which Google trusts, are not
-        // there: every message fails until they are. The line has a name of
-        // its own, which the sender's alarm counts.
+        // A bad signing key needs the operator. A failure to reach the
+        // credential store is retried as an unreachable service.
+        Err(PushError::BadKey) => {
+            tracing::error!(
+                outcome = "credentials",
+                step = "apns_key",
+                "chord_push_credentials"
+            );
+            Outcome::Done
+        }
         Err(PushError::Credentials) => {
             tracing::error!(outcome = "credentials", "chord_push_credentials");
             later(now + FAILURE_WAIT)

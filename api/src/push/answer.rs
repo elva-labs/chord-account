@@ -54,7 +54,7 @@ pub async fn read(
 }
 
 /// The seconds a `Retry-After` asks for, given as a number or as a date.
-fn retry_after(headers: &HeaderMap, now: u64) -> Option<u64> {
+pub(super) fn retry_after(headers: &HeaderMap, now: u64) -> Option<u64> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     value.parse().ok().or_else(|| {
         let at = DateTime::from_str(value, Format::HttpDate).ok()?.secs();

@@ -45,7 +45,7 @@ pub async fn prove(sender: &Sender, event: Value) -> Value {
 
 fn refusal(error: PushError) -> Value {
     match error {
-        PushError::Credentials => json!({ "outcome": "credentials" }),
+        PushError::Credentials | PushError::BadKey => json!({ "outcome": "credentials" }),
         PushError::Unreachable(step) => json!({ "outcome": "unreachable", "step": step.name() }),
         PushError::Unreadable(step) => json!({ "outcome": "unreadable", "step": step.name() }),
         PushError::Unregistered => json!({ "outcome": "unregistered" }),
