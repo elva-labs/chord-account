@@ -258,6 +258,19 @@ async fn answered(
             tracing::warn!(outcome = "invalid_argument", provider, "chord_push");
             Outcome::Done
         }
+        Err(PushError::Refused {
+            step: Step::Apns,
+            status: status @ 500..=599,
+            ..
+        }) => {
+            tracing::error!(
+                outcome = "server_error",
+                provider,
+                status,
+                "chord_push_apns_server_error"
+            );
+            Outcome::Done
+        }
         // A provider refusal can affect every message. The alarm counts it.
         Err(PushError::Refused { step, status, code }) => {
             tracing::error!(

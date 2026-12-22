@@ -233,7 +233,8 @@ internal static partial class Checks
             var refused = main.Named("NotificationsSenderRefused")["Properties"]!;
             Require(
                 Render(refused["LogGroupName"]) == "NotificationsSenderLogs"
-                    && Text(refused["FilterPattern"]) == "?\"chord_push_refused\" ?\"chord_push_credentials\"",
+                    && Text(refused["FilterPattern"]) == "?\"chord_push_refused\" ?\"chord_push_credentials\""
+                        + (settings.Apple.Length == 0 ? "" : " ?\"chord_push_apns_server_error\""),
                 "the sender's log is watched for provider refusals and for credentials it could not show");
         }
 

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use aws_sdk_secretsmanager::Client;
 use chord_account_wire::{APNS_DEVICE_TOKEN, Id, PushEnvironment, PushProvider, PushSender};
@@ -11,11 +12,13 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::Digest;
 use tokio::sync::Mutex;
 
 use super::{CALL_TIMEOUT, PushError, Step, answer};
 use crate::Clock;
 
+const TOKEN_STEP: u64 = 20 * 60;
 const RENEW_AFTER: u64 = 50 * 60;
 
 #[derive(Deserialize)]
@@ -38,7 +41,8 @@ fn sign(secret: &str, now: u64) -> Result<Token, PushError> {
     let mut header = Header::new(Algorithm::ES256);
     header.typ = None;
     header.kid = Some(key.key_id);
-    let claims = json!({"iss": key.team_id, "iat": now});
+    let issued = now - now % TOKEN_STEP;
+    let claims = json!({"iss": key.team_id, "iat": issued});
     let key = EncodingKey::from_ec_pem(key.p8.as_bytes()).map_err(|_| PushError::BadKey)?;
     let jwt = encode(&header, &claims, &key).map_err(|_| PushError::BadKey)?;
     let mut authorization =
@@ -46,7 +50,7 @@ fn sign(secret: &str, now: u64) -> Result<Token, PushError> {
     authorization.set_sensitive(true);
     Ok(Token {
         authorization,
-        issued: now,
+        issued,
     })
 }
 
@@ -155,9 +159,55 @@ pub struct Sender {
     topic: String,
     secret: String,
     secrets: Client,
-    http: reqwest::Client,
     clock: Clock,
-    token: Mutex<Option<Token>>,
+    session: Mutex<Session>,
+}
+
+// Each invocation delivers one message. Keep the token, its connection pool
+// and the limit on forced renewals together across invocations.
+struct Session {
+    http: reqwest::Client,
+    token: Option<Token>,
+    renew_allowed: u64,
+    last_mismatch: Option<([u8; 32], u64)>,
+}
+
+impl Session {
+    async fn post(
+        &self,
+        sender: &Sender,
+        authorization: HeaderValue,
+        address: &str,
+        id: &str,
+        ends: u64,
+        remaining: u64,
+    ) -> reqwest::Result<reqwest::Response> {
+        self.http
+            .post(format!("{}/3/device/{address}", sender.origin))
+            .timeout(CALL_TIMEOUT.min(Duration::from_secs(remaining)))
+            .header(AUTHORIZATION, authorization)
+            .header("content-type", "application/json")
+            .header("apns-topic", &sender.topic)
+            .header("apns-push-type", "alert")
+            .header("apns-priority", "10")
+            .header("apns-expiration", ends)
+            .header("apns-collapse-id", id)
+            .body(
+                json!({"aps":{"alert":"A session needs you","sound":"default"},"id":id})
+                    .to_string(),
+            )
+            .send()
+            .await
+    }
+
+    fn mismatch_alarm(&mut self, address: &str, refreshed: u64, now: u64) -> bool {
+        let fingerprint = sha2::Sha256::digest(address.to_ascii_lowercase()).into();
+        let other = self.last_mismatch.replace((fingerprint, now));
+        now.saturating_sub(refreshed) < 300
+            || other.is_some_and(|(previous, at)| {
+                previous != fingerprint && now.saturating_sub(at) < 900
+            })
+    }
 }
 
 impl std::fmt::Debug for Sender {
@@ -179,33 +229,60 @@ impl Sender {
             PushEnvironment::Production => "https://api.push.apple.com",
             _ => return Err(PushError::BadKey),
         };
-        let http = reqwest::Client::builder()
-            .http2_prior_knowledge()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(CALL_TIMEOUT)
-            .build()
-            .map_err(|_| PushError::Unreachable(Step::Apns))?;
         Ok(Self {
             origin: origin.into(),
             topic,
             secret,
             secrets,
-            http,
             clock,
-            token: Mutex::default(),
+            session: Mutex::new(Session {
+                http: Self::client()?,
+                token: None,
+                renew_allowed: 0,
+                last_mismatch: None,
+            }),
         })
     }
 
-    async fn authorization(&self) -> Result<HeaderValue, PushError> {
-        let mut cached = self.token.lock().await;
+    fn client() -> Result<reqwest::Client, PushError> {
+        reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(CALL_TIMEOUT)
+            .build()
+            .map_err(|_| PushError::Unreachable(Step::Apns))
+    }
+
+    async fn authorization(&self, session: &mut Session) -> Result<HeaderValue, PushError> {
         let now = self.clock.now();
-        if let Some(token) = cached.as_ref()
+        if let Some(token) = &session.token
             && now >= token.issued
             && now - token.issued < RENEW_AFTER
         {
             return Ok(token.authorization.clone());
         }
+        let token = match self.read_token().await {
+            Ok(token) => token,
+            Err(error) => {
+                if error == PushError::BadKey {
+                    session.token = None;
+                    session.renew_allowed = now + TOKEN_STEP;
+                }
+                return Err(error);
+            }
+        };
+        // The current connection may have first used the old token only
+        // moments ago, even though its issue time is much older.
+        if session.token.is_some() {
+            session.http = Self::client()?;
+        }
+        let authorization = token.authorization.clone();
+        session.token = Some(token);
+        Ok(authorization)
+    }
+
+    async fn read_token(&self) -> Result<Token, PushError> {
         let value = self
             .secrets
             .get_secret_value()
@@ -216,13 +293,10 @@ impl Sender {
                 Some(e) if !e.is_internal_service_error() => PushError::BadKey,
                 _ => PushError::Unreachable(Step::ApnsKey),
             })?;
-        let token = sign(
+        sign(
             value.secret_string().ok_or(PushError::BadKey)?,
             self.clock.now(),
-        )?;
-        let authorization = token.authorization.clone();
-        *cached = Some(token);
-        Ok(authorization)
+        )
     }
 
     /// The caller validates the hexadecimal address with the wire contract.
@@ -233,72 +307,112 @@ impl Sender {
         event: Id,
         ends: u64,
     ) -> Result<(), PushError> {
-        let authorization = self.authorization().await?;
-        let now = self.clock.now();
-        if now >= ends {
-            return Err(PushError::Later {
-                step: Step::Apns,
-                at: ends,
-            });
-        }
+        let mut session = self.session.lock().await;
+        let mut reconnected = false;
+        let mut renewed = false;
         let id = event.to_string();
-        let response = self
-            .http
-            .post(format!("{}/3/device/{address}", self.origin))
-            .header(AUTHORIZATION, authorization)
-            .header("content-type", "application/json")
-            .header("apns-topic", &self.topic)
-            .header("apns-push-type", "alert")
-            .header("apns-priority", "10")
-            .header("apns-expiration", ends)
-            .header("apns-collapse-id", &id)
-            .body(json!({"aps":{"alert":"A session needs you"},"id":id}).to_string())
-            .send()
-            .await
-            .map_err(|_| PushError::Unreachable(Step::Apns))?;
-        let status = response.status().as_u16();
-        match status {
-            200 => return Ok(()),
-            429 => {
-                let wait = answer::retry_after(response.headers(), now).unwrap_or(60);
-                return Err(PushError::Later {
-                    step: Step::Apns,
-                    at: now.saturating_add(wait),
-                });
-            }
-            // Apple asks for fifteen minutes before retrying any 5xx.
-            500..=599 => {
+        loop {
+            let now = self.clock.now();
+            if now >= ends {
                 return Err(PushError::Later {
                     step: Step::Apns,
                     at: ends,
                 });
             }
-            _ => {}
-        }
-        // Neither the response body nor arbitrary reason text may reach a log.
-        let body = response.bytes().await.unwrap_or_default();
-        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
-        let reason = body["reason"].as_str();
-        match (status, reason) {
-            (410, Some("Unregistered" | "ExpiredToken")) => {
-                // APNs gives milliseconds. A later registration of the
-                // same address supersedes the invalidation.
-                if body["timestamp"]
-                    .as_u64()
-                    .is_some_and(|at| at / 1000 < refreshed)
-                {
-                    return Err(PushError::InvalidArgument);
+            if session.token.is_none() && now < session.renew_allowed {
+                return Err(PushError::BadKey);
+            }
+            let authorization = self.authorization(&mut session).await?;
+            if renewed {
+                session.renew_allowed = self.clock.now() + TOKEN_STEP;
+            }
+            let remaining = ends.saturating_sub(self.clock.now());
+            if remaining == 0 {
+                return Err(PushError::Later {
+                    step: Step::Apns,
+                    at: ends,
+                });
+            }
+            let result = session
+                .post(self, authorization, address, &id, ends, remaining)
+                .await;
+            let response = match result {
+                Ok(response) => response,
+                Err(error) if error.is_builder() => return Err(PushError::BadKey),
+                Err(_) => {
+                    // A frozen Lambda cannot ping the peer. Abandon the
+                    // entire pool even when this message has no tries left.
+                    session.http = Self::client()?;
+                    if reconnected {
+                        return Err(PushError::Unreachable(Step::Apns));
+                    }
+                    reconnected = true;
+                    continue;
                 }
-                Err(PushError::Unregistered)
+            };
+            let now = self.clock.now();
+            let status = response.status().as_u16();
+            match status {
+                200 => return Ok(()),
+                429 => {
+                    let wait = answer::retry_after(response.headers(), now).unwrap_or(60);
+                    return Err(PushError::Later {
+                        step: Step::Apns,
+                        at: now.saturating_add(wait),
+                    });
+                }
+                _ => {}
             }
-            (400, Some("BadDeviceToken" | "DeviceTokenNotForTopic")) => {
-                Err(PushError::InvalidArgument)
-            }
-            _ => Err(PushError::Refused {
+            let refused = PushError::Refused {
                 step: Step::Apns,
                 status,
                 code: None,
-            }),
+            };
+            // Neither the response body nor arbitrary reason text may reach a log.
+            let Ok(body) = response.bytes().await else {
+                // A refusal already arrived. Discard the failed connection
+                // without replaying a message on an unknown reason.
+                session.http = Self::client()?;
+                return Err(refused);
+            };
+            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let reason = body["reason"].as_str();
+            return match (status, reason) {
+                (403, Some("ExpiredProviderToken" | "InvalidProviderToken")) => {
+                    session.token = None;
+                    session.http = Self::client()?;
+                    if renewed || now < session.renew_allowed {
+                        return Err(PushError::BadKey);
+                    }
+                    renewed = true;
+                    continue;
+                }
+                // Apple asks for fifteen minutes before retrying any 5xx.
+                // Reconnect for the next message without replaying this one.
+                (503, Some("Shutdown")) => {
+                    session.http = Self::client()?;
+                    Err(refused)
+                }
+                (410, Some("Unregistered" | "ExpiredToken")) => {
+                    // APNs gives milliseconds. A later registration of the
+                    // same address supersedes the invalidation.
+                    if body["timestamp"]
+                        .as_u64()
+                        .is_some_and(|at| at / 1000 < refreshed)
+                    {
+                        return Err(PushError::InvalidArgument);
+                    }
+                    Err(PushError::Unregistered)
+                }
+                (400, Some("BadDeviceToken" | "DeviceTokenNotForTopic")) => {
+                    if session.mismatch_alarm(address, refreshed, now) {
+                        Err(refused)
+                    } else {
+                        Err(PushError::InvalidArgument)
+                    }
+                }
+                _ => Err(refused),
+            };
         }
     }
 }

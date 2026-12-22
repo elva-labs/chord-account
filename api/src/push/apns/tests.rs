@@ -3,6 +3,7 @@ use aws_sdk_secretsmanager::config::{Credentials, Region};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use p256::pkcs8::{EncodePrivateKey, LineEnding};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -10,7 +11,9 @@ const NOW: u64 = 1_800_000_000;
 const DEVICE: &str = "0123456789aBcD";
 
 /// A local Secrets Manager that supplies a test-only signing key.
-async fn secrets() -> (Client, VerifyingKey) {
+async fn secrets() -> (Client, VerifyingKey, Arc<AtomicUsize>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
     let key = p256::SecretKey::from_slice(&[7; 32]).unwrap();
     let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
     let secret = json!({"key_id":"TESTKEY","team_id":"TESTTEAM","p8":pem.as_str()});
@@ -32,23 +35,27 @@ async fn secrets() -> (Client, VerifyingKey) {
                 }
             }
             let metadata;
+            let mut status = "200 OK";
             let body = if request
                 .windows(b"DescribeSecret".len())
                 .any(|w| w == b"DescribeSecret")
             {
-                metadata = if request.ends_with(br#""empty"}"#)
-                    || (request.ends_with(br#""recover"}"#) && std::mem::take(&mut recovering))
+                metadata = if request.ends_with(br#""recover"}"#) && std::mem::take(&mut recovering)
                 {
+                    status = "400 Bad Request";
+                    json!({"__type":"ResourceNotFoundException"}).to_string()
+                } else if request.ends_with(br#""empty"}"#) {
                     "{}".to_owned()
                 } else {
                     json!({"VersionIdsToStages":{"version":["AWSCURRENT"]}}).to_string()
                 };
                 &metadata
             } else {
+                count.fetch_add(1, Ordering::SeqCst);
                 &body
             };
             let answer = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(answer.as_bytes()).await.unwrap();
@@ -57,6 +64,7 @@ async fn secrets() -> (Client, VerifyingKey) {
     (
         Client::from_conf(config),
         VerifyingKey::from(key.public_key()),
+        reads,
     )
 }
 
@@ -73,8 +81,8 @@ fn check_token(header: &HeaderValue, key: &VerifyingKey, issued: u64) {
 }
 
 #[tokio::test]
-async fn the_token_is_shared_for_fifty_minutes() {
-    let (client, key) = secrets().await;
+async fn the_issue_time_is_shared_and_the_token_renews_at_age_fifty_minutes() {
+    let (client, key, _) = secrets().await;
     let clock = Clock::fixed(NOW);
     let sender = Sender::new(
         PushEnvironment::Production,
@@ -85,13 +93,21 @@ async fn the_token_is_shared_for_fifty_minutes() {
     )
     .unwrap();
     assert_eq!(sender.origin, "https://api.push.apple.com");
-    let first = sender.authorization().await.unwrap();
+    let mut session = sender.session.lock().await;
+    let first = sender.authorization(&mut session).await.unwrap();
     assert!(first.is_sensitive());
     check_token(&first, &key, NOW);
-    clock.advance(2999);
-    assert!(first == sender.authorization().await.unwrap());
+    clock.advance(1199);
+    let sibling = sender.read_token().await.unwrap();
+    check_token(&sibling.authorization, &key, NOW);
+    clock.advance(1800);
+    assert!(first == sender.authorization(&mut session).await.unwrap());
     clock.advance(1);
-    check_token(&sender.authorization().await.unwrap(), &key, NOW + 3000);
+    check_token(
+        &sender.authorization(&mut session).await.unwrap(),
+        &key,
+        NOW + 2400,
+    );
     assert_eq!(format!("{sender:?}"), "apns::Sender(..)");
     for bad in [
         "",
@@ -104,7 +120,7 @@ async fn the_token_is_shared_for_fifty_minutes() {
 
 #[tokio::test]
 async fn http2_alert_and_answers() {
-    let (client, key) = secrets().await;
+    let (client, key, _) = secrets().await;
     let mut sender = Sender::new(
         PushEnvironment::Sandbox,
         "example.app".into(),
@@ -131,15 +147,10 @@ async fn http2_alert_and_answers() {
     };
     let cases = [
         (200, "", Ok(())),
-        (400, "BadDeviceToken", Err(PushError::InvalidArgument)),
-        (
-            400,
-            "DeviceTokenNotForTopic",
-            Err(PushError::InvalidArgument),
-        ),
+        (400, "BadDeviceToken", refused(400)),
+        (400, "DeviceTokenNotForTopic", refused(400)),
         (400, "BadTopic", refused(400)),
-        (403, "InvalidProviderToken", refused(403)),
-        (403, "ExpiredProviderToken", refused(403)),
+        (403, "Forbidden", refused(403)),
         (403, DEVICE, refused(403)),
         (410, "ExpiredToken", Err(PushError::Unregistered)),
         (410, "Unregistered", Err(PushError::Unregistered)),
@@ -147,8 +158,8 @@ async fn http2_alert_and_answers() {
         (413, "PayloadTooLarge", refused(413)),
         (429, "TooManyRequests", later(120)),
         (429, "TooManyProviderTokenUpdates", later(60)),
-        (500, "InternalServerError", later(900)),
-        (503, "Shutdown", later(900)),
+        (500, "InternalServerError", refused(500)),
+        (503, "ServiceUnavailable", refused(503)),
         (307, "redirect", refused(307)),
     ];
     let replies = cases.clone();
@@ -189,7 +200,7 @@ async fn http2_alert_and_answers() {
                 }
                 assert_eq!(
                     body,
-                    br#"{"aps":{"alert":"A session needs you"},"id":"AQEBAQEBAQEBAQEBAQEBAQ"}"#
+                    br#"{"aps":{"alert":"A session needs you","sound":"default"},"id":"AQEBAQEBAQEBAQEBAQEBAQ"}"#
                 );
                 let mut response = http::Response::builder().status(status);
                 if reason == "TooManyRequests" {
@@ -223,7 +234,7 @@ async fn http2_alert_and_answers() {
 
 #[tokio::test]
 async fn the_api_only_offers_environments_with_a_current_secret() {
-    let (client, _) = secrets().await;
+    let (client, _, _) = secrets().await;
     for mask in 0..8 {
         let mut offered = Vec::new();
         if mask & 1 != 0 {
@@ -260,8 +271,8 @@ async fn the_api_only_offers_environments_with_a_current_secret() {
 }
 
 #[tokio::test]
-async fn missing_metadata_recovers_once_after_a_minute() {
-    let (client, _) = secrets().await;
+async fn failed_metadata_check_recovers_once_after_a_minute() {
+    let (client, _, _) = secrets().await;
     let mut offered = Vec::new();
     let (_, mut pending) = configure(
         &mut offered,
@@ -287,3 +298,174 @@ async fn missing_metadata_recovers_once_after_a_minute() {
     );
     assert!(!pending.due(NOW + 3600));
 }
+
+struct Attempt {
+    connection: usize,
+    expiry: u64,
+    topic: String,
+}
+
+type Attempts = tokio::sync::mpsc::UnboundedReceiver<Attempt>;
+
+/// Each reply consumes one request, including requests on reused connections.
+/// A zero status holds the stream open without replying.
+async fn apple(replies: Vec<(u16, &'static str)>) -> (String, Attempts) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let max_connections = replies.len();
+    let replies = Arc::new(Mutex::new(replies.into_iter()));
+    tokio::spawn(async move {
+        for connection in 1..=max_connections {
+            let (socket, _) = listener.accept().await.unwrap();
+            let tx = tx.clone();
+            let replies = replies.clone();
+            tokio::spawn(async move {
+                let mut h2 = h2::server::handshake(socket).await.unwrap();
+                let mut stalled = Vec::new();
+                while let Some(Ok((request, mut respond))) = h2.accept().await {
+                    let headers = request.headers();
+                    tx.send(Attempt {
+                        connection,
+                        expiry: headers["apns-expiration"]
+                            .to_str()
+                            .unwrap()
+                            .parse()
+                            .unwrap(),
+                        topic: headers["apns-topic"].to_str().unwrap().to_owned(),
+                    })
+                    .unwrap();
+                    let (status, reason) = replies.lock().await.next().unwrap();
+                    if reason == "disconnect" {
+                        return;
+                    }
+                    if status == 0 {
+                        stalled.push(respond);
+                        continue;
+                    }
+                    let response = http::Response::builder().status(status).body(()).unwrap();
+                    let mut stream = respond.send_response(response, false).unwrap();
+                    let body = json!({"reason":reason, "timestamp":(NOW-1)*1000});
+                    stream.send_data(body.to_string().into(), true).unwrap();
+                }
+            });
+        }
+    });
+    (origin, rx)
+}
+
+async fn scripted(replies: Vec<(u16, &'static str)>) -> (Sender, Attempts, Arc<AtomicUsize>) {
+    let (client, _, reads) = secrets().await;
+    let mut sender = Sender::new(
+        PushEnvironment::Production,
+        "example.app".into(),
+        "secret".into(),
+        client,
+        Clock::fixed(NOW),
+    )
+    .unwrap();
+    let (origin, attempts) = apple(replies).await;
+    sender.origin = origin;
+    (sender, attempts, reads)
+}
+
+#[tokio::test]
+async fn rejected_tokens_force_one_key_read_on_a_new_connection_then_back_off() {
+    for reason in ["ExpiredProviderToken", "InvalidProviderToken"] {
+        let (sender, mut attempts, reads) = scripted(vec![
+            (200, ""),
+            (403, reason),
+            (200, ""),
+            (403, reason),
+            (200, ""),
+        ])
+        .await;
+        let send = || sender.send(DEVICE, NOW, Id::from([1; 16]), sender.clock.now() + 900);
+        send().await.unwrap();
+        send().await.unwrap();
+        assert_eq!(attempts.try_recv().unwrap().connection, 1);
+        assert_eq!(attempts.try_recv().unwrap().connection, 1);
+        assert_eq!(attempts.try_recv().unwrap().connection, 2);
+        assert_eq!(send().await, Err(PushError::BadKey));
+        assert_eq!(send().await, Err(PushError::BadKey));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        sender.clock.advance(1200);
+        send().await.unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+    }
+}
+
+#[tokio::test]
+async fn shutdown_replaces_the_pool_without_replaying_the_payload() {
+    let (sender, mut attempts, _) = scripted(vec![(503, "Shutdown"), (200, "")]).await;
+    assert!(matches!(
+        sender.send(DEVICE, NOW, Id::from([1; 16]), NOW + 900).await,
+        Err(PushError::Refused { status: 503, .. })
+    ));
+    assert_eq!(attempts.try_recv().unwrap().connection, 1);
+    assert!(attempts.try_recv().is_err());
+    sender
+        .send(DEVICE, NOW, Id::from([2; 16]), NOW + 900)
+        .await
+        .unwrap();
+    assert_eq!(attempts.try_recv().unwrap().connection, 2);
+}
+
+#[tokio::test]
+async fn stalled_http2_pool_is_discarded_once_per_message() {
+    let (sender, mut attempts, reads) =
+        scripted(vec![(200, ""), (0, ""), (0, ""), (200, "")]).await;
+    let send = || sender.send(DEVICE, NOW, Id::from([1; 16]), NOW + 1);
+    send().await.unwrap();
+    assert_eq!(send().await, Err(PushError::Unreachable(Step::Apns)));
+    send().await.unwrap();
+    for connection in [1, 1, 2, 3] {
+        assert_eq!(attempts.try_recv().unwrap().connection, connection);
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_single_stale_address_does_not_keep_raising_the_alarm() {
+    let (sender, _, _) = scripted(vec![]).await;
+    let mut session = sender.session.lock().await;
+    assert!(session.mismatch_alarm(DEVICE, NOW, NOW));
+    assert!(!session.mismatch_alarm(&DEVICE.to_uppercase(), NOW, NOW + 300));
+    assert!(session.mismatch_alarm("aa", NOW, NOW + 301));
+    assert!(!session.mismatch_alarm("bb", NOW, NOW + 1201));
+}
+
+#[tokio::test]
+async fn a_timeout_at_expiry_does_not_replay_the_alert() {
+    let (sender, mut attempts, _) = scripted(vec![(0, ""), (200, "")]).await;
+    let (result, _) = tokio::join!(
+        sender.send(DEVICE, NOW, Id::from([1; 16]), NOW + 1),
+        async {
+            attempts.recv().await.unwrap();
+            sender.clock.advance(1);
+        }
+    );
+    assert_eq!(
+        result,
+        Err(PushError::Later {
+            step: Step::Apns,
+            at: NOW + 1
+        })
+    );
+    assert!(attempts.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_disconnect_retries_once_on_a_new_connection() {
+    let (sender, mut attempts, reads) = scripted(vec![(0, "disconnect"), (200, "")]).await;
+    sender
+        .send(DEVICE, NOW, Id::from([1; 16]), NOW + 900)
+        .await
+        .unwrap();
+    for connection in [1, 2] {
+        assert_eq!(attempts.try_recv().unwrap().connection, connection);
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+mod delivery;

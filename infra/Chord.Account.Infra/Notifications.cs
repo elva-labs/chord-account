@@ -197,7 +197,9 @@ internal sealed class Notifications : Construct
         var refused = new MetricFilter(this, "SenderRefused", new MetricFilterProps
         {
             LogGroup = Sender.Logs,
-            FilterPattern = FilterPattern.AnyTerm("chord_push_refused", "chord_push_credentials"),
+            FilterPattern = settings.Apple.Length == 0
+                ? FilterPattern.AnyTerm("chord_push_refused", "chord_push_credentials")
+                : FilterPattern.AnyTerm("chord_push_refused", "chord_push_credentials", "chord_push_apns_server_error"),
             MetricNamespace = settings.Staged("chord-account"),
             MetricName = "SenderRefused",
             MetricValue = "1",
@@ -209,7 +211,7 @@ internal sealed class Notifications : Construct
                     + "credentials to show it. The trust between the AWS account and the Firebase project, or the "
                     + "project's settings, is likely broken, and every message is dropped until it is mended."
                 : "Chord account: check the sender log for the failed provider and step. "
-                    + "For APNs check the key, environment and topic."
+                    + "For APNs check Apple service status, the key, environment and topic."
                     + (settings.Firebase is null ? "" : " For Firebase check the Google trust and project."),
             Metric = refused.Metric(new MetricOptions { Statistic = "Sum", Period = Duration.Minutes(5) }),
             Threshold = 0,

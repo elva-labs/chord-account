@@ -412,7 +412,9 @@ It runs as `chord-account-push-sender` in production and `chord-account-push-sen
 | `sqs:ReceiveMessage`, `DeleteMessage`, `ChangeMessageVisibility`, `GetQueueAttributes`, `GetQueueUrl` | The queue. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group, and the push proof's where it is on. |
 
-An alarm notifies `NotificationAlarms` when it fails or times out in two minutes of three. A permanent provider refusal can leave the dead-letter queue empty. A metric filter on its log counts the lines `chord_push_refused` and `chord_push_credentials`, and another alarm notifies `NotificationAlarms` when five minutes have any.
+An alarm notifies `NotificationAlarms` when it fails or times out in two minutes of three. A permanent provider refusal can leave the dead-letter queue empty. The sender alarm notifies `NotificationAlarms` on any `chord_push_refused` or `chord_push_credentials` line in five minutes. On stages with APNs it also counts `chord_push_apns_server_error` for every 5xx. Check Apple’s service status for those errors. [Apple requires a 15-minute wait](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns) before sending that payload again, which leaves no time for another attempt.
+
+For APNs `BadDeviceToken` and `DeviceTokenNotForTopic`, check the bundle id and the signed app’s environment against the stage settings. The sender logs `chord_push_refused` when the phone refreshed its registration less than five minutes ago or when the same instance saw either error for a different address in that environment less than 15 minutes ago. Each instance keeps only the last address fingerprint and time in memory per environment. Errors split across instances can go uncounted. Other occurrences log `invalid_argument` without raising the alarm. Neither answer removes the registration or retries the message.
 
 ### The stop switch
 
