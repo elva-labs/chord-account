@@ -96,7 +96,9 @@ pub async fn reveal(ctx: &Context<'_>, id: Id) -> Result<Response> {
 /// Takes the desktop's answer with the device to create, which is checked
 /// as a registration is. Nothing is created until the phone finishes.
 pub async fn answer(ctx: &Context<'_>, id: Id) -> Result<Response> {
-    let request: AnswerPhonePairing = ctx.request.json()?;
+    let mut request: AnswerPhonePairing = ctx.request.json()?;
+    // A phone collects no messages, whatever is said of it.
+    request.device.collects_messages = false;
     let device = &request.device;
     check_size(
         "The sealed answer",

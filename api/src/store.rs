@@ -488,6 +488,8 @@ pub struct StoredDevice {
     pub sealed: Option<SealedAccountKey>,
     /// For a phone, the desktop that added it.
     pub added_by: Option<Id>,
+    /// Whether the computer collects messages. Never set of a phone.
+    pub collects_messages: bool,
 }
 
 impl StoredDevice {
@@ -506,6 +508,7 @@ impl StoredDevice {
             last_seen: now,
             sealed: None,
             added_by: None,
+            collects_messages: registration.collects_messages && !is_phone(registration.platform),
         }
     }
 
@@ -533,6 +536,7 @@ impl StoredDevice {
             last_seen: item.num("last_seen")?,
             sealed,
             added_by: item.opt_fixed("added_by")?,
+            collects_messages: item.flag("collects_messages")?,
         })
     }
 
@@ -552,6 +556,9 @@ impl StoredDevice {
         }
         if let Some(added_by) = &self.added_by {
             item.insert("added_by".into(), b(added_by.as_bytes().to_vec()));
+        }
+        if self.collects_messages {
+            item.insert("collects_messages".into(), AttributeValue::Bool(true));
         }
         item
     }
@@ -578,6 +585,7 @@ impl StoredDevice {
             last_seen: self.last_seen,
             current,
             added_by: self.added_by,
+            collects_messages: self.collects_messages,
         }
     }
 }
@@ -1259,6 +1267,7 @@ fn registration_from(account: Id, map: &Item) -> Result<RegisterDevice> {
         platform: platform_from(map.str("platform")?),
         chord_version: map.str("chord_version")?.to_owned(),
         label: Bytes(map.bytes("label")?),
+        collects_messages: false,
     })
 }
 
@@ -2070,6 +2079,7 @@ mod tests {
                     platform: Platform::Ios,
                     chord_version: "1.0.0".into(),
                     label: Bytes(vec![20]),
+                    collects_messages: false,
                 },
             },
             epoch: 2,
@@ -2117,6 +2127,7 @@ mod tests {
                 ciphertext: Fixed::from([8; 32]),
             }),
             added_by: Some(Id::from([5; 16])),
+            collects_messages: true,
         };
         let item = device.to_item(&Id::from([1; 16]));
         assert_eq!(item.str("platform").unwrap(), "linux");

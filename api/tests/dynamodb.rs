@@ -374,6 +374,7 @@ impl Account {
             platform: Platform::Macos,
             chord_version: VERSION.into(),
             label: Bytes::from(b"a sealed label".to_vec()),
+            collects_messages: false,
         }
     }
 
@@ -2574,6 +2575,7 @@ async fn a_device_and_its_sizes() {
     let update = UpdateDevice {
         chord_version: Some("1.5.0".into()),
         label: Some(Bytes::from(b"another label".to_vec())),
+        collects_messages: None,
     };
     let updated: chord_account_wire::Device = account
         .send(a, "PATCH", "/v1/devices/me", update)
@@ -2585,6 +2587,7 @@ async fn a_device_and_its_sizes() {
     let large = UpdateDevice {
         chord_version: None,
         label: Some(Bytes::from(vec![1; 1025])),
+        collects_messages: None,
     };
     account
         .send(a, "PATCH", "/v1/devices/me", large)
@@ -2636,6 +2639,7 @@ fn named(label: &[u8]) -> UpdateDevice {
     UpdateDevice {
         chord_version: None,
         label: Some(Bytes::from(label.to_vec())),
+        collects_messages: None,
     }
 }
 
@@ -2746,6 +2750,7 @@ async fn a_device_renames_itself() {
     let report = UpdateDevice {
         chord_version: Some("1.5.0".into()),
         label: None,
+        collects_messages: None,
     };
     let updated: chord_account_wire::Device = account
         .send(a, "PATCH", "/v1/devices/me", report.clone())
@@ -2788,6 +2793,110 @@ async fn a_device_renames_itself() {
         .send(a, "PATCH", &format!("/v1/devices/{a}"), report)
         .await
         .ok::<chord_account_wire::Device>(200);
+}
+
+#[tokio::test]
+async fn a_computer_that_collects_messages() {
+    let Some(account) = account(&[("CHORD_LIMIT_LABELS_PER_HOUR", "4")]).await else {
+        return;
+    };
+    let (a, b, phone) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.pair_phone(a, device(100), phone).await;
+    let registration = RegisterDevice {
+        collects_messages: true,
+        ..account.registration(b)
+    };
+    let registered: chord_account_wire::Device = account
+        .send(b, "POST", "/v1/devices", registration)
+        .await
+        .ok(201);
+    assert!(registered.collects_messages);
+    let marked = async || {
+        let list: DeviceList = account.get(phone, "/v1/devices").await.ok(200);
+        let marked = list.devices.iter().filter(|one| one.collects_messages);
+        marked.map(|one| one.id).collect::<Vec<_>>()
+    };
+    assert_eq!(marked().await, [b]);
+
+    let report = |chord_version: Option<&str>, collects_messages| UpdateDevice {
+        chord_version: chord_version.map(str::to_owned),
+        label: None,
+        collects_messages,
+    };
+    let send = async |device: Id, update| -> chord_account_wire::Device {
+        account
+            .send(device, "PATCH", "/v1/devices/me", update)
+            .await
+            .ok(200)
+    };
+    // The same said again changes nothing, whichever version says it.
+    let position = account.position().await;
+    let same = send(b, report(Some("1.5.0"), Some(true))).await;
+    assert!(same.collects_messages);
+    assert_eq!(same.chord_version, "1.5.0");
+    send(b, report(None, Some(true))).await;
+    assert_eq!(account.position().await, position);
+    assert_eq!(account.counted("labels").await, 0);
+
+    // A Chord that says nothing of messages does not collect them, and the
+    // phone hears of it in the feed. The devices version stays, since no
+    // name or key has changed.
+    let since = account.position().await.1;
+    assert!(!send(b, report(Some("1.4.0"), None)).await.collects_messages);
+    assert_eq!(marked().await, []);
+    let path = format!("/v1/changes?since={since}");
+    let changes: Changes = account.get(phone, &path).await.ok(200);
+    assert!(
+        matches!(
+            &changes.changes[..],
+            [Change::Device { device_id, removed: false, .. }] if *device_id == b
+        ),
+        "{changes:?}"
+    );
+    assert_eq!(account.position().await.0, position.0);
+    let back = send(b, report(Some("1.5.0"), Some(true))).await;
+    assert!(back.collects_messages);
+    assert_eq!(back.chord_version, "1.5.0");
+    assert_eq!(marked().await, [b]);
+
+    // A label alone leaves the mark, and so does one with it.
+    account.rename(a, b, b"a name").await.ok::<Value>(200);
+    assert_eq!(marked().await, [b]);
+    // Only the computer itself says it.
+    let path = format!("/v1/devices/{b}");
+    let both = UpdateDevice {
+        collects_messages: Some(false),
+        ..named(b"another")
+    };
+    for update in [report(None, Some(false)), both] {
+        account
+            .send(a, "PATCH", &path, update)
+            .await
+            .error(400, ErrorCode::BadRequest);
+    }
+    // A phone collects nothing, whatever it says.
+    assert!(
+        !send(phone, report(None, Some(true)))
+            .await
+            .collects_messages
+    );
+    assert_eq!(marked().await, [b]);
+
+    // Each change counts with the labels, so that no device moves the feed
+    // without end. A version alone is still taken.
+    assert_eq!(account.counted("labels").await, 3);
+    send(b, report(None, Some(false))).await;
+    account
+        .send(b, "PATCH", "/v1/devices/me", report(None, Some(true)))
+        .await
+        .error(429, ErrorCode::RateLimited);
+    send(b, report(Some("1.6.0"), None)).await;
+    // Registering again without it, a computer no longer collects.
+    account.app.clock.advance(3600);
+    send(b, report(None, Some(true))).await;
+    account.register(b).await;
+    assert_eq!(marked().await, []);
 }
 
 #[tokio::test]
@@ -2923,6 +3032,7 @@ async fn labels_are_counted_by_the_hour() {
     let report = UpdateDevice {
         chord_version: Some("1.5.0".into()),
         label: None,
+        collects_messages: None,
     };
     account
         .send(a, "PATCH", "/v1/devices/me", report)
@@ -6548,6 +6658,7 @@ async fn the_times_a_device_ticket_takes() {
     let rename = UpdateDevice {
         chord_version: None,
         label: Some(Bytes::from(b"renamed".to_vec())),
+        collects_messages: None,
     };
     account
         .send(phone, "PATCH", "/v1/devices/me", rename)
