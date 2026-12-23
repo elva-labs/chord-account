@@ -1,0 +1,580 @@
+//! The messages table's items as the design gives them, and whether the
+//! service takes messages for an account.
+//!
+//! A message is a `MESSAGE` item that says where it stands and, while the
+//! computer has something to collect, a `MAIL` item with what that is. The
+//! two change in one transaction. No account, device or message id is
+//! logged or put in an error.
+
+use aws_sdk_dynamodb::types::{Delete, TransactWriteItem};
+use chord_account_wire::{
+    Bytes, HybridSignature, Id, MESSAGE_SECONDS, Message, MessageState, MessagesCapability,
+    MessagesState, Sha256,
+};
+
+use crate::App;
+use crate::error::{ApiError, Result};
+use crate::feed;
+use crate::notifications::{Count, DUE};
+use crate::store::{self, Attrs, DAY, Expr, Item, malformed};
+
+pub const MESSAGE_PREFIX: &str = "MESSAGE#";
+const COUNT: &str = "COUNT";
+/// DynamoDB's own expiry of an item comes this long after its end.
+const TTL_AFTER_END: u64 = 3600;
+/// The seconds after which a phone tries again while the mailbox is full.
+const FULL_RETRY: u64 = 300;
+
+pub fn message_key(account: &Id, message: &Id) -> Item {
+    store::key(store::pk(account), format!("{MESSAGE_PREFIX}{message}"))
+}
+
+pub fn count_key(account: &Id) -> Item {
+    store::key(store::pk(account), COUNT)
+}
+
+/// The start of the sort key of everything `computer` has to collect.
+pub fn mail_prefix(computer: &Id) -> String {
+    format!("MAIL#{computer}#")
+}
+
+/// The messages table, or `404 not_found` from a service without one.
+pub fn table(app: &App) -> Result<&str> {
+    app.config
+        .messages
+        .table
+        .as_deref()
+        .ok_or_else(not_available)
+}
+
+/// The answer while the mailbox is not on for the account, the same as from
+/// a service without one.
+pub fn not_available() -> ApiError {
+    ApiError::not_found("This service has no mailbox for the account.")
+}
+
+/// Whether the service takes new messages for the account.
+pub fn is_on(app: &App, account: &Id) -> bool {
+    let settings = &app.config.messages;
+    settings.table.is_some() && settings.accounts.includes(account)
+}
+
+/// What `GET /v1/account` says of messages: nothing, from a service without
+/// a mailbox.
+pub fn capability(app: &App, account: &Id) -> Option<MessagesCapability> {
+    app.config.messages.table.as_ref()?;
+    let state = if is_on(app, account) {
+        MessagesState::On
+    } else {
+        MessagesState::Off
+    };
+    Some(MessagesCapability { state })
+}
+
+fn state_name(state: MessageState) -> Result<&'static str> {
+    Ok(match state {
+        MessageState::Waiting => "waiting",
+        MessageState::Taken => "taken",
+        MessageState::TakenBack => "taken_back",
+        MessageState::Refused => "refused",
+        MessageState::Expired => "expired",
+        MessageState::Arriving | MessageState::Unknown => return Err(malformed("state")),
+    })
+}
+
+/// A `MESSAGE` item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMessage {
+    pub id: Id,
+    pub from: Id,
+    pub to: Id,
+    pub state: MessageState,
+    pub written: u64,
+    pub created: u64,
+    /// When a waiting message runs out, and when an ended one is forgotten.
+    pub expires: u64,
+    /// The account's generation when it was created.
+    pub generation: u64,
+    /// The SHA-256 of the deposit's signed bytes, absent for a message that
+    /// ended before it was deposited.
+    pub digest: Option<Sha256>,
+    /// The bytes of its envelope, which count towards the mailbox while it
+    /// waits.
+    pub size: u64,
+    /// The sealed reason of a refused message.
+    pub reason: Option<Bytes>,
+    /// Whether it was asked back after it was taken.
+    pub take_back: bool,
+}
+
+impl StoredMessage {
+    pub fn from_item(item: &Item) -> Result<Self> {
+        Ok(Self {
+            id: store::sk_rest(item, MESSAGE_PREFIX)?
+                .parse()
+                .map_err(|_| malformed("sk"))?,
+            from: item.id("from")?,
+            to: item.id("to")?,
+            state: match item.str("state")? {
+                "waiting" => MessageState::Waiting,
+                "taken" => MessageState::Taken,
+                "taken_back" => MessageState::TakenBack,
+                "refused" => MessageState::Refused,
+                "expired" => MessageState::Expired,
+                _ => return Err(malformed("state")),
+            },
+            written: item.num("written")?,
+            created: item.num("created")?,
+            expires: item.num("expires")?,
+            generation: item.num("gen")?,
+            digest: item.opt_fixed("digest")?,
+            size: item.num("size")?,
+            reason: item.opt_bytes("reason")?.map(Bytes),
+            take_back: item.flag("take_back")?,
+        })
+    }
+
+    /// The item, which the inbox worker visits at its end and, while the
+    /// message waits, every day until then. DynamoDB's own expiry follows
+    /// the end alone, so a worker that stands still loses no message.
+    fn to_item(&self, account: &Id, now: u64) -> Result<Item> {
+        let mut item = message_key(account, &self.id);
+        item.insert("from".into(), store::s(self.from.to_string()));
+        item.insert("to".into(), store::s(self.to.to_string()));
+        item.insert("state".into(), store::s(state_name(self.state)?));
+        item.insert("written".into(), store::n(self.written));
+        item.insert("created".into(), store::n(self.created));
+        item.insert("expires".into(), store::n(self.expires));
+        item.insert("gen".into(), store::n(self.generation));
+        item.insert("size".into(), store::n(self.size));
+        if let Some(digest) = &self.digest {
+            item.insert("digest".into(), store::b(digest.as_bytes().to_vec()));
+        }
+        if let Some(reason) = &self.reason {
+            item.insert("reason".into(), store::b(reason.0.clone()));
+        }
+        if self.take_back {
+            item.insert(
+                "take_back".into(),
+                aws_sdk_dynamodb::types::AttributeValue::Bool(true),
+            );
+        }
+        let (due, end) = if self.state == MessageState::Waiting {
+            (
+                self.expires.min(now + DAY),
+                self.expires.saturating_add(MESSAGE_SECONDS),
+            )
+        } else {
+            (self.expires, self.expires)
+        };
+        item.insert("due_pk".into(), store::s(DUE));
+        item.insert("due".into(), store::n(due));
+        item.insert("ttl".into(), store::n(end.saturating_add(TTL_AFTER_END)));
+        Ok(item)
+    }
+
+    /// The message without its envelope.
+    pub fn to_wire(&self) -> Message {
+        Message {
+            id: self.id,
+            from: self.from,
+            to: self.to,
+            state: self.state,
+            written: self.written,
+            created: self.created,
+            expires: self.expires,
+            take_back: self.take_back,
+            sealed: None,
+            signature: None,
+            parts: Vec::new(),
+            reason: self.reason.clone(),
+        }
+    }
+
+    /// The message as it is at `now`: one still waiting when its time ran
+    /// out has expired, whether or not the worker has been to it.
+    pub fn at(mut self, now: u64) -> Self {
+        if self.state == MessageState::Waiting && now >= self.expires {
+            let ran_out = self.expires;
+            self.end(MessageState::Expired, ran_out);
+        }
+        self
+    }
+
+    /// Ends the message at `now`. It is kept at least until a copy of its
+    /// deposit is too old to be taken.
+    pub fn end(&mut self, state: MessageState, now: u64) {
+        self.state = state;
+        self.expires = now.max(self.written).saturating_add(MESSAGE_SECONDS);
+    }
+
+    /// The put of a new message, on the condition that no item has its id.
+    pub fn put(&self, table: &str, account: &Id, now: u64) -> Result<TransactWriteItem> {
+        let mut expr = Expr::default();
+        let condition = format!("attribute_not_exists({})", expr.name("pk"));
+        feed::put_in(table, self.to_item(account, now)?, Some(condition), expr)
+    }
+
+    /// The put of this message in the place of `read`, on the condition that
+    /// the item is still in the state it was read in.
+    pub fn replace(
+        &self,
+        table: &str,
+        account: &Id,
+        read: &Self,
+        now: u64,
+    ) -> Result<TransactWriteItem> {
+        let mut expr = Expr::default();
+        let condition = read.is_same(&mut expr)?;
+        feed::put_in(table, self.to_item(account, now)?, Some(condition), expr)
+    }
+
+    /// The delete of the message, on the same condition.
+    pub fn delete(&self, table: &str, account: &Id) -> Result<TransactWriteItem> {
+        let mut expr = Expr::default();
+        let condition = self.is_same(&mut expr)?;
+        let delete = Delete::builder()
+            .table_name(table)
+            .set_key(Some(message_key(account, &self.id)))
+            .condition_expression(condition)
+            .set_expression_attribute_names(expr.names())
+            .set_expression_attribute_values(expr.values())
+            .build()?;
+        Ok(TransactWriteItem::builder().delete(delete).build())
+    }
+
+    fn is_same(&self, expr: &mut Expr) -> Result<String> {
+        let state = expr.name("state");
+        let created = expr.name("created");
+        let state_value = expr.value(store::s(state_name(self.state)?));
+        let created_value = expr.value(store::n(self.created));
+        Ok(format!(
+            "{state} = {state_value} AND {created} = {created_value}"
+        ))
+    }
+
+    pub fn mail_key(&self, account: &Id) -> Item {
+        store::key(
+            store::pk(account),
+            format!("{}{}", mail_prefix(&self.to), self.id),
+        )
+    }
+
+    /// The put of what the computer collects: the envelope of a waiting
+    /// message with its signature, or without one, that a message it took
+    /// was asked back.
+    pub fn put_mail(
+        &self,
+        table: &str,
+        account: &Id,
+        sealed: Option<(&Bytes, &HybridSignature)>,
+    ) -> Result<TransactWriteItem> {
+        let mut item = self.mail_key(account);
+        item.insert("from".into(), store::s(self.from.to_string()));
+        item.insert("written".into(), store::n(self.written));
+        item.insert("created".into(), store::n(self.created));
+        item.insert("expires".into(), store::n(self.expires));
+        item.insert("gen".into(), store::n(self.generation));
+        item.insert(
+            "ttl".into(),
+            store::n(self.expires.saturating_add(TTL_AFTER_END)),
+        );
+        if let Some((sealed, signature)) = sealed {
+            item.insert("sealed".into(), store::b(sealed.0.clone()));
+            item.extend(store::signature_attrs("signature", signature));
+        }
+        feed::put_in(table, item, None, Expr::default())
+    }
+
+    pub fn delete_mail(&self, table: &str, account: &Id) -> Result<TransactWriteItem> {
+        let delete = Delete::builder()
+            .table_name(table)
+            .set_key(Some(self.mail_key(account)))
+            .build()?;
+        Ok(TransactWriteItem::builder().delete(delete).build())
+    }
+}
+
+/// A `MAIL` item of `computer`'s as the computer reads it, with the
+/// generation it is of.
+pub fn mail_from_item(item: &Item, computer: &Id) -> Result<(Message, u64)> {
+    let sealed = item.opt_bytes("sealed")?.map(Bytes);
+    let waits = sealed.is_some();
+    let message = Message {
+        id: store::sk_rest(item, &mail_prefix(computer))?
+            .parse()
+            .map_err(|_| malformed("sk"))?,
+        from: item.id("from")?,
+        to: *computer,
+        state: if waits {
+            MessageState::Waiting
+        } else {
+            MessageState::Taken
+        },
+        written: item.num("written")?,
+        created: item.num("created")?,
+        expires: item.num("expires")?,
+        take_back: !waits,
+        signature: waits.then(|| item.signature("signature")).transpose()?,
+        sealed,
+        parts: Vec::new(),
+        reason: None,
+    };
+    Ok((message, item.num("gen")?))
+}
+
+/// The most an account's mailbox holds, and how fast it fills.
+#[derive(Debug, Clone, Copy)]
+pub struct Room {
+    pub per_minute: u64,
+    pub per_day: u64,
+    pub waiting: u64,
+    pub bytes: u64,
+}
+
+impl Room {
+    pub fn of(app: &App) -> Self {
+        let limits = &app.config.limits;
+        Self {
+            per_minute: limits.messages_per_minute,
+            per_day: limits.messages_per_day,
+            waiting: limits.messages_waiting,
+            bytes: limits.message_bytes_waiting,
+        }
+    }
+}
+
+/// The `COUNT` item: the messages the account began in the latest minute and
+/// UTC day, and those of its generation that wait, with their bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tally {
+    rate: Count,
+    generation: u64,
+    pub waiting: u64,
+    pub bytes: u64,
+}
+
+impl Tally {
+    pub fn from_item(item: &Item) -> Result<Self> {
+        Ok(Self {
+            rate: Count::from_item(item)?,
+            generation: item.num("gen")?,
+            waiting: item.num("waiting")?,
+            bytes: item.num("bytes")?,
+        })
+    }
+
+    /// The write that counts one more message at `now`, with `size` the
+    /// bytes it holds while it waits, or `None` for one that has ended. It
+    /// is on the condition that nothing else was counted since `read` and
+    /// that there is still room. A count of an earlier generation is of
+    /// messages the account no longer holds.
+    pub fn add(
+        table: &str,
+        account: &Id,
+        read: Option<&Self>,
+        generation: u64,
+        now: u64,
+        size: Option<u64>,
+        room: Room,
+    ) -> Result<TransactWriteItem> {
+        let rate = read.map(|read| read.rate);
+        let next = Count::next(rate.as_ref(), now, room.per_minute, room.per_day)
+            .map_err(ApiError::rate_limited)?;
+        let same_generation = read.filter(|read| read.generation == generation);
+        let (waiting, bytes) = same_generation.map_or((0, 0), |read| (read.waiting, read.bytes));
+        let (more, size) = (u64::from(size.is_some()), size.unwrap_or(0));
+        if more > 0 && (waiting >= room.waiting || bytes.saturating_add(size) > room.bytes) {
+            return Err(ApiError::rate_limited(FULL_RETRY));
+        }
+
+        let mut expr = Expr::default();
+        let mut set = Vec::new();
+        let mut conditions = Vec::new();
+        for (name, value) in next.fields() {
+            set.push(format!(
+                "{} = {}",
+                expr.name(name),
+                expr.value(store::n(value))
+            ));
+        }
+        match read {
+            None => conditions.push(format!("attribute_not_exists({})", expr.name("pk"))),
+            Some(read) => {
+                for (name, value) in read.rate.fields() {
+                    conditions.push(format!(
+                        "{} = {}",
+                        expr.name(name),
+                        expr.value(store::n(value))
+                    ));
+                }
+                conditions.push(feed::generation_attr_is(&mut expr, "gen", read.generation));
+            }
+        }
+        let waiting_name = expr.name("waiting");
+        let bytes_name = expr.name("bytes");
+        let more = expr.value(store::n(more));
+        let size_value = expr.value(store::n(size));
+        let mut update = String::new();
+        if same_generation.is_some() {
+            // Messages end while others are counted, so these two are moved
+            // and not written over.
+            update = format!(" ADD {waiting_name} {more}, {bytes_name} {size_value}");
+            if size > 0 {
+                let most = expr.value(store::n(room.waiting));
+                let most_bytes = expr.value(store::n(room.bytes - size));
+                conditions.push(format!(
+                    "{waiting_name} < {most} AND {bytes_name} <= {most_bytes}"
+                ));
+            }
+        } else {
+            set.push(format!("{waiting_name} = {more}"));
+            set.push(format!("{bytes_name} = {size_value}"));
+            let generation = expr.value(store::n(generation));
+            set.push(format!("{} = {generation}", expr.name("gen")));
+        }
+        let due = expr.value(store::n(next.day_ends()));
+        let all = expr.value(store::s(DUE));
+        set.push(format!("{} = {due}", expr.name("due")));
+        set.push(format!("{} = {all}", expr.name("due_pk")));
+        feed::update_in(
+            table,
+            count_key(account),
+            format!("SET {}{update}", set.join(", ")),
+            conditions.join(" AND "),
+            expr,
+        )
+    }
+
+    /// Whether the count, as read, can hold the waiting `message`.
+    pub fn holds(&self, message: &StoredMessage) -> bool {
+        self.generation == message.generation && self.waiting > 0 && self.bytes >= message.size
+    }
+
+    /// The write that takes a waiting `message` out of the count, on the
+    /// condition that the count holds it.
+    fn remove(table: &str, account: &Id, message: &StoredMessage) -> Result<TransactWriteItem> {
+        let mut expr = Expr::default();
+        let waiting = expr.name("waiting");
+        let bytes = expr.name("bytes");
+        let one = expr.value(store::n(1));
+        let size = expr.value(store::n(message.size));
+        let less = expr.value(store::n(-1));
+        let less_bytes = expr.value(store::n(format!("-{}", message.size)));
+        let generation = feed::generation_attr_is(&mut expr, "gen", message.generation);
+        feed::update_in(
+            table,
+            count_key(account),
+            format!("ADD {waiting} {less}, {bytes} {less_bytes}"),
+            format!("{generation} AND {waiting} >= {one} AND {bytes} >= {size}"),
+            expr,
+        )
+    }
+}
+
+/// The items that end the waiting message `read` as `ended`: its state, what
+/// the computer had to collect and, when it is `counted`, its place in the
+/// count.
+pub fn end(
+    table: &str,
+    account: &Id,
+    read: &StoredMessage,
+    ended: &StoredMessage,
+    counted: bool,
+    now: u64,
+) -> Result<Vec<TransactWriteItem>> {
+    let mut items = vec![
+        ended.replace(table, account, read, now)?,
+        read.delete_mail(table, account)?,
+    ];
+    if counted {
+        items.push(Tally::remove(table, account, read)?);
+    }
+    Ok(items)
+}
+
+/// The items that remove a waiting message the account no longer holds.
+pub fn drop_waiting(
+    table: &str,
+    account: &Id,
+    read: &StoredMessage,
+    counted: bool,
+) -> Result<Vec<TransactWriteItem>> {
+    let mut items = vec![
+        read.delete(table, account)?,
+        read.delete_mail(table, account)?,
+    ];
+    if counted {
+        items.push(Tally::remove(table, account, read)?);
+    }
+    Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn waiting() -> StoredMessage {
+        StoredMessage {
+            id: Id::from([9; 16]),
+            from: Id::from([3; 16]),
+            to: Id::from([2; 16]),
+            state: MessageState::Waiting,
+            written: NOW - 5,
+            created: NOW,
+            expires: NOW + MESSAGE_SECONDS,
+            generation: 4,
+            digest: Some(Sha256::from([7; 32])),
+            size: 100,
+            reason: None,
+            take_back: false,
+        }
+    }
+
+    #[test]
+    fn a_message_reads_back() {
+        let account = Id::from([1; 16]);
+        let message = waiting();
+        let item = message.to_item(&account, NOW).unwrap();
+        assert_eq!(StoredMessage::from_item(&item).unwrap(), message);
+        assert_eq!(item.num("due").unwrap(), NOW + DAY);
+        assert_eq!(item.num("ttl").unwrap(), NOW + 60 * DAY + 3_600);
+        // On its last day it is due when it runs out.
+        let item = message.to_item(&account, NOW + 29 * DAY + 5).unwrap();
+        assert_eq!(item.num("due").unwrap(), NOW + 30 * DAY);
+
+        let mut ended = StoredMessage {
+            reason: Some(Bytes(vec![1; 8])),
+            take_back: true,
+            digest: None,
+            ..message
+        };
+        ended.end(MessageState::Refused, NOW + 60);
+        let item = ended.to_item(&account, NOW + 60).unwrap();
+        assert_eq!(StoredMessage::from_item(&item).unwrap(), ended);
+        assert_eq!(item.num("due").unwrap(), NOW + 60 + 30 * DAY);
+        assert_eq!(item.num("ttl").unwrap(), NOW + 60 + 30 * DAY + 3_600);
+    }
+
+    #[test]
+    fn a_message_waits_until_its_time_runs_out() {
+        let ends = NOW + MESSAGE_SECONDS;
+        assert_eq!(waiting().at(ends - 1), waiting());
+        let expired = waiting().at(ends);
+        assert_eq!(expired.state, MessageState::Expired);
+        assert_eq!(expired.expires, ends + MESSAGE_SECONDS);
+        assert_eq!(expired.clone().at(ends + DAY), expired);
+    }
+
+    #[test]
+    fn an_ended_message_outlives_its_deposit() {
+        let mut message = StoredMessage {
+            written: NOW + 100,
+            ..waiting()
+        };
+        message.end(MessageState::Taken, NOW);
+        assert_eq!(message.expires, NOW + 100 + MESSAGE_SECONDS);
+    }
+}

@@ -36,7 +36,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      # Optimized and with the stack the Lambda function gives its threads, which the workspace's 8 MiB for tests would hide.
+      # Optimized and with the stack the Lambda function gives its threads, which the workspace's 16 MiB for tests would hide.
       - name: API's DynamoDB tests with the function's stack
         env:
           RUST_MIN_STACK: "2097152"
@@ -204,12 +204,15 @@ jobs:
             .CHORD_PUSH_SERVICE_ACCOUNT == "fcm-sender@chord-prod-32e67.iam.gserviceaccount.com" and
             .CHORD_NOTIFICATIONS_ENVIRONMENT == "production")' cdk.out/ChordAccount.template.json
           # Both stages require the deployed privacy page to name Google.
-          prod+=(-c "notificationAccounts=*")
+          prod+=(-c "notificationAccounts=*" -c "messageAccounts=*")
           dev=(-c stage=dev -c domain=chord-dev.example.com -c githubClientId=Iv1.example -c relayProbe=true
             -c deployRole=arn:aws:iam::123456789012:role/chord-account-deploy -c "notificationAccounts=*")
           grep -q 'id="recipient-google"' ../pages/privacy.html
           npx cdk synth --ci "${prod[@]}"
+          jq -e '[.Resources[] | .Properties.Environment.Variables?.CHORD_MESSAGES_ACCOUNTS? // empty] == ["*", "*"]' \
+            cdk.out/ChordAccount.template.json
           npx cdk synth --ci "${dev[@]}"
+          ! grep -q CHORD_MESSAGES_ACCOUNTS cdk.out/ChordAccount-dev.template.json || exit 1
           ! grep -rq DUMMY cdk.out || exit 1
           perl -pi -e 's/ id="recipient-apple"//' ../pages/privacy.html
           if refused=$(npx cdk synth --ci "${apple[@]}" 2>&1); then

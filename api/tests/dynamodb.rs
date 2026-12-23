@@ -3,6 +3,7 @@
 //! do nothing, and fail where `CI` is set.
 
 mod fake_google;
+mod messages;
 mod notifications;
 mod support;
 
@@ -6606,14 +6607,18 @@ async fn routes_without_a_token() {
         ("POST", format!("{base}/poll")),
         ("POST", format!("{base}/finish")),
         ("POST", "/v1/device-tickets".to_owned()),
+        ("POST", "/v1/messages".to_owned()),
+        ("POST", format!("/v1/messages/{pairing}/take-back")),
     ];
     for (method, path) in &routes {
-        // The body is held to 16 KiB, and one of exactly that is read.
+        // The body is held to 16 KiB, a message's deposit to 96, and one of
+        // exactly that is read.
+        let most = if path == "/v1/messages" { 96 } else { 16 } << 10;
         let mut event = account.tokenless_event(method, path, None);
-        event["body"] = json!(" ".repeat((16 << 10) + 1));
+        event["body"] = json!(" ".repeat(most + 1));
         account.answer(event).await.error(413, ErrorCode::TooLarge);
         let mut event = account.tokenless_event(method, path, None);
-        event["body"] = json!(" ".repeat(16 << 10));
+        event["body"] = json!(" ".repeat(most));
         assert_ne!(account.answer(event).await.status, 413, "{path}");
 
         // CloudFront's secret and the version are needed as on any route.

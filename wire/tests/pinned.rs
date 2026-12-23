@@ -290,6 +290,7 @@ fn error_codes_and_their_statuses() {
         (ErrorCode::ClientNotAllowed, "client_not_allowed", 403),
         (ErrorCode::NotFound, "not_found", 404),
         (ErrorCode::NoKeys, "no_keys", 404),
+        (ErrorCode::RecipientGone, "recipient_gone", 404),
         (ErrorCode::VersionConflict, "version_conflict", 409),
         (ErrorCode::KeysExist, "keys_exist", 409),
         (ErrorCode::SchemaNewer, "schema_newer", 409),
@@ -341,6 +342,7 @@ fn account() {
             },
             feed: 41,
             notifications: None,
+            messages: None,
         },
         &format!(
             concat!(
@@ -1427,6 +1429,7 @@ fn defaulted_fields_may_be_absent() {
             settings: AccountSettings::default(),
             feed: 0,
             notifications: None,
+            messages: None,
         },
     );
     reads("{}", &Usage::default());
@@ -1699,6 +1702,13 @@ fn topics() {
             Topic::Server { account },
             format!("chord/v1/{ACCOUNT}/all/server"),
         ),
+        (
+            Topic::ServerTo {
+                account,
+                to: device,
+            },
+            format!("chord/v1/{ACCOUNT}/{DEVICE}/server"),
+        ),
     ];
     for (topic, text) in &pinned {
         assert_eq!(&topic.to_string(), text);
@@ -1709,6 +1719,7 @@ fn topics() {
     assert_eq!(pinned[0].0.from(), Some(other));
     assert_eq!(pinned[1].0.from(), Some(device));
     assert_eq!(pinned[2].0.from(), None);
+    assert_eq!(pinned[3].0.from(), None);
     assert_eq!(
         device_filter(&account, &device),
         format!("chord/v1/{ACCOUNT}/{DEVICE}/+")
@@ -1719,8 +1730,8 @@ fn topics() {
         format!("chord/v2/{ACCOUNT}/all/{DEVICE}"),
         format!("chord/v1/{ACCOUNT}/all"),
         format!("chord/v1/{ACCOUNT}/all/{DEVICE}/x"),
-        format!("chord/v1/{ACCOUNT}/{DEVICE}/server"),
         format!("chord/v1/{ACCOUNT}/server/{DEVICE}"),
+        format!("chord/v1/{ACCOUNT}/server/server"),
         format!("chord/v1/{ACCOUNT}/all/+"),
         format!("chord/v1/all/{ACCOUNT}/{DEVICE}"),
         format!("chord/v1/{ACCOUNT}/all/{}", &DEVICE[..21]),
@@ -1740,13 +1751,14 @@ fn frame_kinds_reasons_and_codes() {
         (FrameKind::Close, 5),
         (FrameKind::Gone, 6),
         (FrameKind::Feed, 7),
+        (FrameKind::Mail, 8),
     ];
     for (kind, byte) in kinds {
         assert_eq!(u8::from(kind), byte);
         assert_eq!(FrameKind::from(byte), kind);
     }
     assert_eq!(FrameKind::from(0), FrameKind::Unknown(0));
-    assert_eq!(FrameKind::from(8), FrameKind::Unknown(8));
+    assert_eq!(FrameKind::from(9), FrameKind::Unknown(9));
     assert_eq!(u8::from(FrameKind::Unknown(200)), 200);
 
     let types = [
@@ -2541,4 +2553,360 @@ fn a_newer_version_s_notifications_are_read_for_what_is_known() {
         NotificationContentVersion { version: 2 }
     );
     assert!(serde_json::from_str::<NotificationContent>(later).is_err());
+}
+
+fn deposit() -> DepositMessage {
+    DepositMessage {
+        account_id: id(1),
+        id: id(9),
+        from: id(3),
+        to: id(2),
+        written: 1_764_316_800,
+        sealed: bytes("body"),
+        parts: vec![],
+        signature: signature(),
+    }
+}
+
+const MESSAGE: &str = "CQkJCQkJCQkJCQkJCQkJCQ";
+/// 32 bytes of 10.
+const PART: &str = SEALED_KEY;
+
+fn message(state: MessageState) -> Message {
+    Message {
+        id: id(9),
+        from: id(3),
+        to: id(2),
+        state,
+        written: 1_764_316_800,
+        created: 1_764_316_805,
+        expires: 1_766_908_805,
+        take_back: false,
+        sealed: None,
+        signature: None,
+        parts: vec![],
+        reason: None,
+    }
+}
+
+fn message_json(state: &str, rest: &str) -> String {
+    format!(
+        r#"{{"id":"{MESSAGE}","from":"{OTHER}","to":"{DEVICE}","state":"{state}","written":1764316800,"created":1764316805,"expires":1766908805{rest}}}"#
+    )
+}
+
+#[test]
+fn messages() {
+    let deposit_json = |parts: &str| {
+        format!(
+            r#"{{"account_id":"{ACCOUNT}","id":"{MESSAGE}","from":"{OTHER}","to":"{DEVICE}","written":1764316800,"sealed":"Ym9keQ"{parts},"signature":{}}}"#,
+            signature_json()
+        )
+    };
+    pin(&deposit(), &deposit_json(""));
+    pin(
+        &DepositMessage {
+            parts: vec![Fixed([10; 32])],
+            ..deposit()
+        },
+        &deposit_json(&format!(r#","parts":["{PART}"]"#)),
+    );
+    pin(
+        &TakeBackMessage {
+            account_id: id(1),
+            from: id(3),
+            to: id(2),
+            written: 1_764_316_800,
+            signature: signature(),
+        },
+        &format!(
+            r#"{{"account_id":"{ACCOUNT}","from":"{OTHER}","to":"{DEVICE}","written":1764316800,"signature":{}}}"#,
+            signature_json()
+        ),
+    );
+    pin(
+        &ClaimMessage {
+            from: id(3),
+            written: 1_764_316_800,
+        },
+        &format!(r#"{{"from":"{OTHER}","written":1764316800}}"#),
+    );
+    pin(
+        &RefuseMessage {
+            reason: bytes("body"),
+        },
+        r#"{"reason":"Ym9keQ"}"#,
+    );
+
+    for (state, name) in [
+        (MessageState::Arriving, "arriving"),
+        (MessageState::Waiting, "waiting"),
+        (MessageState::Taken, "taken"),
+        (MessageState::TakenBack, "taken_back"),
+        (MessageState::Refused, "refused"),
+        (MessageState::Expired, "expired"),
+    ] {
+        pin(&message(state), &message_json(name, ""));
+    }
+    let waiting = Message {
+        sealed: Some(bytes("body")),
+        signature: Some(signature()),
+        ..message(MessageState::Waiting)
+    };
+    let waiting_json = message_json(
+        "waiting",
+        &format!(r#","sealed":"Ym9keQ","signature":{}"#, signature_json()),
+    );
+    pin(&waiting, &waiting_json);
+    pin(
+        &Message {
+            take_back: true,
+            ..message(MessageState::Taken)
+        },
+        &message_json("taken", r#","take_back":true"#),
+    );
+    pin(
+        &Message {
+            parts: vec![Fixed([10; 32])],
+            reason: Some(bytes("body")),
+            ..message(MessageState::Refused)
+        },
+        &message_json(
+            "refused",
+            &format!(r#","parts":["{PART}"],"reason":"Ym9keQ""#),
+        ),
+    );
+    pin(
+        &MessagePage {
+            messages: vec![waiting],
+            next: Some(id(9)),
+        },
+        &format!(r#"{{"messages":[{waiting_json}],"next":"{MESSAGE}"}}"#),
+    );
+    pin(&MessagePage::default(), r#"{"messages":[]}"#);
+    reads("{}", &MessagePage::default());
+    assert_eq!(MESSAGE_SECONDS, 2_592_000);
+}
+
+#[test]
+fn a_message_s_signed_bytes_follow_the_design() {
+    let lp = |bytes: &[u8]| {
+        let length = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+        [&length[..], bytes].concat()
+    };
+    let ids = [lp(&[1; 16]), lp(&[9; 16]), lp(&[3; 16]), lp(&[2; 16])].concat();
+    let written = 1_764_316_800_u64.to_be_bytes();
+    let envelope = Fixed([0xee; 32]);
+    let with_parts = DepositMessage {
+        parts: vec![Fixed([10; 32]), Fixed([11; 32])],
+        ..deposit()
+    };
+    let expected = [
+        &lp(b"chord message sent v1"),
+        &ids[..],
+        &written,
+        &[0xee; 32],
+        &2_u32.to_be_bytes(),
+        &[10; 32],
+        &[11; 32],
+    ]
+    .concat();
+    assert_eq!(with_parts.signing_bytes(&envelope), expected);
+    // The computer builds the same bytes from what it collected.
+    let collected = Message {
+        parts: with_parts.parts.clone(),
+        ..message(MessageState::Waiting)
+    };
+    assert_eq!(collected.signing_bytes(&id(1), &envelope), expected);
+
+    let take_back = TakeBackMessage {
+        account_id: id(1),
+        from: id(3),
+        to: id(2),
+        written: 1_764_316_800,
+        signature: signature(),
+    };
+    assert_eq!(
+        take_back.signing_bytes(&id(9)),
+        [&lp(b"chord message taken back v1"), &ids[..], &written].concat()
+    );
+}
+
+#[test]
+fn message_content() {
+    let content = MessageContent {
+        version: MESSAGE_CONTENT_VERSION,
+        kind: MessageKind::Message,
+        session: "5d7c1f0e-session".into(),
+        text: "Run the tests".into(),
+        at: "2027-01-15T09:00:00+01:00".into(),
+        after: Some(id(3)),
+    };
+    let first = r#"{"version":1,"kind":"message","session":"5d7c1f0e-session","text":"Run the tests","at":"2027-01-15T09:00:00+01:00"}"#;
+    pin(
+        &content,
+        &first.replace(r#"+01:00"}"#, &format!(r#"+01:00","after":"{OTHER}"}}"#)),
+    );
+    pin(
+        &MessageContent {
+            after: None,
+            ..content.clone()
+        },
+        first,
+    );
+    pin(&MessageContentVersion { version: 1 }, r#"{"version":1}"#);
+    pin(&MessageKind::Answer, r#""answer""#);
+    assert_eq!(
+        format!("{content:?}"),
+        "MessageContent { version: 1, .. }",
+        "nothing of the content is printed"
+    );
+
+    for (reason, name) in [
+        (RefusalReason::SessionGone, "session_gone"),
+        (RefusalReason::Unreadable, "unreadable"),
+    ] {
+        let refusal = RefusalContent { version: 1, reason };
+        pin(&refusal, &format!(r#"{{"version":1,"reason":"{name}"}}"#));
+        assert_eq!(format!("{refusal:?}"), "RefusalContent { version: 1, .. }");
+    }
+}
+
+#[test]
+fn the_message_vector_has_the_form_the_design_gives() {
+    let vector: Value = serde_json::from_str(include_str!("message-vector.json")).unwrap();
+    let hex = |value: &Value| -> Vec<u8> {
+        let text = value.as_str().unwrap();
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    };
+    let lp = |bytes: &[u8]| {
+        let length = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+        [&length[..], bytes].concat()
+    };
+    let epoch = u32::try_from(vector["epoch"].as_u64().unwrap())
+        .unwrap()
+        .to_be_bytes();
+    let bound = |names: &[&str]| -> Vec<u8> {
+        names
+            .iter()
+            .flat_map(|name| lp(&hex(&vector[*name])))
+            .collect()
+    };
+    let checks = |entry: &Value, info: &str, bound: Vec<u8>, padded_len: usize| {
+        assert_eq!(entry["info"], info);
+        let mut padded = [&hex(&entry["content"])[..], &[0x80]].concat();
+        padded.resize(padded_len, 0);
+        assert_eq!(hex(&entry["padded"]), padded);
+        let associated = [vec![1], lp(info.as_bytes()), bound, epoch.to_vec()].concat();
+        assert_eq!(hex(&entry["associated_data"]), associated);
+        let envelope = hex(&entry["envelope"]);
+        assert_eq!(envelope.len(), 1 + 4 + 24 + padded_len + 16);
+        assert!(envelope.starts_with(&[&[1], &epoch[..], &hex(&entry["nonce"])].concat()));
+    };
+
+    let sealed = &vector["message"];
+    // 166 bytes of JSON and the byte that ends them, at the Padmé length.
+    checks(
+        sealed,
+        "chord message v1",
+        bound(&["account", "id", "from", "to"]),
+        176,
+    );
+    let content: MessageContent = serde_json::from_slice(&hex(&sealed["content"])).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&content).unwrap(),
+        hex(&sealed["content"]),
+        "field order"
+    );
+    assert_eq!(content.after, Some(id(0xe0)));
+
+    let refusal = &vector["refusal"];
+    checks(
+        refusal,
+        "chord message refused v1",
+        bound(&["account", "id", "to"]),
+        REFUSAL_PADDED_BYTES,
+    );
+    assert_eq!(hex(&refusal["envelope"]).len(), REFUSAL_ENVELOPE_BYTES);
+    assert_eq!(
+        serde_json::from_slice::<RefusalContent>(&hex(&refusal["content"])).unwrap(),
+        RefusalContent {
+            version: 1,
+            reason: RefusalReason::SessionGone,
+        }
+    );
+
+    // The deposit is of that envelope, and its signed bytes are the ones
+    // the vector gives.
+    let deposit: DepositMessage =
+        serde_json::from_value(vector["deposit"]["request"].clone()).unwrap();
+    assert_eq!(deposit.sealed.0, hex(&sealed["envelope"]));
+    let hash: [u8; 32] = hex(&sealed["envelope_sha256"]).try_into().unwrap();
+    assert_eq!(
+        deposit.signing_bytes(&Fixed(hash)),
+        hex(&vector["deposit"]["signing_bytes"])
+    );
+    let take_back: TakeBackMessage =
+        serde_json::from_value(vector["take_back"]["request"].clone()).unwrap();
+    assert_eq!(
+        take_back.signing_bytes(&deposit.id),
+        hex(&vector["take_back"]["signing_bytes"])
+    );
+}
+
+#[test]
+fn a_chord_and_a_service_from_before_messages() {
+    let older = format!(
+        r#"{{"id":"{ACCOUNT}","created":1,"terms_version":"2026-11","terms_accepted":1,"usage":{},"limits":{},"settings":{},"feed":7}}"#,
+        serde_json::to_string(&Usage::default()).unwrap(),
+        serde_json::to_string(&Limits::default()).unwrap(),
+        serde_json::to_string(&AccountSettings::default()).unwrap(),
+    );
+    let mut account: Account = serde_json::from_str(&older).unwrap();
+    assert_eq!(account.messages, None);
+    assert_eq!(serde_json::to_string(&account).unwrap(), older);
+
+    for (state, name) in [
+        (MessagesState::On, "on"),
+        (MessagesState::Paused, "paused"),
+        (MessagesState::Off, "off"),
+    ] {
+        account.messages = Some(MessagesCapability { state });
+        let json = serde_json::to_string(&account).unwrap();
+        assert!(json.ends_with(&format!(r#","messages":{{"state":"{name}"}}}}"#)));
+        // An older Chord reads the account without them.
+        assert!(serde_json::from_str::<Account040>(&json).is_ok());
+        reads(&json, &account);
+    }
+}
+
+#[test]
+fn a_newer_version_s_messages_are_read_for_what_is_known() {
+    assert_eq!(
+        serde_json::from_str::<MessagesCapability>(r#"{"state":"draining"}"#).unwrap(),
+        MessagesCapability {
+            state: MessagesState::Unknown
+        }
+    );
+    assert_eq!(
+        serde_json::from_str::<MessageState>(r#""read""#).unwrap(),
+        MessageState::Unknown
+    );
+    assert_eq!(
+        serde_json::from_str::<MessageKind>(r#""poke""#).unwrap(),
+        MessageKind::Unknown
+    );
+    assert_eq!(
+        serde_json::from_str::<RefusalReason>(r#""tired""#).unwrap(),
+        RefusalReason::Unknown
+    );
+    let later = r#"{"version":2,"about":{"session":7}}"#;
+    assert_eq!(
+        serde_json::from_str::<MessageContentVersion>(later).unwrap(),
+        MessageContentVersion { version: 2 }
+    );
+    assert!(serde_json::from_str::<MessageContent>(later).is_err());
 }

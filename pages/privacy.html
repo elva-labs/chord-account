@@ -59,8 +59,17 @@
       </ul>
       <p>What the event is about, the session's title, the project, the machine's name and any text are in the envelope, which only your devices can open. The server sees when your sessions wait for you and how soon you react, and from what your computer syncs at the same moment it can often tell which session an event belongs to and whether a turn finished. It does not learn its title, its project or any words.</p>
 
+      <h3>Messages from your phone to a computer</h3>
+      <p>Chord on a phone can leave a message with the server for one of your computers, which collects it when it is back. This is not yet offered to every account. Where it is not offered, the server stores none of what follows. Where it is, the server stores:</p>
+      <ul>
+        <li>For each message: a random id, which phone wrote it and to which computer, when it was written, sent and collected, whether it waits, was collected, taken back, refused or ran out of time, whether you asked for it back after it was collected, its size and a checksum. If the computer refused it, the reason too, encrypted.</li>
+        <li>While the message waits: the message itself, encrypted, and the phone's signature on it. Both are deleted when the computer collects or refuses the message, when you take it back and when its time runs out.</li>
+        <li>How many messages your account sent in its latest minute and that day, and how many wait and their size.</li>
+      </ul>
+      <p>What you wrote and which session it is for are encrypted, and only your devices can open them. The server sees that a phone of yours wrote to a computer of yours and when, and from what that computer syncs just after it can often tell which session the message was for.</p>
+
       <h2>What the server stores and cannot read</h2>
-      <p>The contents of your settings, agents, session details, project names and repository addresses, notes, transcripts, images and the names of machines and phones are stored only as ciphertext. The server sees how large each one is.</p>
+      <p>The contents of your settings, agents, session details, project names and repository addresses, notes, transcripts, images, messages from your phone and the names of machines and phones are stored only as ciphertext. The server sees how large each one is.</p>
 
       <h2>What passes through and is not kept</h2>
       <ul>
@@ -95,6 +104,7 @@
         <li>An upload that was never finished: about a day.</li>
         <li>Request counts: two hours.</li>
         <li>A notification event: until it expires, and 24 hours at most. A message to a phone, with your account id, the event's id and the phone's id: 15 minutes, or a day if it could not be sent.</li>
+        <li>A message from your phone to a computer: until the computer collects or refuses it or you take it back, and 30 days at most. That it was sent, by which phone, to which computer and when, without its contents: 30 days more.</li>
       </ul>
       <p>Removal after these periods can take up to a few days longer. <mark class="todo">[database and file backups, and log retention, if any]</mark></p>
 
@@ -103,7 +113,7 @@
       <p>Your machines and phones keep their own local copies, which deleting the account does not touch.</p>
 
       <h2>Exporting your data</h2>
-      <p>Chord makes the export on your machine, the only place your data can be read: a file with your settings, notes and transcripts, and the facts about your account that the server returns to Chord. The server has no export of its own. Some things it holds are not in the export: the hash of your GitHub id, the hourly request counts, the marks of removed machines and phones, requests to add a machine or a phone, and when a phone last asked for a sign-in token. <mark class="todo">[how to ask for these]</mark></p>
+      <p>Chord makes the export on your machine, the only place your data can be read: a file with your settings, notes and transcripts, and the facts about your account that the server returns to Chord. The server has no export of its own. Some things it holds are not in the export: the hash of your GitHub id, the hourly request counts, the marks of removed machines and phones, requests to add a machine or a phone, messages from your phone and when they were sent, and when a phone last asked for a sign-in token. <mark class="todo">[how to ask for these]</mark></p>
 
       <h2>Your rights</h2>
       <p><mark class="todo">[legal basis for processing, your rights to access, correct, delete, restrict, object and move your data, how to use them, and the authority you can complain to]</mark></p>

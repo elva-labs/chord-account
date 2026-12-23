@@ -366,13 +366,18 @@ impl Count {
         })
     }
 
-    fn fields(&self) -> [(&'static str, u64); 4] {
+    pub fn fields(&self) -> [(&'static str, u64); 4] {
         [
             ("minute", self.minute),
             ("minute_count", self.minute_count),
             ("day", self.day),
             ("day_count", self.day_count),
         ]
+    }
+
+    /// When the latest day ends, after which the count says nothing.
+    pub fn day_ends(&self) -> u64 {
+        (self.day + 1) * store::DAY
     }
 
     /// The count with one more event at `now`, or the seconds until there
@@ -416,7 +421,7 @@ impl Count {
         for (name, value) in self.fields() {
             item.insert(name.into(), store::n(value));
         }
-        due_at(&mut item, (self.day + 1) * store::DAY);
+        due_at(&mut item, self.day_ends());
         let mut expr = Expr::default();
         let condition = match read {
             None => format!("attribute_not_exists({})", expr.name("pk")),

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Id, NotificationsCapability};
+use crate::{Id, MessagesCapability, NotificationsCapability};
 
 /// `GET /v1/account`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +22,9 @@ pub struct Account {
     /// Absent from a service that has no notifications.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notifications: Option<NotificationsCapability>,
+    /// Absent from a service that has no mailbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<MessagesCapability>,
 }
 
 /// What the account uses of its limits.

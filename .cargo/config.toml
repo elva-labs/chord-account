@@ -5,4 +5,4 @@
 # CI also runs the API's DynamoDB tests optimized with 2 MiB, the stack the
 # Lambda function gives its threads.
 [env]
-RUST_MIN_STACK = "8388608"
+RUST_MIN_STACK = "16777216"

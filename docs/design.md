@@ -1,8 +1,8 @@
 # Design
 
-This is how the account works: the keys, signing in, adding a machine, what is stored and how, the relay, notifications, the API Chord speaks, the tables, and who can do what with which part of it. Every part of this repository and the account client in Chord is built to it.
+This is how the account works: the keys, signing in, adding a machine, what is stored and how, the relay, notifications, messages from a phone, the API Chord speaks, the tables, and who can do what with which part of it. Every part of this repository and the account client in Chord is built to it.
 
-The account covers four things: preferences that follow a person between their machines, sessions that can be resumed on another machine, opening one of the account's machines from another through a relay, and telling a phone that a session waits for the person. A phone joins the account as a device, through a desktop, as [A phone](#a-phone) describes; the phone app itself is not designed here. Paid plans are not designed here. Where they will need room, the room is named and nothing more.
+The account covers five things: preferences that follow a person between their machines, sessions that can be resumed on another machine, opening one of the account's machines from another through a relay, telling a phone that a session waits for the person, and holding a message from a phone until its computer collects it. A phone joins the account as a device, through a desktop, as [A phone](#a-phone) describes; the phone app itself is not designed here. Paid plans are not designed here. Where they will need room, the room is named and nothing more.
 
 ## Contents
 
@@ -17,6 +17,7 @@ The account covers four things: preferences that follow a person between their m
 - [Exporting your data](#exporting-your-data)
 - [The relay](#the-relay)
 - [Notifications](#notifications)
+- [Messages](#messages)
 - [The API](#the-api)
 - [Storage](#storage)
 - [Deployment](#deployment)
@@ -34,7 +35,7 @@ The account is one web origin, written here as `<domain>`. CloudFront routes it 
 | anything else | the static pages |
 
 - **The issuer** is an OpenID Connect provider written in .NET on OpenIddict, run as one Lambda function behind an API Gateway HTTP API. People sign in to it with GitHub. It issues the tokens Chord sends to the API, and it creates the account the first time a GitHub account signs in.
-- **The sync API** is written in Rust and run as a Lambda function behind a second HTTP API. API Gateway validates the access token before the function runs, on every route but the phone's side of a phone pairing and the device ticket route, which take no token (see [A phone](#a-phone)). The function stores records in DynamoDB and hands out presigned S3 URLs for transcripts and images, which Chord uploads and downloads directly.
+- **The sync API** is written in Rust and run as a Lambda function behind a second HTTP API. API Gateway validates the access token before the function runs, on every route but the phone's side of a phone pairing, the device ticket route (see [A phone](#a-phone)), and the deposit and take-back of a message (see [Messages](#messages)), which take no token. The function stores records in DynamoDB and hands out presigned S3 URLs for transcripts and images, which Chord uploads and downloads directly.
 - **The static pages** are what the browser shows during sign-in, the page a phone's camera opens from the QR code of [A phone](#a-phone), and the terms and privacy pages. They are plain HTML in S3 with no script that talks to the API.
 - **The relay** is AWS IoT Core, at `relay.<domain>`, which CloudFront does not front. A device connects to it over MQTT with its access token, which an authorizer function checks, and sends frames that only the device it addresses can open. See [The relay](#the-relay).
 - **The notification sender** is a Lambda function behind a queue. It sends the event id through Firebase Cloud Messaging or through Apple Push Notification service with a fixed alert. See [Notifications](#notifications).
@@ -46,7 +47,7 @@ The server never holds a key that opens what it stores. Chord encrypts everythin
 ## Identifiers and encodings
 
 - **Binary in JSON** is base64url without padding (RFC 4648 section 5).
-- **Ids** are 16 random bytes from the operating system's generator, written as 22 characters of base64url. This holds for account ids, device ids, pairing ids, asset ids, session ids and event ids.
+- **Ids** are 16 random bytes from the operating system's generator, written as 22 characters of base64url. This holds for account ids, device ids, pairing ids, asset ids, session ids, event ids and message ids.
 - **Times** are whole seconds since the Unix epoch, as unsigned integers, where nothing else is said.
 - **Kinds** match `^[a-z][a-z0-9-]{0,31}$`.
 - **Record ids** match `^[A-Za-z0-9_-]{1,43}$`. A named thing's record id is drawn from its kind and its name, not chosen at random: the first 16 bytes of HKDF-SHA256 with the account's epoch 1 key as input key material, the account id as salt, and as info `chord record id v1` followed by `lp(kind)` and `lp(name)`, written as 32 lowercase hex characters. The name is taken as the settings compare it: an agent's title, a team's name and a workflow's name trimmed and with ASCII letters lowercased, a harness manifest's id as it is, a theme's name as it is, the style sheet as `user`. So the same name has the same record on every machine, two machines that make it write one record, and a rename is a deletion of the old id and the creation of the new. A client that does not hold the epoch 1 key draws no ids and syncs no named records. Rotation keeps the epoch 1 key and so every id drawn from it; a reset, which makes a new epoch 1, changes them all, with the records gone. The accepted cost: a device that once held epoch 1, removed or not, keeps that key for good, so given the ids it can test a guessed name for presence and link a name deleted and made again later. Random ids would leak neither, but would not give one record per name across machines. A kind with one record per account (a singleton) uses the id `main`. The ids of `session`, `note` and `work` records are drawn from the epoch 1 key in the same way: a session's and its note's with the session's token as the name, and a checkout's with the machine's device id, a newline and the checkout's folder. A `project` record's id is drawn from another key, described in [Projects and sessions](#projects-and-sessions).
@@ -118,6 +119,8 @@ Content keys are derived from the epoch key with HKDF-SHA256, salt the account i
 | a transcript segment | `chord transcript v1` |
 | an asset | `chord asset v1` |
 | a notification | `chord notification v1` |
+| a message | `chord message v1` |
+| the reason a message was refused | `chord message refused v1` |
 
 The associated data binds the envelope to where it is stored, so the server cannot move one into another place. It is the envelope's version byte, `0x01`, followed by:
 
@@ -129,12 +132,14 @@ The associated data binds the envelope to where it is stored, so the server cann
 | transcript segment | `lp("chord transcript v1") || lp(account id) || lp(session id) || seq (u32) || epoch (u32) || base (u8, 1 or 0)` |
 | asset | `lp("chord asset v1") || lp(account id) || lp(asset id) || epoch (u32)` |
 | notification | `lp("chord notification v1") || lp(account id) || lp(event id) || lp(host's device id) || epoch (u32)` |
+| message | `lp("chord message v1") || lp(account id) || lp(message id) || lp(phone's device id) || lp(computer's device id) || epoch (u32)` |
+| reason of a refusal | `lp("chord message refused v1") || lp(account id) || lp(message id) || lp(computer's device id) || epoch (u32)` |
 
 A record's version is the one the server will give it. The server sets a written record's version to the version it replaces plus one, and the writer names the version it replaces, so the writer knows the new version before it encrypts.
 
-Record and tombstone plaintexts are UTF-8 JSON padded before encryption, so that sizes say less: a byte `0x80` is appended and then zero bytes up to the Padmé length of the result (Nikitin et al., 2019). Write `bits(n)` for the number of binary digits of a whole number `n`, with `bits(0)` being 0. For a length `L` of 2 or more, with `E = bits(L) - 1` and `S = bits(E)`, the Padmé length is `L` rounded up to a multiple of 2 to the power of `E - S`. A length below 2 is its own Padmé length, as is every length up to 8; 9 becomes 10 and 1,000 becomes 1,024. Reading strips trailing zeros and the `0x80`. Records are not compressed.
+Record, tombstone and message plaintexts are UTF-8 JSON padded before encryption, so that sizes say less: a byte `0x80` is appended and then zero bytes up to the Padmé length of the result (Nikitin et al., 2019). Write `bits(n)` for the number of binary digits of a whole number `n`, with `bits(0)` being 0. For a length `L` of 2 or more, with `E = bits(L) - 1` and `S = bits(E)`, the Padmé length is `L` rounded up to a multiple of 2 to the power of `E - S`. A length below 2 is its own Padmé length, as is every length up to 8; 9 becomes 10 and 1,000 becomes 1,024. Reading strips trailing zeros and the `0x80`. Records are not compressed.
 
-A device label is padded to a fixed size instead: the name in UTF-8, cut at a character boundary to at most 63 bytes, a byte `0x80`, and zero bytes up to 64. A notification is padded to a fixed size in the same way, as [The sealed event](#the-sealed-event) describes. Transcript segments are compressed with zstd at level 3 before encryption and are not padded. Assets are not padded.
+A device label is padded to a fixed size instead: the name in UTF-8, cut at a character boundary to at most 63 bytes, a byte `0x80`, and zero bytes up to 64. A notification and the reason of a refusal are padded to fixed sizes in the same way, as [The sealed event](#the-sealed-event) and [Requests about a message](#requests-about-a-message) describe. Transcript segments are compressed with zstd at level 3 before encryption and are not padded. Assets are not padded.
 
 ### Devices
 
@@ -165,7 +170,7 @@ The account counts the changes to its devices: the devices version starts at 0 a
 
 ### Signatures
 
-A certificate, a rotation statement, a removal statement, a device ticket request and a signed relay frame each carry two signatures over the same signed bytes, one by each half of the signing key:
+A certificate, a rotation statement, a removal statement, a device ticket request, a message, its take-back and a signed relay frame each carry two signatures over the same signed bytes, one by each half of the signing key:
 
 - Ed25519 as in RFC 8032. Verification uses `verify_strict`, which refuses small-order keys and non-canonical signatures.
 - ML-DSA-65 as in FIPS 204: ML-DSA.Sign, the pure variant and not the pre-hash one, with an empty context string. Signing is hedged, with the 32-byte `rnd` from the operating system's generator. Verification is ML-DSA.Verify with the empty context, which refuses a signature whose encoding is malformed.
@@ -256,7 +261,7 @@ Chord implements the above with these crates, at these versions or later ones in
 
 `spake2` has not been audited and says so. It is accepted because what it protects is narrow: one pairing, with one guess per pairing, bounded by the pairing's lifetime and the limits on starting one, and a flaw in it exposes nothing already stored. It is pinned to an exact version so that an update is a decision. The crate does not refuse every degenerate message, so Chord checks the other side's message itself before using it and ends the pairing when it does not decode to a point, or decodes to the identity or another point of small order.
 
-The API uses `ed25519-dalek`, with `verify_strict`, and `ml-dsa` to verify certificates, rotation statements, removal statements and device ticket requests as [Signatures](#signatures) describes, and nothing else from this list.
+The API uses `ed25519-dalek`, with `verify_strict`, and `ml-dsa` to verify certificates, rotation statements, removal statements, device ticket requests, and messages with their take-backs as [Signatures](#signatures) describes, and nothing else from this list.
 
 The envelope of a notification has a fixed vector, published as a data file with the wire crate, with the keys, the nonce, the associated data, the plaintext before and after padding and the 4,096 bytes of the envelope in hex. Chord's cryptography is tested against it.
 
@@ -833,7 +838,8 @@ A device reconnects after a dropped connection with a backoff that starts at one
 ```
 chord/v1/<account>/<to device>/<from device>     a frame from one device to another
 chord/v1/<account>/all/<from device>             a frame to every device of the account
-chord/v1/<account>/all/server                    a nudge from the API
+chord/v1/<account>/all/server                    a nudge from the API to every device
+chord/v1/<account>/<to device>/server            a hint from the API to one device
 ```
 
 Ids are their 22 characters of base64url, which hold no `+`, `#` or `/`. The longest topic is 77 bytes, within IoT's 256 bytes and seven slashes. The last level says who sent the frame, and the broker enforces it through the policy below, so a device cannot publish as another device or as the API. `all` and `server` are not 22 characters long and so are never a device id. A device drops a frame on `all` whose last level is its own id, which the broker can deliver back to it.
@@ -891,6 +897,7 @@ The header is the first 26 bytes. A frame is at most 122,880 bytes (120 KiB), wi
 | 5 | `close` | the other side | the session's | from 1, or 0 before the keys | sealed, or a refusal; see [Closing a session](#closing-a-session) | 0 |
 | 6 | `gone` | `all`, as the will | zero | the connection's number | empty | 1 |
 | 7 | `feed` | `all`, from the API | zero | the feed position | empty | 0 |
+| 8 | `mail` | one computer, from the API | zero | 0 | empty; see [Telling the computer](#telling-the-computer) | 0 |
 
 `data` and `close` go at QoS 0, since an acknowledgement for each would add 50 to 65 ms to every keystroke's round trip, and a lost frame is handled as [Ordering and loss](#ordering-and-loss) describes. The frames that set things up go at QoS 1. A device drops a frame whose version or kind it does not know, a frame of kind 4 or 5 from a session it does not hold, and a frame that does not parse, without a word.
 
@@ -1085,7 +1092,7 @@ The authorizer reserves a concurrency of 10 when the deployment reserves concurr
 
 ### Versions
 
-- **Frames.** The version byte is 1. Kinds, record types, flags and reasons are added without changing it, since a device drops a kind, skips a record type, ignores a flag and reads a reason it does not know as 1. A change that an older Chord would misread gets a new frame version, which an older Chord drops; the device that sends it learns from the frames range in the other's `here` whether it reads it, and sends `here`, `gone` and `feed` as version 1 frames for as long as a version 1 reader may be connected.
+- **Frames.** The version byte is 1. Kinds, record types, flags and reasons are added without changing it, since a device drops a kind, skips a record type, ignores a flag and reads a reason it does not know as 1. A change that an older Chord would misread gets a new frame version, which an older Chord drops; the device that sends it learns from the frames range in the other's `here` whether it reads it, and sends `here`, `gone`, `feed` and `mail` as version 1 frames for as long as a version 1 reader may be connected.
 - **Labels.** Every signed and sealed byte string begins with a versioned label, `chord relay open v1` and its kin, and a changed form gets a new label, as elsewhere in this design.
 - **Topics.** The topics are under `chord/v1/`. A change an older Chord cannot follow goes under `chord/v2/`, and the authorizer's policy grants both while both are in use, as the API keeps `/v1` beside a `/v2`.
 - **The relay's minimum Chord version** is configuration of its own, so the relay can refuse a Chord too old for it without refusing that Chord sync. `GET /v1/relay` returns it.
@@ -1439,7 +1446,11 @@ Google can also know whose phone it is. The address is made through Google's own
 
 ### The inbox worker
 
-The inbox worker is a function made from the API's program, as the sweep is, which runs every minute. It reads the `due` index of the notifications table for what is due. For an `OUTBOX` item it queues the messages as the API would have and deletes the item, or deletes it alone when the event is no longer `waiting` or is more than 15 minutes old. To find the phones it reads the keys of the account's `DEVICE` items that hold a registration, and nothing else of them. It deletes an event past its expiry, and a count whose day has ended, on the condition that the item is still due. A run handles at most 2,000 items, starts none after 45 seconds and leaves the rest due. An alarm is raised when two of three runs in a row find something that has been due for more than 15 minutes, cannot read the index, or fail to queue an item's messages; another when the worker fails or times out in two minutes of three; and another when it has not run for five minutes. The worker's role reaches the accounts' partitions of the notifications table and its index, may put messages on the queue, and of the account table may read only the keys of the accounts' items and whether they hold `push`.
+The inbox worker is a function made from the API's program, as the sweep is, which runs every minute. It reads the `due` index of the notifications table, and then that of the messages table, for what is due. For an `OUTBOX` item it queues the messages as the API would have and deletes the item, or deletes it alone when the event is no longer `waiting` or is more than 15 minutes old. To find the phones it reads the keys of the account's `DEVICE` items that hold a registration, and nothing else of them. It deletes an event past its expiry, and a count whose day has ended, on the condition that the item is still due.
+
+A message that waits is due once a day and when its time runs out. The worker deletes one the account no longer holds, because of a reset or because its phone or computer was removed. It moves one whose time ran out to `expired` and deletes its envelope. In both cases it gives the message's room back, in the same transaction. An ended message it deletes when it is due, and the count of an account's messages once its day has ended and no message waits.
+
+A run handles at most 2,000 items, starts none after 45 seconds and leaves the rest due. An alarm is raised when two of three runs in a row find something that has been due for more than 15 minutes, cannot read the index, or fail to queue an item's messages; another when the worker fails or times out in two minutes of three; and another when it has not run for five minutes. The worker's role reaches the accounts' partitions of the notifications table and the messages table and their indexes, may put messages on the queue, and of the account table may read only the keys of the accounts' items, whether they hold `push`, and the account's `generation`.
 
 ### What an older Chord does
 
@@ -1460,11 +1471,147 @@ A service from before notifications, or one deployed without the notifications t
 
 The service is deployed with notifications before a Chord that uses them is released, and the minimum Chord version does not move.
 
+## Messages
+
+A phone can leave a message for one of the account's computers while that computer is asleep, off or out of reach. The phone seals the message, signs it and deposits it with the API. The computer collects it when it is back. Until the computer has taken it, the phone can take it back.
+
+The service stores and counts messages. It cannot read one, make one that a computer accepts, or put one under another id or computer.
+
+### What a message holds
+
+A message is one envelope under the newest epoch key the phone holds, with the content key and the associated data that [The envelope](#the-envelope) gives. It is at most 64 KiB. Its plaintext is UTF-8 JSON padded as a record's is:
+
+| Field | Holds |
+|---|---|
+| `version` | 1 |
+| `kind` | `message`, words for the session's agent, or `answer`, an answer to one of its questions or requests. A computer refuses a kind it does not know |
+| `session` | the id of the session it is written to |
+| `text` | the words |
+| `at` | the phone's local time when it was written, in RFC 3339 with its offset |
+| `after` | the id of the message before it from the same phone to the same session, absent for the first |
+
+Every device of the account holds the epoch keys, so the envelope alone does not say who wrote it. The phone therefore signs the message with both halves of its DSK, over:
+
+```
+lp("chord message sent v1") || lp(account id) || lp(message id) || lp(phone's device id) || lp(computer's device id) || written (u64) || SHA-256(envelope) || number of parts (u32) || SHA-256 of each part
+```
+
+`written` is when the message was written, by the phone's clock. A part is sealed content that belongs to a message and is stored beside it. The API takes no message with parts, so their number is 0.
+
+The API checks the signature against the DSK it holds for the phone. The computer checks it again, against the phone's certificate and the removals it knows, before it opens the envelope. A message whose signature does not verify is given to no one.
+
+### Where a message stands
+
+| State | Means |
+|---|---|
+| `arriving` | the API has the message and not all of its parts. No message is in this state while the API takes none with parts |
+| `waiting` | the API has the message, and the computer has not collected it |
+| `taken` | the computer has it |
+| `taken_back` | the phone took it back before the computer had it |
+| `refused` | the computer could not give it to anyone |
+| `expired` | its time ran out before the computer collected it |
+
+A message begins as `waiting`, or as `arriving` when it has parts, and each of the last four is an end it never leaves. The write that ends a message is conditioned on the state the message was read in, so of a claim, a take-back, a refusal and an expiry that meet, exactly one wins. Each of the others reads the message again and is answered with it as it is then.
+
+The envelope and the signature are deleted in the write that ends the message.
+
+### Requests about a message
+
+| Request | Who may call it | What it does |
+|---|---|---|
+| `POST /v1/messages` | the phone, by its signature | deposits a message |
+| `POST /v1/messages/<id>/take-back` | the phone that wrote it, by its signature | takes it back |
+| `GET /v1/messages?after=<message id>` | a computer | lists what it has to collect |
+| `GET /v1/messages?ids=<id>,<id>` | a phone | says how the messages it names stand |
+| `POST /v1/messages/<id>/claim` | the computer the message is for | takes it |
+| `POST /v1/messages/<id>/refuse` | the computer the message is for | ends it, with a sealed reason |
+
+Every answer about one message is the message as it is now, without its envelope. A request about a message that has already ended is no error: its answer says how it ended.
+
+**Depositing.** The request takes no token, since an access token lives 15 minutes and a message written without a network has to be able to leave hours later. The signature is the permission. The phone makes the whole request ready when the message is written, and sends the same bytes until it is answered. A deposit with the id and the signed bytes of a message the API holds creates nothing and is answered with that message. Other content, another phone, computer or `written` under an id in use is refused with `400 bad_request`. Someone who copies the request can only deposit the same message again.
+
+The API checks that the envelope is of version `0x01` and within its size, and can check nothing else of it.
+
+**Taking back.** This takes no token either. The phone signs with both halves of its DSK, over:
+
+```
+lp("chord message taken back v1") || lp(account id) || lp(message id) || lp(phone's device id) || lp(computer's device id) || written (u64)
+```
+
+A waiting message becomes `taken_back`. For an id the API does not hold it records the message as `taken_back`, so a deposit still on its way finds it ended. A message the computer has taken stays `taken`. The API then marks it as asked back, shows it so in the computer's listing, and hints to the computer.
+
+**Claiming.** A computer writes a message to its own disk, claims it, and gives it to the agent only when the answer is `taken`. The answer is the same when the computer claims it again, so a lost answer costs nothing. A message can also reach the computer directly over the relay, before its deposit has reached the API. The claim names the phone and `written`, and for an id the API does not hold it records the message as `taken`. The deposit that comes later is answered with the message as `taken`, and it can no longer be taken back. Claiming a message that was asked back after it was taken removes it from the listing.
+
+**Refusing.** A computer refuses a waiting message it can give to no one, such as one for a session it no longer has. The reason is an envelope of exactly 512 bytes: the JSON of `version`, which is 1, and `reason`, which is `session_gone` or `unreadable`, a byte `0x80`, and zero bytes up to 467. A phone shows a reason it does not know as a message that was refused.
+
+**Listing.** A computer gets the messages to it that wait, each with its envelope and signature, and the ones it took that were asked back. They come in the order of their ids as text, at most 200 and 4 MiB a page. `next` is there when there may be more, and is passed back as `after`. A page can hold fewer messages or none and still carry `next`. A phone names at most 100 of its own messages, and one the API does not hold is left out of the answer.
+
+**The answers**, beside those any request can get:
+
+| Request | Case | Answer |
+|---|---|---|
+| deposit | taken, or sent again | 201 with the message as it is now |
+| deposit, take-back, claim | written 30 days ago or longer, and not held | 201 for a deposit and 200 for the others, with the message as `expired`. Nothing is stored |
+| deposit, take-back, claim | written more than a day ahead of the API's time, and not held | `400 clock_skew` |
+| deposit, take-back, claim | the id is in use with another phone, computer or `written`, or was used before a reset | `400 bad_request` |
+| deposit | the id is held with other content; the message has parts; the envelope is of another version | `400 bad_request` |
+| deposit | the envelope is over 64 KiB, or the request over 96 KiB | `413 too_large` |
+| deposit, take-back, claim | a new message past a [limit](#limits) | `429 rate_limited` |
+| deposit, take-back | the signature does not verify | `401 unauthorized` |
+| deposit, take-back | the phone is not one of the account's, was removed, or the account is gone | `401 device_revoked` |
+| deposit, take-back | the computer is not one of the account's | `404 recipient_gone` |
+| claim, refuse | the phone is no longer one of the account's | `404 not_found` |
+| refuse | the message is for another computer, or is not held | `404 not_found` |
+| claim, refuse | made by a phone | `403 client_not_allowed` |
+
+### Telling the computer
+
+After a deposit, and after a message was asked back, the API publishes a `mail` frame to the computer's own topic on the relay, `chord/v1/<account>/<computer>/server`, when the relay is on for the account and the account is not blocked from it. The frame is the header alone and names no message. It is a hint: it is not signed, the phone's answer waits at most a second for it, and one that fails is logged without an id and not sent again. The computer does nothing on it but list its messages. It lists them also each time it connects to the relay, so a lost hint delays a message and loses none.
+
+### How long a message is kept
+
+| What | Kept |
+|---|---|
+| an envelope and its signature | until the message ends, and at most 30 days from the deposit |
+| the rest of a message | until 30 days after it ended |
+| a message that was claimed or taken back before its deposit | until 30 days after it was written, when a deposit of it is too old to be taken |
+| the count of an account's messages | until the UTC day it counts has ended and none waits |
+
+An ended message is kept so that a phone can learn how it ended, and so that a copy of its deposit, sent again, finds it ended. It is kept at least until that deposit is too old to be taken.
+
+| When | What happens |
+|---|---|
+| a phone is removed, or signs out | its messages are absent to the computer at once, and are never delivered. The inbox worker deletes the waiting ones within a day |
+| a computer is removed, or signs in again | the messages to it can't be collected, since its device id is gone. The phone is told `recipient_gone`, or finds the message absent |
+| a reset | every message is absent, since its generation is below the account's |
+| the account is deleted | every request is refused, and the sweep deletes the messages with the account's other items |
+| a new account key | nothing is sealed again. The keyring opens the messages that wait |
+
+Messages are not in the change feed, which would keep their times for 90 days.
+
+### What the service sees of a message
+
+**It stores** the random id, which phone wrote to which computer, when the message was written, deposited and ended and how it ended, whether it was asked back, a checksum of what the phone signed, the padded size of the envelope and, while it waits, the envelope and the signature. Of the envelope the version, the epoch and the nonce are in clear. For an account it stores how many messages it began in its latest minute and in that UTC day, and how many wait with their size.
+
+**It does not get** the words, the session, the project, whether it was a message or an answer, or why a computer refused it.
+
+Which phone wrote to which computer, and when, is something the service learns from nothing else it stores. A message can be there for 30 days and what is left of it for 30 more, so the link is kept for up to 60 days. From the time of a message and what the computer syncs just after it, the service can often tell which session the message was for, as [The privacy contract](#the-privacy-contract) says of an event.
+
+**Whoever runs the service** can withhold a message, delay it, delete it, or say that it was taken, taken back or expired when it was not. They can send the computer a message again, and the computer has to drop one whose id it has taken before. They cannot change a message, its `written` included, since the signature fails, and cannot make one, since that takes a phone's DSK.
+
+**Logged of messages:** that one was deposited, that one was refused by a limit, the inbox worker's counts, and errors of the service's own. **Never logged:** an account, device or message id, an envelope, a signature, or a request's path or body.
+
+### Which accounts have messages
+
+`GET /v1/account` says whether the service takes messages, in `messages`. Its `state` is `on`, `paused` or `off`, an enum with an unknown value that Chord reads as `off`. `on` means that the mailbox is on for the account, `off` that it is not, and `paused` that a phone keeps its messages and tries again. The API answers `on` or `off`. A service without the messages table leaves the field out.
+
+While the state is `off`, a deposit is answered `404 not_found`, and so is a claim or a take-back of a message the API does not hold. What the API holds can still be listed, claimed, refused and taken back.
+
 ## The API
 
 ### Conventions
 
-Every request carries `Chord-Version: <the app's version>`, and every one but those of the phone's side of a phone pairing and of `POST /v1/device-tickets` carries `Authorization: Bearer <access token>`. Bodies are JSON. Unknown fields are ignored in both directions, and every field added later is optional or has a default, with the one exception named in [Older and newer Chord](#older-and-newer-chord).
+Every request carries `Chord-Version: <the app's version>`, and every one but those of the phone's side of a phone pairing, of `POST /v1/device-tickets`, and of the deposit and take-back of a message carries `Authorization: Bearer <access token>`. Bodies are JSON. Unknown fields are ignored in both directions, and every field added later is optional or has a default, with the one exception named in [Older and newer Chord](#older-and-newer-chord).
 
 An error is a status and a body:
 
@@ -1475,7 +1622,7 @@ An error is a status and a body:
 | Status | `error` | When |
 |---|---|---|
 | 400 | `bad_request` | the request is malformed |
-| 400 | `clock_skew` | with `time`, the API's own: a device ticket was asked for with a time more than two minutes from it |
+| 400 | `clock_skew` | with `time`, the API's own: a device ticket was asked for with a time more than two minutes from it, or a message was written more than a day ahead of it |
 | 401 | `unauthorized` | the token is missing or invalid, or the account is gone |
 | 401 | `signed_out` | the account was signed out everywhere after this token's sign-in |
 | 401 | `device_revoked` | this device was removed |
@@ -1484,6 +1631,7 @@ An error is a status and a body:
 | 403 | `client_not_allowed` | the endpoint takes no token issued to this client |
 | 404 | `not_found` | |
 | 404 | `no_keys` | the account has no keys yet |
+| 404 | `recipient_gone` | the computer a message is for is not one of the account's |
 | 409 | `version_conflict` | with `current`, the record as it is now |
 | 409 | `keys_exist` | |
 | 409 | `schema_newer` | |
@@ -1507,7 +1655,7 @@ The body of each request and response is a type in the wire crate, named after t
 
 | Request | Body | Answer | Needs a device |
 |---|---|---|---|
-| `GET /v1/account` | | `Account`: id, created, terms version, usage, limits, settings, feed position, and whether the service has notifications | no |
+| `GET /v1/account` | | `Account`: id, created, terms version, usage, limits, settings, feed position, and whether the service has notifications and messages | no |
 | `PUT /v1/account/settings` | `AccountSettings` | `AccountSettings` | yes |
 | `POST /v1/account/sign-out-everywhere` | `SignOutEverywhere`, optional | 204 | yes |
 | `POST /v1/account/reset` | | 204 | no |
@@ -1519,7 +1667,7 @@ The API keeps a list of clients and what each is refused, with `403 client_not_a
 |---|---|
 | `chord-desktop` | `PUT` and `DELETE /v1/push/registration`, `GET /v1/notifications`, `GET /v1/notifications/<id>` |
 | `chord-remote` | `POST /v1/account/reset`, `DELETE /v1/account`, `PUT /v1/account/keys`, and what `chord-desktop` is refused |
-| `chord-phone` | `POST /v1/account/reset`, `DELETE /v1/account`, `PUT /v1/account/keys`, `POST /v1/account/keys/rotate`, `POST /v1/devices`, `POST /v1/phone-pairings`, `POST /v1/notifications`, `POST /v1/notifications/<id>/resolve` |
+| `chord-phone` | `POST /v1/account/reset`, `DELETE /v1/account`, `PUT /v1/account/keys`, `POST /v1/account/keys/rotate`, `POST /v1/devices`, `POST /v1/phone-pairings`, `POST /v1/notifications`, `POST /v1/notifications/<id>/resolve`, `POST /v1/messages/<id>/claim`, `POST /v1/messages/<id>/refuse` |
 
 `POST /v1/phone-pairings` is also refused to `chord-remote`: only `chord-desktop` adds a phone. A phone that held the account key could otherwise play both sides of a pairing, adding a second device of its own without the Touch ID or password that Add asks for, which would outlive its own removal. A machine without a screen has no one to compare the digits at it. Every other call of the desktop's side is made by the device that opened the pairing, so these are refused it too. `POST /v1/devices` and `PUT /v1/account/keys` refuse the platforms `android` and `ios` with `400 bad_request` from any client, so a phone is a device only through a phone pairing, and only a phone gets device tickets.
 
@@ -1624,6 +1772,19 @@ The calls are those of [A phone](#a-phone) and [A phone's tokens](#a-phones-toke
 | `POST /v1/notifications/<id>/seen` | | 204 |
 | `POST /v1/notifications/<id>/resolve` | | 204 |
 
+**Messages**
+
+[Requests about a message](#requests-about-a-message) says who may call each and what it checks. The routes marked no token are outside API Gateway's token check. The others need a registered device, and refuse a client the API does not know.
+
+| Request | Body | Answer | Caller |
+|---|---|---|---|
+| `POST /v1/messages` | `DepositMessage`: account, id, phone, computer, written, envelope, signature | `Message` without its envelope, 201 | no token |
+| `POST /v1/messages/<id>/take-back` | `TakeBackMessage`: account, phone, computer, written, signature | `Message` | no token |
+| `GET /v1/messages?after=<message id>` | | `MessagePage`: the messages to collect, with their envelopes and signatures, and the `after` of the next page | a computer |
+| `GET /v1/messages?ids=<id>,<id>` | | `MessagePage`: the messages named, without their envelopes | a phone |
+| `POST /v1/messages/<id>/claim` | `ClaimMessage`: phone, written | `Message` | a computer |
+| `POST /v1/messages/<id>/refuse` | `RefuseMessage`: the sealed reason | `Message` | a computer |
+
 **Transcripts and assets**
 
 | Request | Body | Answer |
@@ -1666,6 +1827,7 @@ Chord reads the feed at launch, when its window gains focus (at most every five 
 - Wire 0.4.0 adds phones: the platforms `android` and `ios`, the phone pairing's and the device ticket's requests and answers, the errors `clock_skew` and `time_reused`, the error body's `time`, and a device's `added_by`. Every addition is a new type, a new value of an enum that reads an unknown value as unknown, or optional, so the minimum Chord version does not move. A Chord built with an older wire crate shows a phone's platform as unknown, and cannot add a phone.
 - Wire 0.5.0 adds notifications: `notifications` in `Account`, the push registration, the event's requests and answers, and the content sealed in an event. Every addition is a new type or optional, so the minimum Chord version does not move. [What an older Chord does](#what-an-older-chord-does) says how the versions behave beside each other.
 - Wire 0.6.0 adds APNs to [Registrations](#registrations). A phone or host using 0.5.0 reads `apns` as `Unknown` and still reads the FCM senders. A service using 0.5.0 refuses the unknown provider. The FCM forms stay the same.
+- Wire 0.7.0 adds [Messages](#messages): `messages` in `Account`, the deposit, take-back, claim and refusal, the message and its page, the sealed content, the error `recipient_gone`, and the frame kind `mail` with its topic. Every addition is a new type, a new value of an enum that reads an unknown value as unknown, or optional, so the minimum Chord version does not move. A Chord built with an older wire crate deposits nothing, collects nothing, and drops a `mail` frame as one of a kind it does not know. A message to it waits until its time runs out.
 - A Chord ignores kinds it does not know and never deletes them. A feed change of a type it does not know is skipped.
 - Schemas are described in [Schemas](#schemas).
 
@@ -1694,15 +1856,17 @@ Per account:
 | account deletions, per GitHub user | 2 an hour |
 | notification events created | 10 a minute, 500 a UTC day |
 | changes of a phone's push registration, per phone | 10 an hour |
+| messages begun | 30 a minute, 2,000 a UTC day |
+| messages waiting | 500, 256 MiB of envelopes together |
 | a request body | 1 MiB |
 
 The records limit is set where notes and the session list never meet it. Each session is two records, its own and its notes. Fifty sessions a day for ten years is 182,500 sessions and 365,000 records, and at a few KiB a record that is under 2 GiB. A deleted record counts until the sweep removes it, 90 days after its deletion. At the limit, a write that creates a record is refused with `413 quota_exceeded`, while writes to records that exist and deletes go on, so nothing already synced stops syncing. Chord keeps what it could not send on the machine, says that the account is full and what holds the most, and sends it once there is room.
 
-The API counts writes, uploads begun, pairings, phone pairings opened, device labels written, rotations, resets and removal statements for devices that are not registered in hourly counters on the account and answers `429 rate_limited` past them. Rotations, labels and those removal statements are counted in the write that makes them, so one that is refused uses none of the limit, and a rotation refused because a device changed meanwhile can be made again at once. The others are counted when they are asked for. A push registration is counted in the write that makes it, in an hourly counter of the phone's own, and removing one is never refused. Events are counted in the write that creates them, in one item per account that holds the latest minute and day alone (see [The notifications table](#the-notifications-table)). An ended event put for a resolve of an id the API does not hold is counted as well. Past either limit the API answers `429 rate_limited`, with `retry_after` the seconds until the minute ends, or until the day does when that limit is reached as well; the host drops the event, and the session shows in the list as waiting all the same. The two figures are starting values, kept as configuration. Account deletions are counted under the `GITHUB#<hash>` partition instead, since each deletion lets the next sign-in create a new account, and a count on the account would go with it. The counters of records, bytes and assets say what the account holds now; what a reset left is counted nowhere until the sweep removes it, and the limit on resets bounds how much of it there can be.
+The API counts writes, uploads begun, pairings, phone pairings opened, device labels written, rotations, resets and removal statements for devices that are not registered in hourly counters on the account and answers `429 rate_limited` past them. Rotations, labels and those removal statements are counted in the write that makes them, so one that is refused uses none of the limit, and a rotation refused because a device changed meanwhile can be made again at once. The others are counted when they are asked for. A push registration is counted in the write that makes it, in an hourly counter of the phone's own, and removing one is never refused. Events are counted in the write that creates them, in one item per account that holds the latest minute and day alone (see [The notifications table](#the-notifications-table)). An ended event put for a resolve of an id the API does not hold is counted as well. Past either limit the API answers `429 rate_limited`, with `retry_after` the seconds until the minute ends, or until the day does when that limit is reached as well; the host drops the event, and the session shows in the list as waiting all the same. The two figures are starting values, kept as configuration. A message is counted in the write that makes its item, as events are, whether by a deposit or by a claim or take-back that came before it. Past a rate the API answers `429 rate_limited` with `retry_after` as for events. While the account has as many messages waiting as it may, or as many bytes, a deposit is answered `429 rate_limited` with `retry_after` 300, since room comes when a computer collects. The phone keeps the message and tries again. A claim, refusal or take-back of a message the API holds is never refused by a limit. Account deletions are counted under the `GITHUB#<hash>` partition instead, since each deletion lets the next sign-in create a new account, and a count on the account would go with it. The counters of records, bytes and assets say what the account holds now; what a reset left is counted nowhere until the sweep removes it, and the limit on resets bounds how much of it there can be.
 
-Some fields have limits of their own, in bytes: a device's label 1,024, a Chord version 64, a SPAKE2 message 64, an address at a push service 1,024, a notification's envelope exactly 4,096, a phone's sealed join 4,096, the sealed answer to a phone 2,048, and the sealed reveal exactly 200. A request to a route that takes no token is at most 16 KiB. Every key, signature, X-Wing ciphertext and sealed account key has its exact length and no other: an Ed25519 key 32 and signature 64, an ML-DSA-65 key 1,952 and signature 3,309, an X-Wing public key 1,216 and ciphertext 1,120, the account key sealed in a pairing 56, and the ciphertext of an account key sealed in a rotation 32. A certificate is about 8.8 KiB in JSON, a rotation statement about 7.2 KiB and a removal statement about 4.6 KiB, so a rotation that keeps 24 devices is about 260 KiB and a sign-out everywhere with 24 statements about 110 KiB, within the limit on a request body. The listing of every statement, `GET /v1/account/keys` without `after_epoch`, grows by one statement with each rotation, and the limit on rotations holds that growth to about 860 KiB a day. Only the account's own devices rotate, so a listing too large for a response, about 820 statements, harms only that account, and a reset, which removes its statements, clears it. The limit on registered devices can be set no higher than 24, because a sign-out everywhere with a statement for each device removes them all in one transaction, and a DynamoDB transaction holds 100 items.
+Some fields have limits of their own, in bytes: a device's label 1,024, a Chord version 64, a SPAKE2 message 64, an address at a push service 1,024, a notification's envelope exactly 4,096, a message's envelope 65,536, the envelope of a refusal's reason exactly 512, a phone's sealed join 4,096, the sealed answer to a phone 2,048, and the sealed reveal exactly 200. A request to a route that takes no token is at most 16 KiB, and the deposit of a message at most 96 KiB. Every key, signature, X-Wing ciphertext and sealed account key has its exact length and no other: an Ed25519 key 32 and signature 64, an ML-DSA-65 key 1,952 and signature 3,309, an X-Wing public key 1,216 and ciphertext 1,120, the account key sealed in a pairing 56, and the ciphertext of an account key sealed in a rotation 32. A certificate is about 8.8 KiB in JSON, a rotation statement about 7.2 KiB and a removal statement about 4.6 KiB, so a rotation that keeps 24 devices is about 260 KiB and a sign-out everywhere with 24 statements about 110 KiB, within the limit on a request body. The listing of every statement, `GET /v1/account/keys` without `after_epoch`, grows by one statement with each rotation, and the limit on rotations holds that growth to about 860 KiB a day. Only the account's own devices rotate, so a listing too large for a response, about 820 statements, harms only that account, and a reset, which removes its statements, clears it. The limit on registered devices can be set no higher than 24, because a sign-out everywhere with a statement for each device removes them all in one transaction, and a DynamoDB transaction holds 100 items.
 
-In front of that are three coarser bounds. CloudFront's web ACL limits each IP address to 100 requests in five minutes on `/connect/*` and `/auth/*`, of which 10 on `/connect/device` and `/connect/verify` together, and 1,500 on `/v1/*`, of which 600 on the routes that take no token, the phone's side of a phone pairing and `/v1/device-tickets`, matching each path URL-decoded, normalized and in any case, since the issuer matches its paths in any case. Each HTTP API throttles its stage to a burst of 2,000 and 1,000 requests a second; that throttle is one bucket for every caller, so it is set well above ordinary traffic and is there to bound cost, not to be fair. When the deployment reserves concurrency, each function has a reserved concurrency, which is the ceiling on what a flood can cost. When it does not, the functions share the account's concurrency limit, so a flood on one can use it up and throttle the others; the web ACL, the stage throttle and that limit are then the bounds. The reservation is to be switched on once the account's limit allows it.
+In front of that are three coarser bounds. CloudFront's web ACL limits each IP address to 100 requests in five minutes on `/connect/*` and `/auth/*`, of which 10 on `/connect/device` and `/connect/verify` together, and 1,500 on `/v1/*`, of which 600 on the paths of the routes that take no token: the phone's side of a phone pairing, `/v1/device-tickets`, `/v1/messages` and the take-back of a message. The listing of messages takes a token and is counted with them, since it shares the path of the deposit. The limits match each path URL-decoded, normalized and in any case, since the issuer matches its paths in any case. Each HTTP API throttles its stage to a burst of 2,000 and 1,000 requests a second; that throttle is one bucket for every caller, so it is set well above ordinary traffic and is there to bound cost, not to be fair. When the deployment reserves concurrency, each function has a reserved concurrency, which is the ceiling on what a flood can cost. When it does not, the functions share the account's concurrency limit, so a flood on one can use it up and throttle the others; the web ACL, the stage throttle and that limit are then the bounds. The reservation is to be switched on once the account's limit allows it.
 
 ## Storage
 
@@ -1833,9 +1997,25 @@ Every item but `STOP` carries `due_pk = DUE`, its `due`, and a `ttl` an hour aft
 
 Creating an event is one transaction: a check that `META` is there with the generation read, a check of the host's `DEVICE` item, a put of the event on the condition that no item has its id or that the one there is absent to every read, the new `COUNT` on the condition that it is as it was read, and a put of the `OUTBOX` item. Resolving an id the account does not hold is the same transaction, with the event `resolved` and without an envelope, and with no `OUTBOX` item. Marking an event seen or resolved is one transaction too: a check of the caller's `DEVICE` item, and an update that moves the state forward and removes the envelope.
 
+### The messages table
+
+Messages are in a DynamoDB table of their own, with the keys, the `ttl` and the `due` index of the notifications table, and like it without point-in-time recovery, a backup or a stream, so nothing keeps an envelope that is deleted.
+
+| `pk` | `sk` | Holds | Due |
+|---|---|---|---|
+| `ACCOUNT#<id>` | `MESSAGE#<message>` | the phone's device id as `from`, the computer's as `to`, state, written, created, expires, the account's `gen` when it was created, the size of the envelope, `digest`, the SHA-256 of the bytes the phone signed, `reason`, the sealed reason of a refused message, and `take_back` when it was asked back after it was taken | while it waits, a day after it was created or last visited and at `expires`; once ended, at `expires` |
+| `ACCOUNT#<id>` | `MAIL#<computer>#<message>` | what the computer has to collect: `from`, written, created, expires, `gen`, and for a waiting message the envelope as `sealed` and the signature. Without an envelope it says that a message the computer took was asked back | |
+| `ACCOUNT#<id>` | `COUNT` | the latest minute and UTC day in which the account began a message and how many it began in each, as for events, `gen`, and as `waiting` and `bytes` how many messages of that generation wait and the bytes of their envelopes | when that day ends, and then once a day while a message waits |
+
+The envelope is in an item of its own so that a computer's listing reads what waits for it and none of what has ended. The listing reads the table and not an index, so it holds every message whose deposit was answered before the listing began. `expires` is when a waiting message runs out, and once a message has ended, when it is deleted. `ttl` follows the end alone and not the daily visit, so a worker that stands still loses no message. A `MAIL` item has no `due`: it goes in the write that ends its message, or with the ended message when it says that it was asked back.
+
+A message whose `gen` is below the account's `generation`, or whose phone or computer has no `DEVICE` item, is absent to every read.
+
+Beginning a message is one transaction: checks that `META` is there with the generation read and that both `DEVICE` items are there, a put of the message on the condition that no item has its id, the `COUNT` on the condition that its rates are as they were read and that there is room, and for a deposit the `MAIL` item. Ending a waiting message is one transaction too: the two device checks, a put of the ended message on the condition that the item is still in the state it was read in, the deletion of its `MAIL` item, and the `COUNT` lowered. A transaction that fails on a condition is tried again from new reads, up to eight times.
+
 ### The sweep
 
-The sweep is a function of its own, made from the API's program, which runs every hour on a schedule. It reads the `sweep` index for items due and, for each account: raises the feed floor to the first feed item younger than 89 days, removes transcripts past the account's retention, searches the next part of the account's objects for ones no item names, and sets the next visit a day later once no transcript past the retention is left. The daily search lists the account's keys in order from `orphans_after` in `META`, reads the items each key could be named by in one batch per page, and deletes the keys none of them names, as the `RESET` item's search does. It handles what the visit's bound leaves after the retention, sets `orphans_after` to the last key it listed, and removes it on the visit whose listing reaches the end, so the next search starts from the first key again. For each deleted record that is due it deletes the item and lowers `records` by one, in one transaction on the conditions that the item is still a deleted record, that its `gen` is the account's `generation`, and that `META` still has that generation; a deleted record of an earlier generation is left to the `RESET` item. For each `RESET` item that is due it deletes the account's `REC`, `HIST`, `FEED`, `ROTATION`, `REMOVAL`, `PAIRING`, `TRANSCRIPT`, `SEG` and `ASSET` items whose `gen` is below the `RESET` item's, each on the condition that its `gen` is still below it, then each object that no item left names, then the `RESET` item. It finds those objects by listing the account's keys in order from where the `RESET` item says the last visit stopped, reading the items each key could be named by in one batch per page, and deleting the keys none of them names; it deletes the `RESET` item on the visit whose listing reaches the end. It changes no counter in doing so, since the reset emptied them, and touches no `META`, `KEYS`, `DEVICE`, `REVOKED` or `RATE` item. For each due `TRIM` item it deletes the segments of the transcript's earlier lives and those before its first, with their objects, reading only those, since they sort below every segment the transcript holds; once none are left it deletes the `TRIM` item on the condition that it is still due when it was read, so a removal or base since puts it again for later. `UPLOAD` and `TRIM` items carry no `gen` and outlive a reset, since each is what leads to objects. An `UPLOAD` item is written over freely, and the sweep conditions its deletion on the upload it names and on `sweep_due`, never on a generation; a `TRIM` item whose transcript is of an earlier generation is deleted with nothing else, as the `RESET` item removes those segments. For each due `UPLOAD` item it deletes the item alone when what it was begun for was committed with it; otherwise it deletes the segment or asset item, in a transaction on the conditions that it is still begun with that upload and the `UPLOAD` item is still due when it was read, then the object, then the `UPLOAD` item. For each `PURGE` item it deletes the account's remaining objects and items, those in the notifications table included, and deletes the `PURGE` item once a visit finds nothing left.
+The sweep is a function of its own, made from the API's program, which runs every hour on a schedule. It reads the `sweep` index for items due and, for each account: raises the feed floor to the first feed item younger than 89 days, removes transcripts past the account's retention, searches the next part of the account's objects for ones no item names, and sets the next visit a day later once no transcript past the retention is left. The daily search lists the account's keys in order from `orphans_after` in `META`, reads the items each key could be named by in one batch per page, and deletes the keys none of them names, as the `RESET` item's search does. It handles what the visit's bound leaves after the retention, sets `orphans_after` to the last key it listed, and removes it on the visit whose listing reaches the end, so the next search starts from the first key again. For each deleted record that is due it deletes the item and lowers `records` by one, in one transaction on the conditions that the item is still a deleted record, that its `gen` is the account's `generation`, and that `META` still has that generation; a deleted record of an earlier generation is left to the `RESET` item. For each `RESET` item that is due it deletes the account's `REC`, `HIST`, `FEED`, `ROTATION`, `REMOVAL`, `PAIRING`, `TRANSCRIPT`, `SEG` and `ASSET` items whose `gen` is below the `RESET` item's, each on the condition that its `gen` is still below it, then each object that no item left names, then the `RESET` item. It finds those objects by listing the account's keys in order from where the `RESET` item says the last visit stopped, reading the items each key could be named by in one batch per page, and deleting the keys none of them names; it deletes the `RESET` item on the visit whose listing reaches the end. It changes no counter in doing so, since the reset emptied them, and touches no `META`, `KEYS`, `DEVICE`, `REVOKED` or `RATE` item. For each due `TRIM` item it deletes the segments of the transcript's earlier lives and those before its first, with their objects, reading only those, since they sort below every segment the transcript holds; once none are left it deletes the `TRIM` item on the condition that it is still due when it was read, so a removal or base since puts it again for later. `UPLOAD` and `TRIM` items carry no `gen` and outlive a reset, since each is what leads to objects. An `UPLOAD` item is written over freely, and the sweep conditions its deletion on the upload it names and on `sweep_due`, never on a generation; a `TRIM` item whose transcript is of an earlier generation is deleted with nothing else, as the `RESET` item removes those segments. For each due `UPLOAD` item it deletes the item alone when what it was begun for was committed with it; otherwise it deletes the segment or asset item, in a transaction on the conditions that it is still begun with that upload and the `UPLOAD` item is still due when it was read, then the object, then the `UPLOAD` item. For each `PURGE` item it deletes the account's remaining objects and items, those in the notifications table and the messages table included, and deletes the `PURGE` item once a visit finds nothing left.
 
 Nothing that leads the sweep to an object comes due while a URL to put that object may still be used: an `UPLOAD` item, a `TRIM` item, a `RESET` item and a `PURGE` item are each due no sooner than 16 minutes after the last URL issued for what they cover. A PUT that S3 accepted before its URL expired can still end later, after the item that named its object is gone; the daily search finds such an object within the days its listing of the account takes, and deletes it. Every object is put after the item that names it is written, and an item goes only after its object, so the search can run while URLs are in use and an object it finds unnamed is always one left over. The sweep deletes an object before the item that names it, and every deletion is conditioned on what was read. The one exception is a deleted account's items, which the `PURGE` duty deletes without a condition: with `META` gone no request writes to the partition. A run stopped at any point therefore leaves items that are still due and an object at most already gone, and the next run goes on from there. A visit handles at most 2,000 items or objects and leaves the rest due, and a run makes at most 5,000 visits and starts none after 240 seconds. The API never deletes an object; the sweep's role is the only one that may.
 
@@ -1864,19 +2044,21 @@ The CDK app, in C#, has two stacks.
 - **The edge stack**, in us-east-1: the certificate for `<domain>`, the web ACL, which keeps no log, samples no request and answers a caller past one of its [limits](#limits) with 429, and the budgets of the relay and of notifications, since AWS Budgets is not in eu-north-1, each with an SNS topic for its notifications.
 - **The main stack**, in eu-north-1: the account table and the issuer's tables, the bucket, the KMS signing key, the KMS key that wraps the Data Protection key ring, the secrets (the GitHub hash key, 32 random letters and digits whose ASCII bytes are the key, generated once and retained, the GitHub App credentials, and the origin secret), the issuer's and the API's functions and their HTTP APIs, the sweep's function and its hourly schedule, the issuer's device code prune and its schedule of five minutes, the pages bucket and its content, the CloudFront distribution, the Route 53 records, a metric filter on the issuer's log that counts unknown device codes with its alarm, and the relay: the authorizer's function, the IoT authorizer that calls it with token signing off, the permission for IoT to invoke it, a certificate for `relay.<domain>` in eu-north-1, the IoT domain configuration with the authorizer as its default, overriding turned off and the TLS 1.3 security policy, its Route 53 record, which points at the AWS account's IoT data endpoint, the CloudWatch alarms and an SNS topic for them, and the role the block workflow runs as, which GitHub's OIDC provider lets only the stage's environment of this repository assume and which may only write `relay_blocked` in `META`, query the keys under an `ACCOUNT#` partition and call `DeleteConnection`. A stage other than production also has the bucket that holds the OpenTofu state of what Google holds for the push proof, which no function or role of the service may reach, and the relay probe's role, which may sign with the stage's signing key and write the probe's own two accounts, and can have a function, off unless asked for, that shows its role can send through Firebase Cloud Messaging without a stored Google key. Nothing invokes that function but the role the Push proof workflow assumes, which GitHub's OIDC provider lets only the stage's environment of this repository assume and which may only invoke it. The function runs as the notification sender's role, since Google trusts that role by name, and has the following access in common with it: read `META`, `DEVICE` and `REVOKED` items in the account table for their keys, `generation`, `push` and `ttl`, and remove `push` from a `DEVICE` item; read the stop switch and every attribute of an event but its envelope in the notifications table; receive, delete and hide messages of the notifications queue; and write the sender's log and its own. It writes nothing to a table or the queue itself. The [push proof](push-proof.md) describes it. The Deploy dev workflow applies what Google holds, with a login that Google gives to the dev environment alone and the deploy role, which that bucket's policy lets touch only the state object and its lock file.
 
+The main stack also holds the messages table of [Messages](#messages), which the API, the sweep and the inbox worker reach in the accounts' partitions alone. The mailbox is on only for the accounts the deployment lists.
+
 The main stack also holds what [Notifications](#notifications) needs: the notifications table, the queue and its dead-letter queue, both encrypted with SQS's own keys, the sender's function, which takes at most five messages at once, the inbox worker and its schedule of a minute, alarms on the depth of the dead-letter queue, on the sender's failures, on provider and credential refusals and on the inbox worker as [The inbox worker](#the-inbox-worker) says, and the role of the workflow that sets the stop switch, which may write items in the partition `SENDER`, with no attribute but the keys and `stopped`, and read the main stack's outputs to find the table. IAM cannot narrow the grant to the one sort key `STOP`, and nothing reads any other item in that partition. A stage has the queue and sender when it has a Firebase project or at least one configured APNs environment. Each Apple key is in a separate secret in the stage’s Secrets Manager. The owner supplies the secret before configuring its ARN and app topic. The API can describe the named secrets. Only the sender can read their values. Its role allows this only for calls with the sender function’s ARN as their source, so the push proof cannot read them. The sender's role has a fixed name, since Google trusts it by name, and the push proof's function, where there is one, runs as it too. It may read `META`, `DEVICE` and `REVOKED` items in the account table and remove `push` from a `DEVICE` item, and may read the stop switch and every attribute of an event but its envelope. The API's role may put messages on the queue and not take them, and may write the accounts' partitions of the notifications table and not the stop switch. A budget in the edge stack, of 50 dollars a month, covers the table, the queues and the two functions by a cost tag they share, and notifies the operators when the actual cost passes 80% of it and when the forecast passes all of it. The tag counts only once it is activated as a cost allocation tag, by hand, once for each AWS account, after the first deploy that tags a resource and once billing lists the key, up to a day later; until then the budget counts nothing. What notifications add to the API's own function and the account table is not told apart in AWS's bill and is outside it.
 
 Notifications are on only for the accounts the deployment lists, and `GET /v1/account` gives the state `off` to every other account, so no phone of it registers and no event of it is taken. Synthesis refuses a list of accounts on a stage without a sender or when the privacy page lacks a marked entry for any configured provider. The page says what each gets as described in [The privacy contract](#the-privacy-contract).
 
 On the pages path alone, CloudFront functions serve `/` from `index.html` and a path such as `/sign-in` from `sign-in.html`, and answer a path with no file with `404.html` and the status 404. The error answers of the issuer and the API pass through unchanged. The pages are sent with a content security policy that allows no script and nothing from another origin. Its `form-action` names the account's own origin, `https://github.com` and `http://127.0.0.1:*`, because a browser may apply it to every redirect that follows a form post, and signing in redirects to GitHub and to Chord's loopback. The icon has a policy of its own, which allows its inline style.
 
-The functions run on `provided.al2023` on arm64. The API is a static musl binary, and the sweep's and the relay authorizer's functions are made from the same one. The authorizer has 256 MB and five seconds, the most IoT waits for it; at 256 MB a new instance answers its first connect in about 0.4 seconds, against 0.8 at 128 MB. The API's role may call IoT's `DeleteConnection` on any client and publish to `chord/v1/*/all/server`, and nothing else in IoT. The deployment does not create IoT's logging setting, which is one for the AWS account and region, and leaves it off. The sweep has five minutes to run in and is called with the event `{"source":"chord.sweep"}`. The API's function has 29 seconds, since API Gateway gives up on a request after 30.
+The functions run on `provided.al2023` on arm64. The API is a static musl binary, and the sweep's and the relay authorizer's functions are made from the same one. The authorizer has 256 MB and five seconds, the most IoT waits for it; at 256 MB a new instance answers its first connect in about 0.4 seconds, against 0.8 at 128 MB. The API's role may call IoT's `DeleteConnection` on any client and publish to `chord/v1/*/*/server`, the topics no device may publish to, and nothing else in IoT. The deployment does not create IoT's logging setting, which is one for the AWS account and region, and leaves it off. The sweep has five minutes to run in and is called with the event `{"source":"chord.sweep"}`. The API's function has 29 seconds, since API Gateway gives up on a request after 30.
 
 The issuer is published with Native AOT for `provided.al2023`, for its start time. OpenIddict, ASP.NET Data Protection and the DynamoDB stores lean on reflection, and the signing goes through a custom provider, yet the publish gives no trim or AOT warnings. It treats them as errors, and CI runs it on every change. That the binary runs a token round trip under the Lambda runtime emulator (pushed request, sign-in, code, tokens signed through the KMS signature provider, and refresh) was shown once by hand on 2026-11-29. That API Gateway's authorizer accepts those tokens is shown at the first deployment.
 
 What the relay relies on IoT Core for was shown against a test deployment in eu-north-1 on 2026-12-12: a device cannot publish to, subscribe to or receive from another account's topics, publish as another device, or connect with another device's client id; a refresh hands the authorizer the token given at the connect, and a refusal at a refresh closes the connection at once; `DeleteConnection` closes a connection within a second; a second connect with the same client id closes the first and works; and frames arrived out of order but none was lost or repeated over 4,800 frames at QoS 0.
 
-The API's HTTP API checks the token on every route but those of the phone's side of a phone pairing and `POST /v1/device-tickets`, which reach the function without it. The function refuses a token on none of those and needs none, and holds them to their own body limit. The issuer's role may get and delete `TICKET` items in the account table, as it may the `POLL` items, and the issuer registers `chord-phone` when it starts, as it does the other clients.
+The API's HTTP API checks the token on every route but those of the phone's side of a phone pairing, `POST /v1/device-tickets`, and the deposit and take-back of a message, which reach the function without it. The function refuses a token on none of those and needs none, and holds them to their own body limit. The issuer's role may get and delete `TICKET` items in the account table, as it may the `POLL` items, and the issuer registers `chord-phone` when it starts, as it does the other clients.
 
 In the same way, the first thing proved in the API is the presigned PUT: that S3 refuses an upload whose length or SHA-256 differs from what was signed, and accepts one that matches.
 
@@ -1892,11 +2074,11 @@ Nothing is deployed from a laptop. The Deploy workflow builds the API and the is
 
 ### The server
 
-Whoever runs the server, or reaches its AWS account, sees: account ids, the GitHub hash and the key that makes it, so they can tell whether a given GitHub account has an account; when each device registered and was last seen, with its platform and Chord version; the kinds, ids, versions, sizes and write times of records; the size, segment count and upload times of each session's transcript; pairing times, phone pairings included, with the phone's platform and Chord version from the answer on; the removal log, which names which device removed which and when; through the relay, which devices are connected and when, which of them let themselves be opened and which versions each speaks, which device sends frames to which, whether a session is of Chord's protocol or a check, and the size and time of every frame; what [The privacy contract](#the-privacy-contract) lists for notifications; and the IP addresses of requests and relay connections as they pass, which no table or log keeps. Frame sizes and times show the rhythm of use, and in a terminal the rhythm of typing, since a keystroke goes at once; batching blurs streamed output and not keystrokes. Anyone on the network between a device and the relay sees the same sizes and times, since TLS does not hide them.
+Whoever runs the server, or reaches its AWS account, sees: account ids, the GitHub hash and the key that makes it, so they can tell whether a given GitHub account has an account; when each device registered and was last seen, with its platform and Chord version; the kinds, ids, versions, sizes and write times of records; the size, segment count and upload times of each session's transcript; pairing times, phone pairings included, with the phone's platform and Chord version from the answer on; the removal log, which names which device removed which and when; through the relay, which devices are connected and when, which of them let themselves be opened and which versions each speaks, which device sends frames to which, whether a session is of Chord's protocol or a check, and the size and time of every frame; what [The privacy contract](#the-privacy-contract) lists for notifications; which phone left a message for which computer, when and of what size, and what became of it, as [What the service sees of a message](#what-the-service-sees-of-a-message) lists; and the IP addresses of requests and relay connections as they pass, which no table or log keeps. Frame sizes and times show the rhythm of use, and in a terminal the rhythm of typing, since a keystroke goes at once; batching blurs streamed output and not keystrokes. Anyone on the network between a device and the relay sees the same sizes and times, since TLS does not hide them.
 
 A compressed frame's size also says how well its records compressed. Someone who sees sizes and can put text of their choosing into the same frame as a secret, such as lines in a log a terminal prints beside a token, can in principle learn the secret a little at a time from how the size changes over many such frames, as attacks on compression before encryption in TLS did. The exposure is held to frames of more than one unit, the bulk that [Sealing](#sealing) describes, and to records within one frame. See the open questions.
 
-They cannot read any record, label, transcript, asset, notification or relay frame, cannot derive the account key, and cannot forge a record or a frame, because the envelopes and frames are authenticated and bound to their place. A relay session's keys come from an exchange signed by both devices' DSKs and from an ephemeral key that is thrown away, so a server that records frames cannot open them later even with a device's keys.
+They cannot read any record, label, transcript, asset, notification, message or relay frame, cannot derive the account key, and cannot forge a record, a message or a frame, because the envelopes and frames are authenticated and bound to their place. A relay session's keys come from an exchange signed by both devices' DSKs and from an ephemeral key that is thrown away, so a server that records frames cannot open them later even with a device's keys.
 
 Through the relay they can drop, delay, reorder or repeat frames. A repeated frame is dropped by its counter, and a gap that does not fill closes the session, which Chord resumes as after any dropped connection, so what they get is a session that fails, never one that delivers something out of place. They can hold back the nudges from the API, which only makes machines read the feed later, and the unauthenticated refusal of an `open`, which only ends a handshake they could have stopped anyway.
 
@@ -1922,7 +2104,7 @@ Opening a machine is running commands on it, by design. Who may do it rests on c
 
 ### Someone with a stolen access token
 
-An access token lets them connect to the relay as its device until it expires, within 15 minutes, and not refresh it; a connection made in its last five minutes lasts up to five minutes past it, since the broker cuts a connection no sooner than that. They can receive the frames sent to that device, which they cannot open, and the account's `here` frames, which say little beyond what the device list says. They cannot open or answer a session, which needs the device's DSK, nor publish a `here` as the device. Their connection takes the client id over from the device's own, and the device takes it back when it reconnects, so for as long as the token lives they can keep the device off the relay. What the token gives them of notifications is in [The privacy contract](#the-privacy-contract).
+An access token lets them connect to the relay as its device until it expires, within 15 minutes, and not refresh it; a connection made in its last five minutes lasts up to five minutes past it, since the broker cuts a connection no sooner than that. They can receive the frames sent to that device, which they cannot open, and the account's `here` frames, which say little beyond what the device list says. They cannot open or answer a session, which needs the device's DSK, nor publish a `here` as the device. Their connection takes the client id over from the device's own, and the device takes it back when it reconnects, so for as long as the token lives they can keep the device off the relay. What the token gives them of notifications is in [The privacy contract](#the-privacy-contract). With a phone's token they can see how a message stands when they know its id, and can neither deposit one nor take one back, which needs the phone's DSK. With a computer's they can list the messages to it, whose envelopes they cannot open, and claim or refuse them, which keeps them from the computer: it finds a message it never got as `taken`. The phone then shows a message as taken that no agent was given.
 
 ### Someone signed in to the GitHub account
 
@@ -1954,11 +2136,11 @@ A phone joins without a GitHub sign-in, so anyone at a computer that is signed i
 
 ### Someone with a stolen phone
 
-A phone keeps the account key, its device keys and its last access token, in the phone's own protected store, and no refresh token. Someone who can open that store can read everything synced, ask for tickets and open every machine of the account that lets itself be opened, as with a stolen machine. Removing the phone from another device stops its tickets and its access token at once, at the API and on the relay, as [Removal](#removal) describes, and a new account key is suggested as for any lost device. A thief without that store has nothing the server takes. What a locked phone shows, and what a removed one can still get, is in [The privacy contract](#the-privacy-contract).
+A phone keeps the account key, its device keys and its last access token, in the phone's own protected store, and no refresh token. Someone who can open that store can read everything synced, ask for tickets, leave messages for the account's computers in the person's name, and open every machine of the account that lets itself be opened, as with a stolen machine. Removing the phone from another device stops its tickets and its access token at once, at the API and on the relay, as [Removal](#removal) describes, and a new account key is suggested as for any lost device. A thief without that store has nothing the server takes. What a locked phone shows, and what a removed one can still get, is in [The privacy contract](#the-privacy-contract).
 
 ### Someone with the account key alone
 
-Without the GitHub account they cannot fetch anything: every request needs a token apart from those of a phone pairing and a device ticket, which need a pairing a desktop opened or a device's signing key, and the data endpoints need a registered device. With the GitHub account as well they can register a device and read everything, and open every machine of the account that lets itself be opened, so a person who thinks their key has been seen makes a new one, and looks through the list of machines that will keep it for one they do not know. A host's notice the first time a device opens it is where such a device shows itself first.
+Without the GitHub account they cannot fetch anything: every request needs a token apart from those of a phone pairing, a device ticket and a phone's deposit or take-back of a message, which need a pairing a desktop opened or a device's signing key, and the data endpoints need a registered device. With the GitHub account as well they can register a device and read everything, and open every machine of the account that lets itself be opened, so a person who thinks their key has been seen makes a new one, and looks through the list of machines that will keep it for one they do not know. A host's notice the first time a device opens it is where such a device shows itself first.
 
 ## Open questions
 

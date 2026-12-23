@@ -157,6 +157,20 @@ Session record writes are the largest single item: 15,000 writes of 47 units are
 - **WAF** is $8 of the fixed cost and $0.05 of the Power User's requests. A CloudFront flat-rate plan includes WAF, and its free plan allows 1 million requests a month, about 12 Power Users. Whether it supports the rate-based rules and this setup was not checked.
 - **KMS calls** are 4% of the Power User's cost. Reusing the public key and the decrypted key ring while the issuer stays warm lowers them further.
 
+## Messages
+
+What a [message](design.md#messages) from a phone adds, on top of everything above. These are estimates from the prices above for a message of a few hundred words, and nothing was measured.
+
+| One message | Assumed | $ per million |
+|---|---|---:|
+| Requests | 4: the deposit, the computer's listing, its claim and the phone's look at how it stands, at $3.06 in front of the function and $0.20 for its time | 13 |
+| DynamoDB writes | about 45 units: transactions count twice, and most is the envelope with its signature, 5 KB, put and then deleted | 30 |
+| DynamoDB reads | about 25 units | 3 |
+| Hint over the relay | 2 messages, one in and one out | 2 |
+| **Sum** | | **about 50** |
+
+A message is therefore about $0.00005: $0.15 a month at 100 messages a day, and $0.03 at 20. One that waits costs a few units more for each day. Storage is next to nothing, since an envelope goes when its message is taken. The most an account may have waiting, 256 MiB, is about $0.07 a month.
+
 ## Fixed costs
 
 | Item | Today | From 2027-02-01 |

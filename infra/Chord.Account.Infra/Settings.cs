@@ -16,7 +16,8 @@ namespace Chord.Account.Infra;
 /// <c>relayAccounts</c> context value lists, and for none when it is not given. The <c>deployRole</c> context value
 /// is the ARN of the role the deploy workflow runs as, which the OpenTofu state bucket's policy grants its access.
 /// Notifications are on only for the accounts the <c>notificationAccounts</c> context value lists, and for none when it
-/// is not given; <see cref="Checks"/> refuses a list on a stage that may not turn them on.
+/// is not given; <see cref="Checks"/> refuses a list on a stage that may not turn them on. The mailbox is on only for
+/// the accounts the <c>messageAccounts</c> context value lists, and for none when it is not given.
 /// </remarks>
 internal sealed partial record Settings(
     string Stage,
@@ -36,6 +37,7 @@ internal sealed partial record Settings(
     bool PushProof,
     string? DeployRole,
     string NotificationAccounts,
+    string MessageAccounts,
     Firebase? Firebase,
     Apns[] Apple)
 {
@@ -94,6 +96,7 @@ internal sealed partial record Settings(
         var listed = relayAccounts.Split(',', StringSplitOptions.RemoveEmptyEntries);
 
         var notificationAccounts = Accounts(app, "notificationAccounts");
+        var messageAccounts = Accounts(app, "messageAccounts");
 
         if (relayProbe && relayAccounts != "*")
         {
@@ -127,6 +130,7 @@ internal sealed partial record Settings(
             pushProof,
             deployRole,
             notificationAccounts,
+            messageAccounts,
             firebase,
             AppleSettings(app, stage).ToArray());
     }
@@ -168,7 +172,7 @@ internal sealed partial record Settings(
         if (value != "*" && !listed.All(AccountId().IsMatch))
         {
             throw new InvalidOperationException(
-                $"The {name} context value is * or account ids separated by commas, not '{value}'.");
+                $"The {name} context value is * or account ids separated by commas. The value is not shown, since the log is public.");
         }
 
         return value == "*" ? "*" : string.Join(',', listed);

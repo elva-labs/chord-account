@@ -7,6 +7,7 @@ mod changes;
 mod devices;
 mod history;
 mod keys;
+mod messages;
 mod notifications;
 mod pairings;
 mod phone_pairings;
@@ -20,7 +21,7 @@ use chord_account_wire::{CHORD_VERSION_HEADER, Id};
 
 use crate::App;
 use crate::auth::{self, Caller};
-use crate::config::{OPEN_REQUEST_BYTES, REQUEST_BYTES};
+use crate::config::{DEPOSIT_REQUEST_BYTES, OPEN_REQUEST_BYTES, REQUEST_BYTES};
 use crate::error::{ApiError, Result};
 use crate::http::{Client, Request, Response, same_secret};
 use crate::version;
@@ -131,6 +132,11 @@ enum Endpoint {
     GetNotification,
     SeeNotification,
     ResolveNotification,
+    DepositMessage,
+    TakeBackMessage,
+    ListMessages,
+    ClaimMessage,
+    RefuseMessage,
 }
 
 impl Endpoint {
@@ -148,7 +154,9 @@ impl Endpoint {
             | Self::JoinPhonePairing
             | Self::PollPhonePairing
             | Self::FinishPhonePairing
-            | Self::CreateTicket => Needs::Nothing,
+            | Self::CreateTicket
+            | Self::DepositMessage
+            | Self::TakeBackMessage => Needs::Nothing,
             _ => Needs::Device,
         }
     }
@@ -156,7 +164,8 @@ impl Endpoint {
     /// Whether the endpoint refuses a token issued to `client`. A phone is
     /// added by `chord-desktop` alone, so opening a phone pairing is refused
     /// to a client the API does not know too. So are the notification
-    /// endpoints, each of which names the clients that may call it.
+    /// and message endpoints, each of which names the clients that may call
+    /// it.
     fn refuses(self, client: Client) -> bool {
         match client {
             Client::Desktop => self.is_for_phones(),
@@ -177,6 +186,8 @@ impl Endpoint {
                     | Self::OpenPhonePairing
                     | Self::CreateNotification
                     | Self::ResolveNotification
+                    | Self::ClaimMessage
+                    | Self::RefuseMessage
             ),
             Client::Other => {
                 self.is_for_phones()
@@ -186,6 +197,9 @@ impl Endpoint {
                             | Self::CreateNotification
                             | Self::SeeNotification
                             | Self::ResolveNotification
+                            | Self::ListMessages
+                            | Self::ClaimMessage
+                            | Self::RefuseMessage
                     )
             }
         }
@@ -265,6 +279,11 @@ fn route(method: &str, segments: &[&str]) -> Option<Endpoint> {
         ("GET", ["notifications", _]) => GetNotification,
         ("POST", ["notifications", _, "seen"]) => SeeNotification,
         ("POST", ["notifications", _, "resolve"]) => ResolveNotification,
+        ("POST", ["messages"]) => DepositMessage,
+        ("GET", ["messages"]) => ListMessages,
+        ("POST", ["messages", _, "take-back"]) => TakeBackMessage,
+        ("POST", ["messages", _, "claim"]) => ClaimMessage,
+        ("POST", ["messages", _, "refuse"]) => RefuseMessage,
         _ => return None,
     })
 }
@@ -357,7 +376,9 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         AnswerPhonePairing => phone_pairings::answer(&context, parse_id(path[1])?).await,
         CancelPhonePairing => phone_pairings::cancel(&context, parse_id(path[1])?).await,
         OfferPhonePairing | JoinPhonePairing | PollPhonePairing | FinishPhonePairing
-        | CreateTicket => Err(ApiError::internal("a route without a token took one")),
+        | CreateTicket | DepositMessage | TakeBackMessage => {
+            Err(ApiError::internal("a route without a token took one"))
+        }
         ListTranscripts => transcripts::list(&context).await,
         GetTranscript => transcripts::get(&context, parse_id(path[1])?).await,
         DeleteTranscript => transcripts::delete(&context, parse_id(path[1])?).await,
@@ -382,6 +403,9 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         GetNotification => notifications::get(&context, parse_id(path[1])?).await,
         SeeNotification => notifications::see(&context, parse_id(path[1])?).await,
         ResolveNotification => notifications::resolve(&context, parse_id(path[1])?).await,
+        ListMessages => messages::list(&context).await,
+        ClaimMessage => messages::claim(&context, parse_id(path[1])?).await,
+        RefuseMessage => messages::refuse(&context, parse_id(path[1])?).await,
     }
 }
 
@@ -392,8 +416,15 @@ async fn answer_open(
     endpoint: Endpoint,
     path: &[&str],
 ) -> Result<Response> {
-    if request.body.len() > OPEN_REQUEST_BYTES {
-        return Err(ApiError::too_large("The request body is over 16 KiB."));
+    let most = match endpoint {
+        Endpoint::DepositMessage => DEPOSIT_REQUEST_BYTES,
+        _ => OPEN_REQUEST_BYTES,
+    };
+    if request.body.len() > most {
+        return Err(ApiError::too_large(format!(
+            "The request body is over {} KiB.",
+            most >> 10
+        )));
     }
     match endpoint {
         Endpoint::OfferPhonePairing => phone_pairings::offer(app, parse_id(path[1])?).await,
@@ -403,6 +434,8 @@ async fn answer_open(
             phone_pairings::finish(app, request, parse_id(path[1])?).await
         }
         Endpoint::CreateTicket => tickets::create(app, request).await,
+        Endpoint::DepositMessage => messages::deposit(app, request).await,
+        Endpoint::TakeBackMessage => messages::take_back(app, request, parse_id(path[1])?).await,
         _ => Err(ApiError::unauthorized()),
     }
 }
@@ -471,6 +504,12 @@ mod tests {
             Some(Endpoint::SeeNotification)
         );
         assert_eq!(route("GET", &["push", "registration"]), None);
+        assert_eq!(
+            route("POST", &["messages", "m", "take-back"]),
+            Some(Endpoint::TakeBackMessage)
+        );
+        assert_eq!(route("GET", &["messages", "m"]), None);
+        assert_eq!(route("PUT", &["messages", "m", "parts", "0"]), None);
         assert_eq!(route("POST", &["notifications", "n", "claim"]), None);
         assert_eq!(
             route("GET", &["phone-pairings", "p", "offer"]),
@@ -527,6 +566,9 @@ mod tests {
             Endpoint::GetNotification,
             Endpoint::SeeNotification,
             Endpoint::ResolveNotification,
+            Endpoint::ListMessages,
+            Endpoint::ClaimMessage,
+            Endpoint::RefuseMessage,
         ] {
             assert_eq!(endpoint.needs(), Needs::Device, "{endpoint:?}");
         }
@@ -536,6 +578,8 @@ mod tests {
             Endpoint::PollPhonePairing,
             Endpoint::FinishPhonePairing,
             Endpoint::CreateTicket,
+            Endpoint::DepositMessage,
+            Endpoint::TakeBackMessage,
         ] {
             assert_eq!(endpoint.needs(), Needs::Nothing, "{endpoint:?}");
         }

@@ -91,6 +91,8 @@ pub enum Topic {
     All { account: Id, from: Id },
     /// `chord/v1/<account>/all/server`: a nudge from the API.
     Server { account: Id },
+    /// `chord/v1/<account>/<to>/server`: a nudge from the API to one device.
+    ServerTo { account: Id, to: Id },
 }
 
 impl Topic {
@@ -109,6 +111,10 @@ impl Topic {
                 account,
                 from: from.parse().ok()?,
             }),
+            (to, SERVER) => Some(Self::ServerTo {
+                account,
+                to: to.parse().ok()?,
+            }),
             (to, from) => Some(Self::Device {
                 account,
                 to: to.parse().ok()?,
@@ -119,9 +125,10 @@ impl Topic {
 
     pub fn account(&self) -> Id {
         match *self {
-            Self::Device { account, .. } | Self::All { account, .. } | Self::Server { account } => {
-                account
-            }
+            Self::Device { account, .. }
+            | Self::All { account, .. }
+            | Self::Server { account }
+            | Self::ServerTo { account, .. } => account,
         }
     }
 
@@ -129,7 +136,7 @@ impl Topic {
     pub fn from(&self) -> Option<Id> {
         match *self {
             Self::Device { from, .. } | Self::All { from, .. } => Some(from),
-            Self::Server { .. } => None,
+            Self::Server { .. } | Self::ServerTo { .. } => None,
         }
     }
 }
@@ -140,6 +147,9 @@ impl fmt::Display for Topic {
             Self::Device { account, to, from } => write!(f, "{TOPIC_PREFIX}/{account}/{to}/{from}"),
             Self::All { account, from } => write!(f, "{TOPIC_PREFIX}/{account}/{ALL}/{from}"),
             Self::Server { account } => write!(f, "{TOPIC_PREFIX}/{account}/{ALL}/{SERVER}"),
+            Self::ServerTo { account, to } => {
+                write!(f, "{TOPIC_PREFIX}/{account}/{to}/{SERVER}")
+            }
         }
     }
 }
@@ -160,8 +170,8 @@ pub const FRAME_VERSION: u8 = 1;
 /// The bytes of a frame's header.
 pub const FRAME_HEADER_BYTES: usize = 26;
 
-/// The session id of a frame that belongs to no session: `here`, `gone` and
-/// `feed`.
+/// The session id of a frame that belongs to no session: `here`, `gone`,
+/// `feed` and `mail`.
 pub const NO_SESSION: Id = Fixed([0; 16]);
 
 /// What a frame is. A device drops a frame of a kind it does not know.
@@ -181,6 +191,9 @@ pub enum FrameKind {
     Gone,
     /// The account's feed moved on.
     Feed,
+    /// A message waits for the device in the account. The frame is its
+    /// header alone, and a hint only: the device asks the API.
+    Mail,
     Unknown(u8),
 }
 
@@ -194,6 +207,7 @@ impl From<u8> for FrameKind {
             5 => Self::Close,
             6 => Self::Gone,
             7 => Self::Feed,
+            8 => Self::Mail,
             other => Self::Unknown(other),
         }
     }
@@ -209,6 +223,7 @@ impl From<FrameKind> for u8 {
             FrameKind::Close => 5,
             FrameKind::Gone => 6,
             FrameKind::Feed => 7,
+            FrameKind::Mail => 8,
             FrameKind::Unknown(byte) => byte,
         }
     }
@@ -222,8 +237,8 @@ pub struct FrameHeader {
     /// [`NO_SESSION`] for a frame that belongs to no session.
     pub session: Id,
     /// The connection's number for `here` and `gone`, the feed position for
-    /// `feed`, and the frame's place in its direction of the session for the
-    /// rest.
+    /// `feed`, 0 for `mail`, and the frame's place in its direction of the
+    /// session for the rest.
     pub counter: u64,
 }
 

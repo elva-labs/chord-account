@@ -562,9 +562,9 @@ async fn list_from(
 }
 
 /// A deleted account: up to `max` of its objects and items, its notification
-/// events included, then the `PURGE` item once a visit finds nothing left.
-/// The items go without a condition, since with `META` gone nothing writes to
-/// the partition.
+/// events and messages included, then the `PURGE` item once a visit finds
+/// nothing left. The items go without a condition, since with `META` gone
+/// nothing writes to the partition.
 async fn purge(app: &App, purge_pk: &str, account: &Id, max: usize) -> Result<Visit> {
     let mut found = 0;
     for prefix in storage::account_prefixes(&account.to_string()) {
@@ -585,11 +585,12 @@ async fn purge(app: &App, purge_pk: &str, account: &Id, max: usize) -> Result<Vi
         }
     }
     let pk = store::pk(account);
-    let notifications = app.config.notifications.table.as_deref();
-    for table in [Some(app.config.table.as_str()), notifications]
-        .into_iter()
-        .flatten()
-    {
+    let tables = [
+        Some(app.config.table.as_str()),
+        app.config.notifications.table.as_deref(),
+        app.config.messages.table.as_deref(),
+    ];
+    for table in tables.into_iter().flatten() {
         let mut start = None;
         while found < max {
             let limit = i32::try_from((max - found).min(1_000)).unwrap_or(1_000);
