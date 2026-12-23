@@ -4,7 +4,8 @@
 //!
 //! Every field added to a type is optional or has a default, and unknown
 //! fields are ignored, so an older Chord and a newer API still talk. Enums
-//! read a value they do not know as their `Unknown` variant.
+//! read a value they do not know as their `Unknown` variant, except
+//! [`PermissionChoice`], where one makes the content it is in unreadable.
 //!
 //! Version 0.2.0 is the one exception, made before the account's 1.0 launch
 //! while it had no users: it changed pinned forms and added required fields
@@ -44,11 +45,11 @@ pub use keys::{
     SealedKeyFor,
 };
 pub use messages::{
-    ClaimMessage, DepositMessage, MESSAGE_CONTENT_VERSION, MESSAGE_ENVELOPE_BYTES, MESSAGE_IDS,
-    MESSAGE_PAGE_MESSAGES, MESSAGE_SECONDS, Message, MessageContent, MessageContentVersion,
-    MessageKind, MessagePage, MessageState, MessagesCapability, MessagesState,
-    REFUSAL_ENVELOPE_BYTES, REFUSAL_PADDED_BYTES, RefusalContent, RefusalReason, RefuseMessage,
-    TakeBackMessage,
+    AnswerGiven, ClaimMessage, DepositMessage, MESSAGE_CONTENT_VERSION, MESSAGE_ENVELOPE_BYTES,
+    MESSAGE_IDS, MESSAGE_PAGE_MESSAGES, MESSAGE_SECONDS, Message, MessageAnswer, MessageContent,
+    MessageContentVersion, MessageKind, MessagePage, MessageState, MessagesCapability,
+    MessagesState, PermissionChoice, REFUSAL_ENVELOPE_BYTES, REFUSAL_PADDED_BYTES, RefusalContent,
+    RefusalReason, RefuseMessage, TakeBackMessage,
 };
 pub use notifications::{
     APNS_DEVICE_TOKEN, CreateNotification, FCM_INSTALLATION_ID, FCM_REGISTRATION_TOKEN,

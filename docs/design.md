@@ -1488,9 +1488,26 @@ A message is one envelope under the newest epoch key the phone holds, with the c
 | `version` | 1 |
 | `kind` | `message`, words for the session's agent, or `answer`, an answer to one of its questions or requests. A computer refuses a kind it does not know |
 | `session` | the id of the session it is written to |
-| `text` | the words |
+| `text` | the words, empty in an answer |
 | `at` | the phone's local time when it was written, in RFC 3339 with its offset |
 | `after` | the id of the message before it from the same phone to the same session, absent for the first |
+| `answer` | what is answered and how, in an answer and in no other kind |
+
+`answer` names the request and holds what the person gave it:
+
+| Field | Holds |
+|---|---|
+| `request` | the request's id |
+| `run` | the run of the session it was asked in |
+| `instance` | the instance of the computer's Chord it was asked in |
+| `asked` | a mark the computer makes each time it puts a request, which the phone gives back unchanged. A restored request can have the id of another in the same run, and the mark tells them apart |
+| `choice` | for a permission: `allow`, this call only; `allowSession`, also what the offer remembers while the session lives; `allowAlways`, also what it remembers from then on; `deny`, not this call; or `cancel`, not this call and the turn stops |
+| `message` | for a permission, the person's words to the agent, left out when there are none |
+| `answers` | for a question, a list for each of its parts, with what was picked or written there. `null` declines the question |
+
+An answer holds either `choice` or `answers`. A content with both or neither, with `message` beside `answers`, or with a choice the reader does not know is unreadable. So is an answer without `answer` or with words in `text`, and any other kind with `answer`. The computer refuses an unreadable message and gives nothing of it to the agent, so an unknown choice never allows anything.
+
+The computer uses an answer only while the very request it names is open, by all of `request`, `run`, `instance` and `asked`. It refuses any other with `request_over`.
 
 Every device of the account holds the epoch keys, so the envelope alone does not say who wrote it. The phone therefore signs the message with both halves of its DSK, over:
 
@@ -1544,9 +1561,11 @@ A waiting message becomes `taken_back`. For an id the API does not hold it recor
 
 **Claiming.** A computer writes a message to its own disk, claims it, and gives it to the agent only when the answer is `taken`. The answer is the same when the computer claims it again, so a lost answer costs nothing. A message can also reach the computer directly over the relay, before its deposit has reached the API. The claim names the phone and `written`, and for an id the API does not hold it records the message as `taken`. The deposit that comes later is answered with the message as `taken`, and it can no longer be taken back. Claiming a message that was asked back after it was taken removes it from the listing.
 
-**Refusing.** A computer refuses a waiting message it can give to no one, such as one for a session it no longer has. The reason is an envelope of exactly 512 bytes: the JSON of `version`, which is 1, `reason`, which is `session_gone`, `session_moved` or `unreadable`, and an optional `moved_to`, then a byte `0x80`, and zero bytes up to 467. Every refusal is therefore the same size, which does not tell the service the reason. A phone shows a reason it does not know as a message that was refused.
+**Refusing.** A computer refuses a waiting message it can give to no one, such as one for a session it no longer has. The reason is an envelope of exactly 512 bytes: the JSON of `version`, which is 1, `reason`, which is `session_gone`, `session_moved`, `request_over` or `unreadable`, and an optional `moved_to`, then a byte `0x80`, and zero bytes up to 467. Every refusal is therefore the same size, which does not tell the service the reason. A phone shows a reason it does not know as a message that was refused.
 
 `session_moved` says that the session went to another of the account's machines before the computer claimed the message, and `moved_to` is the device id of that machine, left out when the computer does not know it. `moved_to` belongs to this reason alone, and a reader ignores it beside any other. The phone can seal and sign the words again as a new message for that machine, since the refused one opens for no other computer. The reason is sealed under the epoch key and not signed, so it shows that a device of the account wrote it and not which one. The phone therefore sends the words only to a computer whose certificate it has verified and that collects messages.
+
+`request_over` says that the request an [answer](#what-a-message-holds) names is no longer open, since it was answered elsewhere or is gone.
 
 **Listing.** A computer gets the messages to it that wait, each with its envelope and signature, and the ones it took that were asked back. They come in the order of their ids as text, at most 200 and 4 MiB a page. `next` is there when there may be more, and is passed back as `after`. A page can hold fewer messages or none and still carry `next`. A phone names at most 100 of its own messages, and one the API does not hold is left out of the answer.
 
@@ -1597,7 +1616,7 @@ Messages are not among the changes of the feed, which would keep their times for
 
 **It stores** the random id, which phone wrote to which computer, when the message was written, deposited and ended and how it ended, whether it was asked back, a checksum of what the phone signed, the padded size of the envelope and, while it waits, the envelope and the signature. Of the envelope the version, the epoch and the nonce are in clear. For an account it stores how many messages it began in its latest minute and in that UTC day, and how many wait with their size.
 
-**It does not get** the words, the session, the project, whether it was a message or an answer, or why a computer refused it. A refused message followed by one from the same phone to another computer can still suggest that the session moved.
+**It does not get** the words, the session, the project, whether it was a message or an answer, or why a computer refused it. A refused message followed by one from the same phone to another computer can still suggest that the session moved, and a [notification](#notifications) that is resolved just after a message was taken can suggest that the message was an answer.
 
 Which phone wrote to which computer, and when, is something the service learns from nothing else it stores. A message can be there for 30 days and what is left of it for 30 more, so the link is kept for up to 60 days. From the time of a message and what the computer syncs just after it, the service can often tell which session the message was for, as [The privacy contract](#the-privacy-contract) says of an event.
 
@@ -1836,6 +1855,7 @@ Chord reads the feed at launch, when its window gains focus (at most every five 
 - Wire 0.7.0 adds [Messages](#messages): `messages` in `Account`, the deposit, take-back, claim and refusal, the message and its page, the sealed content, the error `recipient_gone`, and the frame kind `mail` with its topic. Every addition is a new type, a new value of an enum that reads an unknown value as unknown, or optional, so the minimum Chord version does not move. A Chord built with an older wire crate deposits nothing, collects nothing, and drops a `mail` frame as one of a kind it does not know. A message to it waits until its time runs out.
 - Wire 0.8.0 adds `mail` to the answer of [the change feed](#the-change-feed), and `collects_messages` to a device, its registration and its update. Each is optional, so the minimum Chord version does not move. A computer built with an older wire crate never says that it collects messages, so no phone leaves one for it, and it ignores `mail`.
 - Wire 0.9.0 adds the reason `session_moved` and the optional `moved_to` to the sealed content of a [refusal](#requests-about-a-message). The service sees neither, so the minimum Chord version does not move. A phone built with an older wire crate reads the reason as unknown, ignores `moved_to`, and shows a message that was refused.
+- Wire 0.10.0 adds `answer` to the sealed content of [a message](#what-a-message-holds) and the reason `request_over` to that of a refusal. The service sees neither, so the minimum Chord version does not move. The content's `version` stays 1, since a reader built with 0.9.0 misreads neither: it finds a message of kind `answer` without words, and a reason it reads as unknown and shows as a message that was refused. A higher version would make every message and refusal unreadable to it.
 - A Chord ignores kinds it does not know and never deletes them. A feed change of a type it does not know is skipped.
 - Schemas are described in [Schemas](#schemas).
 

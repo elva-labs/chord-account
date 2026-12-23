@@ -1,6 +1,6 @@
 [package]
 name = "chord-account-wire"
-version = "0.9.0"
+version = "0.10.0"
 description = "The requests, responses and records Chord and the account's sync API exchange"
 edition.workspace = true
 license.workspace = true

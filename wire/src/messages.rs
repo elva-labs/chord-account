@@ -1,6 +1,6 @@
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::signing::Signed;
 use crate::{Bytes, HybridSignature, Id, Sha256};
@@ -259,7 +259,12 @@ pub struct MessageContentVersion {
 
 /// What a message says, sealed in its envelope: the plaintext's JSON,
 /// before padding. The API never sees it.
+///
+/// Reading fails where `kind`, `text` and `answer` do not belong together:
+/// an answer without its body or with words in `text`, and anything else
+/// with an answer's body.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ReadMessage")]
 pub struct MessageContent {
     /// [`MESSAGE_CONTENT_VERSION`]. It goes up only when a reader of the
     /// version before would misread the content.
@@ -267,15 +272,60 @@ pub struct MessageContent {
     pub kind: MessageKind,
     /// The id of the session it is written to.
     pub session: String,
-    /// The words.
+    /// The words. Empty with [`MessageKind::Answer`].
     pub text: String,
     /// The phone's local time when it was written, in RFC 3339 with its
     /// offset. The signed `written` is the time that counts.
     pub at: String,
     /// The message before it from the same phone to the same session,
     /// absent for the first.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<Id>,
+    /// What is answered and how. There with [`MessageKind::Answer`] and with
+    /// no other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<MessageAnswer>,
+}
+
+/// A [`MessageContent`] as it is written, before its body is held to its
+/// kind.
+#[derive(Deserialize)]
+struct ReadMessage {
+    version: u32,
+    kind: MessageKind,
+    session: String,
+    text: String,
+    at: String,
+    #[serde(default)]
+    after: Option<Id>,
+    #[serde(default)]
+    answer: Option<MessageAnswer>,
+}
+
+impl TryFrom<ReadMessage> for MessageContent {
+    type Error = &'static str;
+
+    fn try_from(read: ReadMessage) -> Result<Self, Self::Error> {
+        match (read.kind, &read.answer) {
+            (MessageKind::Answer, None) => return Err("an answer without its body"),
+            (MessageKind::Answer, Some(_)) if !read.text.is_empty() => {
+                return Err("an answer with text");
+            }
+            (MessageKind::Message | MessageKind::Unknown, Some(_)) => {
+                return Err("an answer's body in a message of another kind");
+            }
+            _ => {}
+        }
+        Ok(Self {
+            version: read.version,
+            kind: read.kind,
+            session: read.session,
+            text: read.text,
+            at: read.at,
+            after: read.after,
+            answer: read.answer,
+        })
+    }
 }
 
 /// The content is what the person wrote, so only what says nothing of it is
@@ -298,6 +348,126 @@ pub enum MessageKind {
     Answer,
     #[serde(other)]
     Unknown,
+}
+
+/// The body of a [`MessageKind::Answer`]: which request it answers, and what
+/// the person gave it. The computer uses it only while that very request is
+/// open.
+///
+/// Reading fails unless it holds either a permission's `choice` or a
+/// question's `answers`, and not both.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ReadAnswer")]
+pub struct MessageAnswer {
+    /// The request's id. A restored request can have the id of another in
+    /// the same run.
+    pub request: String,
+    /// The run it was asked in.
+    pub run: String,
+    /// The instance of the computer's Chord it was asked in.
+    pub instance: String,
+    /// The mark the computer made for this one time the request was put. It
+    /// means nothing to the phone, which gives it back as it got it.
+    pub asked: String,
+    #[serde(flatten)]
+    pub given: AnswerGiven,
+}
+
+/// What the person gave the request. Its fields are written among those of
+/// [`MessageAnswer`], which is what reads them.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum AnswerGiven {
+    /// To a permission request.
+    Permission {
+        choice: PermissionChoice,
+        /// The person's words to the agent.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// To a question.
+    Question {
+        /// What was picked or written, one list for each part of the
+        /// question. `None` declines it, and is written as `null`.
+        answers: Option<Vec<Vec<String>>>,
+    },
+}
+
+/// A [`MessageAnswer`] as it is written, before it is known to be one of the
+/// two.
+#[derive(Deserialize)]
+struct ReadAnswer {
+    request: String,
+    run: String,
+    instance: String,
+    asked: String,
+    #[serde(default, deserialize_with = "present")]
+    choice: Option<PermissionChoice>,
+    #[serde(default)]
+    message: Option<String>,
+    /// The outer `None` is a field that is not there, which declines
+    /// nothing.
+    #[serde(default, deserialize_with = "present")]
+    answers: Option<Option<Vec<Vec<String>>>>,
+}
+
+/// Reads a field that is there, so that `null` is not taken for its absence.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<ReadAnswer> for MessageAnswer {
+    type Error = &'static str;
+
+    fn try_from(read: ReadAnswer) -> Result<Self, Self::Error> {
+        let given = match (read.choice, read.message, read.answers) {
+            (Some(choice), message, None) => AnswerGiven::Permission { choice, message },
+            (None, None, Some(answers)) => AnswerGiven::Question { answers },
+            _ => return Err("an answer that is not one of a choice and replies"),
+        };
+        Ok(Self {
+            request: read.request,
+            run: read.run,
+            instance: read.instance,
+            asked: read.asked,
+            given,
+        })
+    }
+}
+
+/// Nothing of the answer is printed, as of [`MessageContent`].
+impl fmt::Debug for MessageAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageAnswer").finish_non_exhaustive()
+    }
+}
+
+/// Nothing of the answer is printed, as of [`MessageContent`].
+impl fmt::Debug for AnswerGiven {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnswerGiven").finish_non_exhaustive()
+    }
+}
+
+/// An answer to a permission request, named as Chord names it in its own
+/// protocol. The set is closed: a choice this crate does not know makes the
+/// whole content unreadable, so that it can't pass for one that allows
+/// something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PermissionChoice {
+    /// This call only.
+    Allow,
+    /// This call, and what the offer remembers while the session lives.
+    AllowSession,
+    /// This call, and what the offer remembers from now on.
+    AllowAlways,
+    /// Not this call. The turn goes on.
+    Deny,
+    /// Not this call, and the turn stops.
+    Cancel,
 }
 
 /// Why a computer refused a message, sealed in [`RefuseMessage::reason`]:
@@ -355,6 +525,8 @@ pub enum RefusalReason {
     /// The session is on another of the account's machines, which
     /// [`RefusalContent::moved_to`] names.
     SessionMoved,
+    /// The request the message answers is no longer open.
+    RequestOver,
     /// The message or a part of it could not be read.
     Unreadable,
     #[serde(other)]
