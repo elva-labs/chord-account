@@ -91,6 +91,7 @@ jobs:
       GOOGLE_SERVICE_ACCOUNT: ${{ vars.GOOGLE_SERVICE_ACCOUNT }}
       # An account id must not show in the public log, so a list of ids is a secret.
       NOTIFICATION_ACCOUNTS: ${{ secrets.NOTIFICATION_ACCOUNTS || vars.NOTIFICATION_ACCOUNTS }}
+      MESSAGE_ACCOUNTS: ${{ secrets.MESSAGE_ACCOUNTS || vars.MESSAGE_ACCOUNTS }}
       APNS_SANDBOX_SECRET_ARN: ${{ vars.APNS_SANDBOX_SECRET_ARN }}
       APNS_SANDBOX_TOPIC: ${{ vars.APNS_SANDBOX_TOPIC }}
       APNS_PRODUCTION_SECRET_ARN: ${{ vars.APNS_PRODUCTION_SECRET_ARN }}
@@ -137,7 +138,7 @@ jobs:
           -c "reserveConcurrency=$RESERVE_CONCURRENCY" -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL"
           -c "deployRole=$AWS_DEPLOY_ROLE_ARN"
           -c "googleProvider=$GOOGLE_WORKLOAD_IDENTITY_PROVIDER" -c "googleServiceAccount=$GOOGLE_SERVICE_ACCOUNT"
-          -c "notificationAccounts=$NOTIFICATION_ACCOUNTS"
+          -c "notificationAccounts=$NOTIFICATION_ACCOUNTS" -c "messageAccounts=$MESSAGE_ACCOUNTS"
           -c "apnsSandboxSecretArn=$APNS_SANDBOX_SECRET_ARN" -c "apnsSandboxTopic=$APNS_SANDBOX_TOPIC"
           -c "apnsProductionSecretArn=$APNS_PRODUCTION_SECRET_ARN" -c "apnsProductionTopic=$APNS_PRODUCTION_TOPIC"
       - name: Store the GitHub App client secret

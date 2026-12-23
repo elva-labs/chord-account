@@ -44,9 +44,9 @@ internal sealed class EdgeStack : Stack
 
     /// <summary>
     /// The sync API's paths that take no token. The id is any text, since one that decodes to more than a segment
-    /// reaches the same route.
+    /// reaches the same route. The listing of messages, which takes a token, shares the path of their deposit.
     /// </summary>
-    internal const string OpenPaths = "^/v1/(phone-pairings/.+/(offer|join|poll|finish)|device-tickets)$";
+    internal const string OpenPaths = "^/v1/(phone-pairings/.+/(offer|join|poll|finish)|device-tickets|messages(/.+/take-back)?)$";
 
     public ICertificate Certificate { get; }
 

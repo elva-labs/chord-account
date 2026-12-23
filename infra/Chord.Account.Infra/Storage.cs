@@ -40,6 +40,17 @@ internal sealed class Storage : Construct
             ProjectionType = ProjectionType.KEYS_ONLY,
         });
 
+        // Nothing keeps what is deleted from this table either: an envelope goes when its message ends. It is a table of
+        // its own, so that no grant on notifications reaches a message.
+        MessagesTable = NewTable("MessagesTable", "pk", "sk", "ttl");
+        MessagesTable.AddGlobalSecondaryIndex(new GlobalSecondaryIndexProps
+        {
+            IndexName = "due",
+            PartitionKey = Text("due_pk"),
+            SortKey = new Attribute { Name = "due", Type = AttributeType.NUMBER },
+            ProjectionType = ProjectionType.KEYS_ONLY,
+        });
+
         // The key schema and indexes of Community.OpenIddict.AmazonDynamoDB 4.
         OpenIddictTable = NewTable("OpenIddictTable", "PartitionKey", "SortKey", "ttl");
         OpenIddictTable.AddGlobalSecondaryIndex(new GlobalSecondaryIndexProps
@@ -125,6 +136,8 @@ internal sealed class Storage : Construct
     public Table AccountTable { get; }
 
     public Table NotificationsTable { get; }
+
+    public Table MessagesTable { get; }
 
     public Table OpenIddictTable { get; }
 

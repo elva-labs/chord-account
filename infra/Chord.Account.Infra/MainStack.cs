@@ -48,11 +48,15 @@ internal sealed class MainStack : Stack
         ["CHORD_LIMIT_NOTIFICATIONS_PER_MINUTE"] = 10,
         ["CHORD_LIMIT_NOTIFICATIONS_PER_DAY"] = 500,
         ["CHORD_LIMIT_PUSH_REGISTRATIONS_PER_HOUR"] = 10,
+        ["CHORD_LIMIT_MESSAGES_PER_MINUTE"] = 30,
+        ["CHORD_LIMIT_MESSAGES_PER_DAY"] = 2_000,
+        ["CHORD_LIMIT_MESSAGES_WAITING"] = 500,
+        ["CHORD_LIMIT_MESSAGE_BYTES_WAITING"] = 256L * 1024 * 1024,
     };
 
     /// <summary>
-    /// The sync API's routes that take no token: the phone's side of a phone pairing and the device ticket. API
-    /// Gateway prefers them to the route for every other path, which checks one.
+    /// The sync API's routes that take no token: the phone's side of a phone pairing, the device ticket, and a phone's
+    /// deposit and take-back of a message. API Gateway prefers them to the route for every other path, which checks one.
     /// </summary>
     internal static readonly (HttpMethod Method, string Path)[] OpenRoutes =
     {
@@ -61,6 +65,8 @@ internal sealed class MainStack : Stack
         (HttpMethod.POST, "/v1/phone-pairings/{id}/poll"),
         (HttpMethod.POST, "/v1/phone-pairings/{id}/finish"),
         (HttpMethod.POST, "/v1/device-tickets"),
+        (HttpMethod.POST, "/v1/messages"),
+        (HttpMethod.POST, "/v1/messages/{id}/take-back"),
     };
 
     public MainStack(Construct scope, string id, Settings settings, EdgeStack edge, IStackProps props)
@@ -83,6 +89,7 @@ internal sealed class MainStack : Stack
         var syncEnvironment = SyncEnvironment(settings, storage, originSecret, relay, notifications);
         var api = SyncApi(settings, storage, syncEnvironment);
         Relay.AllowEndingConnections(api);
+        Relay.AllowHints(api);
         notifications.AllowQueueing(api);
         foreach (var apple in settings.Apple)
         {
@@ -415,8 +422,8 @@ internal sealed class MainStack : Stack
         });
         var alarm = new Alarm(this, "InboxBehindAlarm", new AlarmProps
         {
-            AlarmDescription = "Chord account: the inbox worker is behind. A notification event, a count or an intent to "
-                + "wake phones has been due for 15 minutes, the worker cannot read what is due, or it could not queue "
+            AlarmDescription = "Chord account: the inbox worker is behind. A notification event, a message, a count or an "
+                + "intent to wake phones has been due for 15 minutes, the worker cannot read what is due, or it could not queue "
                 + "the messages of an intent to wake phones.",
             Metric = filter.Metric(new MetricOptions { Statistic = "Sum", Period = Duration.Minutes(1) }),
             Threshold = 0,
@@ -432,7 +439,7 @@ internal sealed class MainStack : Stack
         var idle = new Alarm(this, "InboxIdleAlarm", new AlarmProps
         {
             AlarmDescription = "Chord account: the inbox worker has not run for five minutes, so nothing deletes expired "
-                + "events and no intent to wake phones that a request left is queued.",
+                + "events and messages and no intent to wake phones that a request left is queued.",
             Metric = inbox.Function.MetricInvocations(new MetricOptions { Statistic = "Sum", Period = Duration.Minutes(5) }),
             Threshold = 1,
             ComparisonOperator = ComparisonOperator.LESS_THAN_THRESHOLD,
@@ -451,6 +458,7 @@ internal sealed class MainStack : Stack
             ["CHORD_ORIGIN_SECRET"] = originSecret,
             ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
             ["CHORD_NOTIFICATIONS_TABLE"] = storage.NotificationsTable.TableName,
+            ["CHORD_MESSAGES_TABLE"] = storage.MessagesTable.TableName,
             ["CHORD_BUCKET"] = storage.Bucket.BucketName,
             ["CHORD_MIN_VERSION"] = settings.MinChordVersion,
             ["CHORD_RELAY_DATA_ENDPOINT"] = relay.DataEndpoint,
@@ -468,6 +476,11 @@ internal sealed class MainStack : Stack
         if (settings.NotificationAccounts.Length > 0)
         {
             environment["CHORD_NOTIFICATIONS_ACCOUNTS"] = settings.NotificationAccounts;
+        }
+
+        if (settings.MessageAccounts.Length > 0)
+        {
+            environment["CHORD_MESSAGES_ACCOUNTS"] = settings.MessageAccounts;
         }
 
         if (notifications.Queue is { } queue)
@@ -508,6 +521,14 @@ internal sealed class MainStack : Stack
             new[] { "dynamodb:PutItem", "dynamodb:UpdateItem" },
             new[] { storage.NotificationsTable.TableArn },
             AccountPartitions());
+        // Holds an account's messages, and reaches the accounts' partitions alone.
+        api.Allow(
+            new[]
+            {
+                "dynamodb:BatchGetItem", "dynamodb:DeleteItem", "dynamodb:PutItem", "dynamodb:Query", "dynamodb:UpdateItem",
+            },
+            new[] { storage.MessagesTable.TableArn },
+            AccountPartitions());
         // A presigned URL can do what its signer can, so the API can read and write objects but not delete
         // them: the sweep deletes them.
         api.Allow(
@@ -537,10 +558,10 @@ internal sealed class MainStack : Stack
             },
             new[] { storage.AccountTable.TableArn });
         sweeper.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
-        // Deletes the events of a deleted account.
+        // Deletes the events and the messages of a deleted account.
         sweeper.Allow(
             new[] { "dynamodb:BatchWriteItem", "dynamodb:Query" },
-            new[] { storage.NotificationsTable.TableArn },
+            new[] { storage.NotificationsTable.TableArn, storage.MessagesTable.TableArn },
             AccountPartitions());
         sweeper.Allow(
             new[] { "s3:DeleteObject" },
@@ -559,7 +580,8 @@ internal sealed class MainStack : Stack
 
     /// <summary>
     /// The API's program run every minute: it deletes notification events that have expired and counts whose day has
-    /// ended, and queues the messages of the intents to wake phones that no request has handled. The schedule is the
+    /// ended, and queues the messages of the intents to wake phones that no request has handled. It expires the
+    /// messages for computers whose time ran out and deletes those the account no longer holds. The schedule is the
     /// only caller, and it is given the tables' names and the queue's and nothing else.
     /// </summary>
     private ServiceFunction InboxWorker(Settings settings, Storage storage, Notifications notifications)
@@ -568,6 +590,7 @@ internal sealed class MainStack : Stack
         {
             ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
             ["CHORD_NOTIFICATIONS_TABLE"] = storage.NotificationsTable.TableName,
+            ["CHORD_MESSAGES_TABLE"] = storage.MessagesTable.TableName,
             // What each run did is logged at info, in counts alone.
             ["RUST_LOG"] = "warn,chord_account_api=info",
         };
@@ -592,6 +615,28 @@ internal sealed class MainStack : Stack
             new[] { storage.NotificationsTable.TableArn },
             AccountPartitions());
         inbox.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.NotificationsTable.TableArn}/index/due" });
+        inbox.Allow(
+            new[] { "dynamodb:BatchGetItem", "dynamodb:DeleteItem", "dynamodb:PutItem", "dynamodb:UpdateItem" },
+            new[] { storage.MessagesTable.TableArn },
+            AccountPartitions());
+        inbox.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.MessagesTable.TableArn}/index/due" });
+        // Finds whether an account still holds a message, by its generation and the keys of the two devices alone.
+        inbox.Allow(
+            new[] { "dynamodb:BatchGetItem" },
+            new[] { storage.AccountTable.TableArn },
+            new Dictionary<string, object>
+            {
+                ["ForAllValues:StringLike"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { "ACCOUNT#*" } },
+                ["ForAllValues:StringEquals"] = new Dictionary<string, object>
+                {
+                    ["dynamodb:Attributes"] = new[] { "pk", "sk", "generation" },
+                },
+                ["Null"] = new Dictionary<string, object>
+                {
+                    ["dynamodb:LeadingKeys"] = "false",
+                    ["dynamodb:Attributes"] = "false",
+                },
+            });
         // Finds an account's phones that hold a push registration, by their keys alone.
         inbox.Allow(
             new[] { "dynamodb:Query" },

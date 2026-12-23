@@ -34,12 +34,17 @@ internal static partial class Checks
             + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTableV2"),
         ("dynamodb:Query", "StorageAccountTableV2/index/sweep"),
         ("dynamodb:BatchGetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageNotificationsTable"),
+        ("dynamodb:BatchGetItem dynamodb:DeleteItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageMessagesTable"),
         ("s3:GetObject s3:PutObject", "StorageBucketV2/a/*"),
         ("s3:GetObject s3:PutObject", "StorageBucketV2/t/*"),
-        ("iot:DeleteConnection", IotClients));
+        ("iot:DeleteConnection", IotClients),
+        ("iot:Publish", IotHints));
 
     /// <summary>Every client of IoT in the stack's account and region, as <see cref="Render"/> writes it.</summary>
     private const string IotClients = "arn:AWS::Partition:iot:AWS::Region:AWS::AccountId:client/*";
+
+    /// <summary>The topics of the service's own frames to one device each, likewise.</summary>
+    private const string IotHints = "arn:AWS::Partition:iot:AWS::Region:AWS::AccountId:topic/chord/v1/*/*/server";
 
     private static readonly string[] AuthorizerGrants = Grants(
         ("logs:CreateLogStream logs:PutLogEvents", "RelayAuthorizerLogs"),
@@ -54,6 +59,7 @@ internal static partial class Checks
             + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTableV2"),
         ("dynamodb:Query", "StorageAccountTableV2/index/sweep"),
         ("dynamodb:BatchWriteItem dynamodb:Query", "StorageNotificationsTable"),
+        ("dynamodb:BatchWriteItem dynamodb:Query", "StorageMessagesTable"),
         ("s3:DeleteObject", "StorageBucketV2/a/*"),
         ("s3:DeleteObject", "StorageBucketV2/t/*"),
         ("s3:ListBucket", "StorageBucketV2"));
@@ -62,7 +68,9 @@ internal static partial class Checks
         ("logs:CreateLogStream logs:PutLogEvents", "InboxWorkerLogs"),
         ("dynamodb:BatchGetItem dynamodb:DeleteItem", "StorageNotificationsTable"),
         ("dynamodb:Query", "StorageNotificationsTable/index/due"),
-        ("dynamodb:Query", "StorageAccountTableV2"));
+        ("dynamodb:BatchGetItem dynamodb:DeleteItem dynamodb:PutItem dynamodb:UpdateItem", "StorageMessagesTable"),
+        ("dynamodb:Query", "StorageMessagesTable/index/due"),
+        ("dynamodb:BatchGetItem dynamodb:Query", "StorageAccountTableV2"));
 
     /// <summary>What a function that hands messages to the queue is given on a stage with a sender.</summary>
     private static readonly string[] QueueingGrants = Grants(("sqs:SendMessage", "NotificationsQueue"));
@@ -329,8 +337,9 @@ internal static partial class Checks
                 {
                     "/v1/phone-pairings", "/v1/phone-pairings/{id}", "/v1/phone-pairings/{id}/reveal",
                     "/v1/phone-pairings/{id}/answer", "/v1/phone-pairings/{id}/cancel", "/v1/pairings/{id}/finish",
+                    "/v1/messages/{id}/claim", "/v1/messages/{id}/refuse",
                 }.All(path => !phone.IsMatch(path)),
-            "the phone limit is on the routes that take no token alone");
+            "the phone limit is on the paths of the routes that take no token alone");
         Require(
             matches.Count == 6 && matches.All(node => node["TextTransformations"]!.ToJsonString()
                 == """[{"Priority":0,"Type":"URL_DECODE"},{"Priority":1,"Type":"NORMALIZE_PATH"},{"Priority":2,"Type":"LOWERCASE"}]"""),
@@ -372,7 +381,7 @@ internal static partial class Checks
     private static void Tables(Template main)
     {
         var tables = main.OfType("AWS::DynamoDB::Table").ToList();
-        Require(tables.Count == 4, "there are four tables");
+        Require(tables.Count == 5, "there are five tables");
         foreach (var (id, resource) in tables)
         {
             var table = resource["Properties"]!;
@@ -404,9 +413,11 @@ internal static partial class Checks
 
         Table("StorageAccountTableV2", "pk:S sk:S", "ttl", "sweep sweep_pk:S sweep_due:N KEYS_ONLY");
         Table("StorageNotificationsTable", "pk:S sk:S", "ttl", "due due_pk:S due:N KEYS_ONLY");
+        Table("StorageMessagesTable", "pk:S sk:S", "ttl", "due due_pk:S due:N KEYS_ONLY");
         Require(
-            main.Named("StorageNotificationsTable")["Properties"]!["StreamSpecification"] is null,
-            "the notifications table has no stream");
+            new[] { "StorageNotificationsTable", "StorageMessagesTable" }
+                .All(name => main.Named(name)["Properties"]!["StreamSpecification"] is null),
+            "neither the notifications table nor the messages table has a stream");
         Table(
             "StorageOpenIddictTable", "PartitionKey:S SortKey:S", "ttl",
             "ApplicationId-index ApplicationId:S SortKey:S ALL", "Subject-index Subject:S SearchKey:S ALL");
@@ -655,11 +666,20 @@ internal static partial class Checks
                 Require(Condition("dynamodb:PutItem", "StorageNotificationsTable") == AccountPartitions
                         && Condition("dynamodb:UpdateItem", "StorageNotificationsTable") == AccountPartitions,
                     "the API writes only the accounts' partitions of the notifications table, and not the stop switch");
+                Require(new[] { "BatchGetItem", "DeleteItem", "PutItem", "Query", "UpdateItem" }
+                        .All(action => Condition($"dynamodb:{action}", "StorageMessagesTable") == AccountPartitions),
+                    "the API reaches only the accounts' partitions of the messages table");
             }
             else if (name == "InboxWorker")
             {
                 Require(Condition("dynamodb:DeleteItem", "StorageNotificationsTable") == AccountPartitions,
                     "the inbox worker deletes only in the accounts' partitions of the notifications table");
+                Require(new[] { "BatchGetItem", "DeleteItem", "PutItem", "UpdateItem" }
+                        .All(action => Condition($"dynamodb:{action}", "StorageMessagesTable") == AccountPartitions),
+                    "the inbox worker reaches only the accounts' partitions of the messages table");
+                Require(
+                    Condition("dynamodb:BatchGetItem", "StorageAccountTableV2") == AccountAttributes("'pk','sk','generation'"),
+                    "the inbox worker reads only the keys and the generation to find whether a message is still held");
                 Require(Condition("dynamodb:Query", "StorageAccountTableV2") == AccountAttributes("'pk','sk','push'"),
                     "the inbox worker reads only the keys of the account partitions, and whether an item holds a registration");
             }
@@ -691,6 +711,9 @@ internal static partial class Checks
             {
                 Require(Condition("dynamodb:BatchWriteItem", "StorageNotificationsTable") == AccountPartitions,
                     "the sweep writes only the accounts' partitions of the notifications table");
+                Require(new[] { "BatchWriteItem", "Query" }
+                        .All(action => Condition($"dynamodb:{action}", "StorageMessagesTable") == AccountPartitions),
+                    "the sweep reaches only the accounts' partitions of the messages table");
                 Require(Condition("s3:ListBucket", "StorageBucketV2") == """{"StringLike":{"s3:prefix":["a/*","t/*"]}}""",
                     "listing is held to the account prefixes");
             }
@@ -724,6 +747,9 @@ internal static partial class Checks
                 && api["CHORD_NOTIFICATIONS_ENVIRONMENT"]?.ToString() == settings.Firebase?.Environment
                 && (sender ? Render(api["CHORD_NOTIFICATIONS_QUEUE"]) == "NotificationsQueue" : api["CHORD_NOTIFICATIONS_QUEUE"] is null),
             "the API is given the notifications' accounts, the stage's Firebase project and its queue, where there are");
+        Require(
+            api["CHORD_MESSAGES_ACCOUNTS"]?.ToString() == (settings.MessageAccounts.Length > 0 ? settings.MessageAccounts : null),
+            "the API is given the accounts the mailbox is on for, and none when none are listed");
         var authorizer = Variables("RelayAuthorizer");
         var relayAccounts = settings.RelayAccounts.Length > 0 ? settings.RelayAccounts : null;
         Require(Text(api["CHORD_RELAY_HOST"]) == settings.RelayDomain
@@ -775,11 +801,13 @@ internal static partial class Checks
         Require(
             inbox.Select(variable => variable.Key).Order().SequenceEqual(new[]
             {
-                "CHORD_ACCOUNT_TABLE", "CHORD_NOTIFICATIONS_TABLE", "RUST_LOG",
+                "CHORD_ACCOUNT_TABLE", "CHORD_MESSAGES_TABLE", "CHORD_NOTIFICATIONS_TABLE", "RUST_LOG",
             }.Concat(sender ? new[] { "CHORD_NOTIFICATIONS_QUEUE" } : Array.Empty<string>()).Order())
                 && (!sender || Render(inbox["CHORD_NOTIFICATIONS_QUEUE"]) == "NotificationsQueue")
                 && Render(api["CHORD_NOTIFICATIONS_TABLE"]) == "StorageNotificationsTable"
                 && Render(inbox["CHORD_NOTIFICATIONS_TABLE"]) == "StorageNotificationsTable"
+                && Render(api["CHORD_MESSAGES_TABLE"]) == "StorageMessagesTable"
+                && Render(inbox["CHORD_MESSAGES_TABLE"]) == "StorageMessagesTable"
                 && main.Named("InboxWorkerFunction")["Properties"]!["Code"]!.ToJsonString()
                     == main.Named("ApiFunction")["Properties"]!["Code"]!.ToJsonString(),
             "the inbox worker is the API's program, given its tables and its queue and nothing else");
@@ -827,11 +855,12 @@ internal static partial class Checks
         Require(
             open.Select(route => Text(route["RouteKey"])).Order(StringComparer.Ordinal).SequenceEqual(new[]
             {
-                "GET /v1/phone-pairings/{id}/offer", "POST /v1/device-tickets", "POST /v1/phone-pairings/{id}/finish",
+                "GET /v1/phone-pairings/{id}/offer", "POST /v1/device-tickets", "POST /v1/messages",
+                "POST /v1/messages/{id}/take-back", "POST /v1/phone-pairings/{id}/finish",
                 "POST /v1/phone-pairings/{id}/join", "POST /v1/phone-pairings/{id}/poll",
             })
                 && open.All(route => Text(route["AuthorizationType"]) == "NONE" && route["AuthorizerId"] is null),
-            "only the phone's side of a phone pairing and the device ticket take no token");
+            "only the phone's side of a phone pairing, the device ticket and a phone's deposit and take-back take no token");
         Require(
             sync.Except(open).Select(route => Text(route["RouteKey"])).SequenceEqual(new[] { "ANY /v1/{proxy+}" })
                 && sync.Except(open).All(route =>
