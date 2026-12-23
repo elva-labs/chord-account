@@ -303,10 +303,38 @@ pub enum MessageKind {
 /// Why a computer refused a message, sealed in [`RefuseMessage::reason`]:
 /// the plaintext's JSON, before padding.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ReadRefusal")]
 pub struct RefusalContent {
     /// [`MESSAGE_CONTENT_VERSION`].
     pub version: u32,
     pub reason: RefusalReason,
+    /// The device the session went to. Only with
+    /// [`RefusalReason::SessionMoved`]: beside any other reason it is read
+    /// as absent. Absent also when the computer can't tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<Id>,
+}
+
+/// A [`RefusalContent`] as it is written, before `moved_to` is held to its
+/// reason.
+#[derive(Deserialize)]
+struct ReadRefusal {
+    version: u32,
+    reason: RefusalReason,
+    #[serde(default)]
+    moved_to: Option<Id>,
+}
+
+impl From<ReadRefusal> for RefusalContent {
+    fn from(read: ReadRefusal) -> Self {
+        Self {
+            version: read.version,
+            reason: read.reason,
+            moved_to: read
+                .moved_to
+                .filter(|_| read.reason == RefusalReason::SessionMoved),
+        }
+    }
 }
 
 /// The reason says something of the message, so it is not printed.
@@ -324,6 +352,9 @@ impl fmt::Debug for RefusalContent {
 pub enum RefusalReason {
     /// The session is no longer on the computer.
     SessionGone,
+    /// The session is on another of the account's machines, which
+    /// [`RefusalContent::moved_to`] names.
+    SessionMoved,
     /// The message or a part of it could not be read.
     Unreadable,
     #[serde(other)]

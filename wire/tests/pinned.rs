@@ -2812,12 +2812,30 @@ fn message_content() {
 
     for (reason, name) in [
         (RefusalReason::SessionGone, "session_gone"),
+        (RefusalReason::SessionMoved, "session_moved"),
         (RefusalReason::Unreadable, "unreadable"),
     ] {
-        let refusal = RefusalContent { version: 1, reason };
+        let refusal = RefusalContent {
+            version: 1,
+            reason,
+            moved_to: None,
+        };
         pin(&refusal, &format!(r#"{{"version":1,"reason":"{name}"}}"#));
         assert_eq!(format!("{refusal:?}"), "RefusalContent { version: 1, .. }");
+        // The machine a session went to belongs to one reason alone.
+        let moved_to = format!(r#"{{"version":1,"reason":"{name}","moved_to":"{OTHER}"}}"#);
+        if reason != RefusalReason::SessionMoved {
+            reads(&moved_to, &refusal);
+        }
     }
+    let moved = RefusalContent {
+        version: 1,
+        reason: RefusalReason::SessionMoved,
+        moved_to: Some(id(3)),
+    };
+    let json = format!(r#"{{"version":1,"reason":"session_moved","moved_to":"{OTHER}"}}"#);
+    pin(&moved, &json);
+    assert_eq!(format!("{moved:?}"), "RefusalContent { version: 1, .. }");
 }
 
 #[test]
@@ -2871,21 +2889,31 @@ fn the_message_vector_has_the_form_the_design_gives() {
     );
     assert_eq!(content.after, Some(id(0xe0)));
 
-    let refusal = &vector["refusal"];
-    checks(
-        refusal,
-        "chord message refused v1",
-        bound(&["account", "id", "to"]),
-        REFUSAL_PADDED_BYTES,
-    );
-    assert_eq!(hex(&refusal["envelope"]).len(), REFUSAL_ENVELOPE_BYTES);
-    assert_eq!(
-        serde_json::from_slice::<RefusalContent>(&hex(&refusal["content"])).unwrap(),
-        RefusalContent {
+    // The size of the envelope does not tell the reasons apart.
+    for (name, reason, moved_to) in [
+        ("refusal", RefusalReason::SessionGone, None),
+        ("refusal_moved", RefusalReason::SessionMoved, Some(id(0x51))),
+    ] {
+        let refusal = &vector[name];
+        checks(
+            refusal,
+            "chord message refused v1",
+            bound(&["account", "id", "to"]),
+            REFUSAL_PADDED_BYTES,
+        );
+        assert_eq!(hex(&refusal["envelope"]).len(), REFUSAL_ENVELOPE_BYTES);
+        let content = RefusalContent {
             version: 1,
-            reason: RefusalReason::SessionGone,
-        }
-    );
+            reason,
+            moved_to,
+        };
+        let json = hex(&refusal["content"]);
+        assert_eq!(
+            serde_json::from_slice::<RefusalContent>(&json).unwrap(),
+            content
+        );
+        assert_eq!(serde_json::to_vec(&content).unwrap(), json, "field order");
+    }
 
     // The deposit is of that envelope, and its signed bytes are the ones
     // the vector gives.
@@ -2929,6 +2957,36 @@ fn a_chord_and_a_service_from_before_messages() {
         assert!(serde_json::from_str::<Account040>(&json).is_ok());
         reads(&json, &account);
     }
+}
+
+/// `RefusalContent` as the wire crate 0.7.0 has it.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct RefusalContent070 {
+    version: u32,
+    reason: RefusalReason070,
+}
+
+#[derive(Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RefusalReason070 {
+    SessionGone,
+    Unreadable,
+    #[serde(other)]
+    Unknown,
+}
+
+#[test]
+fn a_phone_from_before_session_moved_reads_an_unknown_reason() {
+    let refusal = RefusalContent {
+        version: 1,
+        reason: RefusalReason::SessionMoved,
+        moved_to: Some(id(3)),
+    };
+    let older = RefusalContent070 {
+        version: 1,
+        reason: RefusalReason070::Unknown,
+    };
+    reads(&serde_json::to_string(&refusal).unwrap(), &older);
 }
 
 #[test]
