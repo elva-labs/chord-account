@@ -1000,6 +1000,9 @@ async fn the_worker_and_the_mailbox() {
         .await
         .error(401, ErrorCode::DeviceRevoked);
 
+    // They take up room until then.
+    assert_eq!(account.tally().await[1..], [3, 300]);
+
     // Within a day the worker deletes them and gives their room back. The
     // one that is held waits on, and the count stays with it.
     account.app.clock.advance(DAY);
