@@ -2883,10 +2883,19 @@ async fn a_computer_that_collects_messages() {
     );
     assert_eq!(marked().await, [b]);
 
-    // Each change counts with the labels, so that no device moves the feed
-    // without end. A version alone is still taken.
-    assert_eq!(account.counted("labels").await, 3);
-    send(b, report(None, Some(false))).await;
+    // Each time the mark is set counts with the labels, so that no device
+    // moves the feed without end. A version alone is still taken, and so is
+    // one that clears the mark, which a computer that no longer collects
+    // could otherwise not say.
+    assert_eq!(account.counted("labels").await, 2);
+    for label in [b"one", b"two"] {
+        account.rename(a, b, label).await.ok::<Value>(200);
+    }
+    let cleared = send(b, report(Some("1.4.0"), None)).await;
+    assert!(!cleared.collects_messages);
+    assert_eq!(cleared.chord_version, "1.4.0");
+    assert_eq!(marked().await, []);
+    assert_eq!(account.counted("labels").await, 4);
     account
         .send(b, "PATCH", "/v1/devices/me", report(None, Some(true)))
         .await
@@ -2894,6 +2903,14 @@ async fn a_computer_that_collects_messages() {
     send(b, report(Some("1.6.0"), None)).await;
     // Registering again without it, a computer no longer collects.
     account.app.clock.advance(3600);
+    send(b, report(None, Some(true))).await;
+    // A label counts, whatever is reported with it.
+    let both = UpdateDevice {
+        collects_messages: Some(false),
+        ..named(b"another")
+    };
+    send(b, both).await;
+    assert_eq!(account.counted("labels").await, 2);
     send(b, report(None, Some(true))).await;
     account.register(b).await;
     assert_eq!(marked().await, []);

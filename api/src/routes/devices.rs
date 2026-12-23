@@ -213,8 +213,8 @@ fn set_fields(update: &UpdateDevice) -> (String, Expr) {
     (format!("SET {}", sets.join(", ")), expr)
 }
 
-/// Counts a label, or a change of whether a computer collects messages, in
-/// the write that makes it.
+/// Counts a label, or a computer that begins to collect messages, in the
+/// write that makes it.
 fn count_label<T>(ctx: &Context<'_>, write: &mut Write<T>) -> Result<()> {
     rate::count_in(
         write,
@@ -226,7 +226,8 @@ fn count_label<T>(ctx: &Context<'_>, write: &mut Write<T>) -> Result<()> {
 }
 
 /// Writes an update that the other devices show or act on, within the hourly
-/// limit. The device is looked up in the caller's account, so one of another
+/// limit unless all it does is clear the mark of a computer that collects
+/// messages. The device is looked up in the caller's account, so one of another
 /// account is not found.
 async fn write_shown(
     ctx: &Context<'_>,
@@ -259,7 +260,11 @@ async fn write_shown(
         if *device != caller {
             write.needs_device(ctx.app, &account, &caller)?;
         }
-        count_label(ctx, &mut write)?;
+        // The mark is cleared only after it was set, which counts, so a
+        // computer that stops collecting can always say so.
+        if update.label.is_some() || update.collects_messages == Some(true) {
+            count_label(ctx, &mut write)?;
+        }
         let (expression, expr) = set_fields(update);
         write.guard(
             feed::update_existing(ctx.app, key, expression, expr)?,
