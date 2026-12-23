@@ -2796,6 +2796,36 @@ async fn a_device_renames_itself() {
 }
 
 #[tokio::test]
+async fn a_mark_cleared_many_times_at_once() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let report = |version: &str, collects| UpdateDevice {
+        chord_version: Some(version.into()),
+        label: None,
+        collects_messages: Some(collects),
+    };
+    let set = report("1.5.0", true);
+    let set = account.send(a, "PATCH", "/v1/devices/me", set).await;
+    set.ok::<chord_account_wire::Device>(200);
+    let before: u64 = account.position().await.1.parse().unwrap();
+    // Each finds the mark set as it comes in. One clears it, and the others
+    // have nothing to tell the other devices.
+    let clear = || account.send(a, "PATCH", "/v1/devices/me", report("1.4.0", false));
+    let (one, two, three, four) = tokio::join!(clear(), clear(), clear(), clear());
+    for answer in [one, two, three, four] {
+        let device: chord_account_wire::Device = answer.ok(200);
+        assert!(!device.collects_messages);
+        assert_eq!(device.chord_version, "1.4.0");
+    }
+    let after: u64 = account.position().await.1.parse().unwrap();
+    assert_eq!(after, before + 1);
+    assert_eq!(account.counted("labels").await, 1);
+}
+
+#[tokio::test]
 async fn a_computer_that_collects_messages() {
     let Some(account) = account(&[("CHORD_LIMIT_LABELS_PER_HOUR", "4")]).await else {
         return;

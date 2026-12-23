@@ -247,6 +247,10 @@ async fn write_shown(
         let key = store::key(store::pk(&account), store::device_sk(device));
         let item = store::get(ctx.app, key.clone()).await?.ok_or_else(gone)?;
         let mut updated = StoredDevice::from_item(&item)?;
+        let counts = update.label.is_some() || update.collects_messages == Some(true);
+        // Requests that clear the mark at once each find it set as they come
+        // in, and only the one that clears it has something to show.
+        let shown = counts || updated.collects_messages;
         if let Some(version) = &update.chord_version {
             updated.chord_version.clone_from(version);
         }
@@ -262,7 +266,7 @@ async fn write_shown(
         }
         // The mark is cleared only after it was set, which counts, so a
         // computer that stops collecting can always say so.
-        if update.label.is_some() || update.collects_messages == Some(true) {
+        if counts {
             count_label(ctx, &mut write)?;
         }
         let (expression, expr) = set_fields(update);
@@ -274,10 +278,12 @@ async fn write_shown(
         // a name that makes the list another.
         let renamed = i64::from(update.label.is_some());
         write.meta = MetaUpdate::default().add("devices_version", renamed);
-        write.changes.push(FeedChange::Device {
-            id: *device,
-            removed: false,
-        });
+        if shown {
+            write.changes.push(FeedChange::Device {
+                id: *device,
+                removed: false,
+            });
+        }
         Ok(write)
     })
     .await?;
