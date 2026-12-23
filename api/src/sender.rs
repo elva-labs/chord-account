@@ -8,10 +8,7 @@
 //! of an event but its state: each line names an outcome and, for a
 //! refusal, the provider's status and public code.
 
-use std::collections::HashMap;
-
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
-use aws_sdk_dynamodb::types::KeysAndAttributes;
 use chord_account_wire::{
     NotificationState, NotificationsCapability, NotificationsState, PushProvider, PushRegistration,
 };
@@ -297,7 +294,7 @@ async fn read_inbox(app: &App, message: &Message) -> Result<(bool, Option<Stored
     let attributes = [
         "pk", "sk", "stopped", "host", "state", "created", "expires", "gen",
     ];
-    let items = batch_get(app, table, keys, &attributes).await?;
+    let items = store::batch_get_attributes(app, table, keys, &attributes).await?;
     let mut stopped = false;
     let mut event = None;
     for item in &items {
@@ -334,7 +331,7 @@ async fn read_account(
         store::key(&pk, store::revoked_sk(&message.phone)),
         store::key(&pk, store::revoked_sk(&event.host)),
     ];
-    let items = batch_get(
+    let items = store::batch_get_attributes(
         app,
         &app.config.table,
         keys,
@@ -420,54 +417,6 @@ async fn unregister(app: &App, message: &Message, phone: &Registration) -> Resul
         }
         Err(error) => Err(error.into()),
     }
-}
-
-/// Reads `keys` of `table`, and of each item only `attributes`.
-async fn batch_get(
-    app: &App,
-    table: &str,
-    keys: Vec<Item>,
-    attributes: &[&str],
-) -> Result<Vec<Item>> {
-    let names: HashMap<String, String> = attributes
-        .iter()
-        .map(|name| (format!("#{name}"), (*name).to_owned()))
-        .collect();
-    let projection = attributes
-        .iter()
-        .map(|name| format!("#{name}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut pending = Some(
-        KeysAndAttributes::builder()
-            .set_keys(Some(keys))
-            .projection_expression(projection)
-            .set_expression_attribute_names(Some(names))
-            .consistent_read(true)
-            .build()?,
-    );
-    let mut items = Vec::new();
-    let mut attempt = 0;
-    while let Some(request) = pending.take() {
-        let output = app
-            .db
-            .batch_get_item()
-            .request_items(table, request)
-            .send()
-            .await?;
-        if let Some(mut responses) = output.responses {
-            items.extend(responses.remove(table).unwrap_or_default());
-        }
-        pending = output
-            .unprocessed_keys
-            .and_then(|mut unprocessed| unprocessed.remove(table))
-            .filter(|left| !left.keys.is_empty());
-        if pending.is_some() {
-            attempt += 1;
-            store::backoff(attempt).await?;
-        }
-    }
-    Ok(items)
 }
 
 #[cfg(test)]

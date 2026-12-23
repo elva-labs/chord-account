@@ -17,6 +17,7 @@ pub mod version;
 mod auth;
 mod feed;
 mod inbox;
+mod messages;
 mod notifications;
 mod rate;
 mod removals;

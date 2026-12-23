@@ -11,6 +11,7 @@ use super::Context;
 use crate::error::{ApiError, Result};
 use crate::feed::{self, FeedChange, MetaUpdate, Write};
 use crate::http::Response;
+use crate::messages;
 use crate::notifications;
 use crate::rate;
 use crate::removals;
@@ -38,7 +39,7 @@ pub async fn get(ctx: &Context<'_>) -> Result<Response> {
         settings: meta.settings.clone(),
         feed: meta.feed,
         notifications: notifications::capability(ctx.app, &ctx.account()).await?,
-        messages: None,
+        messages: messages::capability(ctx.app, &ctx.account()),
     })
 }
 

@@ -36,6 +36,14 @@ pub struct AccountLimits {
     pub notifications_per_day: u64,
     /// Changes of a push registration an hour, counted per phone.
     pub push_registrations_per_hour: u64,
+    /// Messages begun, by a deposit or by a claim or take-back that came
+    /// before it.
+    pub messages_per_minute: u64,
+    pub messages_per_day: u64,
+    /// Messages waiting for their computers, and the bytes of their
+    /// envelopes.
+    pub messages_waiting: u64,
+    pub message_bytes_waiting: u64,
 }
 
 impl Default for AccountLimits {
@@ -62,6 +70,10 @@ impl Default for AccountLimits {
             notifications_per_minute: 10,
             notifications_per_day: 500,
             push_registrations_per_hour: 10,
+            messages_per_minute: 30,
+            messages_per_day: 2_000,
+            messages_waiting: 500,
+            message_bytes_waiting: 256 << 20,
         }
     }
 }
@@ -92,6 +104,10 @@ pub const REQUEST_BYTES: usize = 1 << 20;
 
 /// A request body on a route that takes no token is at most 16 KiB.
 pub const OPEN_REQUEST_BYTES: usize = 16 << 10;
+
+/// The body of a message's deposit, the one larger request without a token,
+/// is at most 96 KiB: its envelope in base64url and its signature.
+pub const DEPOSIT_REQUEST_BYTES: usize = 96 << 10;
 
 /// The items one page of a listing reads at most.
 pub const READ_ITEMS: usize = 4_000;
@@ -159,6 +175,16 @@ pub struct NotificationSettings {
     pub queue: Option<String>,
 }
 
+/// The mailbox's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageSettings {
+    /// The messages table. A service without one has no mailbox, and
+    /// `GET /v1/account` says nothing of it.
+    pub table: Option<String>,
+    /// The accounts it is on for.
+    pub accounts: Accounts,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The value CloudFront sends in `x-chord-origin-secret`. A request is
@@ -173,6 +199,7 @@ pub struct Config {
     pub read_items: usize,
     pub relay: RelaySettings,
     pub notifications: NotificationSettings,
+    pub messages: MessageSettings,
 }
 
 #[derive(Debug)]
@@ -252,6 +279,16 @@ impl Config {
                 "CHORD_LIMIT_PUSH_REGISTRATIONS_PER_HOUR",
                 defaults.push_registrations_per_hour,
             )?,
+            messages_per_minute: number(
+                "CHORD_LIMIT_MESSAGES_PER_MINUTE",
+                defaults.messages_per_minute,
+            )?,
+            messages_per_day: number("CHORD_LIMIT_MESSAGES_PER_DAY", defaults.messages_per_day)?,
+            messages_waiting: number("CHORD_LIMIT_MESSAGES_WAITING", defaults.messages_waiting)?,
+            message_bytes_waiting: number(
+                "CHORD_LIMIT_MESSAGE_BYTES_WAITING",
+                defaults.message_bytes_waiting,
+            )?,
         };
         if limits.devices > MAX_DEVICES {
             return Err(ConfigError(format!(
@@ -280,6 +317,10 @@ impl Config {
             read_items: READ_ITEMS,
             relay,
             notifications: notification_settings(&lookup),
+            messages: MessageSettings {
+                table: lookup("CHORD_MESSAGES_TABLE").filter(|value| !value.is_empty()),
+                accounts: accounts(&lookup, "CHORD_MESSAGES_ACCOUNTS"),
+            },
         })
     }
 }
@@ -408,6 +449,10 @@ mod tests {
         assert_eq!(config.limits.notifications_per_minute, 10);
         assert_eq!(config.limits.notifications_per_day, 500);
         assert_eq!(config.limits.push_registrations_per_hour, 10);
+        assert_eq!(config.limits.messages_per_minute, 30);
+        assert_eq!(config.limits.messages_per_day, 2_000);
+        assert_eq!(config.limits.messages_waiting, 500);
+        assert_eq!(config.limits.message_bytes_waiting, 268_435_456);
         assert_eq!(config.read_items, 4_000);
         assert_eq!(config.min_version, "0.0.0");
         assert_eq!(config.origin_secret, "");
@@ -429,6 +474,10 @@ mod tests {
             ("CHORD_LIMIT_NOTIFICATIONS_PER_MINUTE", "11"),
             ("CHORD_LIMIT_NOTIFICATIONS_PER_DAY", "12"),
             ("CHORD_LIMIT_PUSH_REGISTRATIONS_PER_HOUR", "13"),
+            ("CHORD_LIMIT_MESSAGES_PER_MINUTE", "14"),
+            ("CHORD_LIMIT_MESSAGES_PER_DAY", "15"),
+            ("CHORD_LIMIT_MESSAGES_WAITING", "16"),
+            ("CHORD_LIMIT_MESSAGE_BYTES_WAITING", "17"),
             ("CHORD_MIN_VERSION", "1.4.0"),
         ])
         .unwrap();
@@ -444,6 +493,10 @@ mod tests {
         assert_eq!(config.limits.notifications_per_minute, 11);
         assert_eq!(config.limits.notifications_per_day, 12);
         assert_eq!(config.limits.push_registrations_per_hour, 13);
+        assert_eq!(config.limits.messages_per_minute, 14);
+        assert_eq!(config.limits.messages_per_day, 15);
+        assert_eq!(config.limits.messages_waiting, 16);
+        assert_eq!(config.limits.message_bytes_waiting, 17);
         assert_eq!(config.min_version, "1.4.0");
     }
 
@@ -573,6 +626,27 @@ mod tests {
         ]);
         assert!(!mistaken.accounts.includes(&account));
         assert_eq!(mistaken.senders, Vec::new());
+    }
+
+    #[test]
+    fn the_mailbox_is_off_until_it_is_set_up() {
+        let account = Id::from([1; 16]);
+        let read = |vars: &[(&str, &str)]| {
+            let vars = [&[("CHORD_ACCOUNT_TABLE", "t")], vars].concat();
+            config(&vars).unwrap().messages
+        };
+        let unset = read(&[("CHORD_MESSAGES_TABLE", "")]);
+        assert_eq!(unset.table, None);
+        assert!(!unset.accounts.includes(&account));
+
+        let off = read(&[("CHORD_MESSAGES_TABLE", "m")]);
+        assert_eq!(off.table.as_deref(), Some("m"));
+        assert!(!off.accounts.includes(&account));
+        assert!(
+            read(&[("CHORD_MESSAGES_ACCOUNTS", "*")])
+                .accounts
+                .includes(&account)
+        );
     }
 
     #[test]

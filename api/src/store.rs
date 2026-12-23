@@ -1813,6 +1813,55 @@ pub async fn batch_get_in(app: &App, table: &str, keys: Vec<Item>) -> Result<Vec
     Ok(items)
 }
 
+/// Reads `keys` of `table`, and of each item only `attributes`, strongly
+/// consistent.
+pub async fn batch_get_attributes(
+    app: &App,
+    table: &str,
+    keys: Vec<Item>,
+    attributes: &[&str],
+) -> Result<Vec<Item>> {
+    let names: HashMap<String, String> = attributes
+        .iter()
+        .map(|name| (format!("#{name}"), (*name).to_owned()))
+        .collect();
+    let projection = attributes
+        .iter()
+        .map(|name| format!("#{name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut pending = Some(
+        KeysAndAttributes::builder()
+            .set_keys(Some(keys))
+            .projection_expression(projection)
+            .set_expression_attribute_names(Some(names))
+            .consistent_read(true)
+            .build()?,
+    );
+    let mut items = Vec::new();
+    let mut attempt = 0;
+    while let Some(request) = pending.take() {
+        let output = app
+            .db
+            .batch_get_item()
+            .request_items(table, request)
+            .send()
+            .await?;
+        if let Some(mut responses) = output.responses {
+            items.extend(responses.remove(table).unwrap_or_default());
+        }
+        pending = output
+            .unprocessed_keys
+            .and_then(|mut unprocessed| unprocessed.remove(table))
+            .filter(|left| !left.keys.is_empty());
+        if pending.is_some() {
+            attempt += 1;
+            backoff(attempt).await?;
+        }
+    }
+    Ok(items)
+}
+
 /// Waits before a retry, longer each time, and gives up after ten.
 pub async fn backoff(attempt: u32) -> Result<()> {
     if attempt > 10 {

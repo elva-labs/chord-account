@@ -74,7 +74,7 @@ fn address(address: &str) -> PushRegistration {
 
 impl Account {
     /// The same table seen through another app or as another account.
-    fn seen_as(&self, app: App, id: Id) -> Account {
+    pub(super) fn seen_as(&self, app: App, id: Id) -> Account {
         Account {
             app,
             bucket: self.bucket.clone(),
@@ -85,7 +85,7 @@ impl Account {
         }
     }
 
-    fn with_app(&self, app: App) -> Account {
+    pub(super) fn with_app(&self, app: App) -> Account {
         self.seen_as(app, self.id)
     }
 
@@ -212,7 +212,7 @@ impl Account {
     }
 
     /// A run of the inbox worker, as its schedule calls it.
-    async fn work(&self) -> Value {
+    pub(super) async fn work(&self) -> Value {
         let worked = handle(&self.app, json!({"source": "chord.inbox"})).await;
         assert_eq!(worked["failed"], 0, "{worked}");
         worked

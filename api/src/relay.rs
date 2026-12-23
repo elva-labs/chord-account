@@ -1,17 +1,23 @@
-//! Ending a removed device's connections to the relay. A call that fails is
-//! logged and left: the authorizer refuses the device at the connection's
-//! next refresh, within about ten minutes.
+//! What the API does at the relay. It ends a removed device's connections:
+//! a call that fails is logged and left, and the authorizer refuses the
+//! device at the connection's next refresh, within about ten minutes. It
+//! also hints to a computer that a message waits: one that fails is left as
+//! well, and the computer finds the message when it next asks.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use aws_sdk_iotdataplane::error::ProvideErrorMetadata;
 use aws_sdk_iotdataplane::error::{DisplayErrorContext, SdkError};
 use aws_sdk_iotdataplane::operation::delete_connection::DeleteConnectionError;
-use chord_account_wire::Id;
+use aws_sdk_iotdataplane::primitives::Blob;
+use chord_account_wire::{FrameHeader, FrameKind, Id, NO_SESSION, Topic};
 use tokio::task::JoinSet;
 
 /// How long one `DeleteConnection` may take before it is left.
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a hint may take, which the phone that deposits waits for.
+const HINT_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub enum Relay {
@@ -21,18 +27,30 @@ pub enum Relay {
     Memory(Connections),
 }
 
-/// The client ids whose connections were ended, in order, standing in for
-/// IoT in tests. Set to fail, it ends none and logs each as IoT's failure
-/// would be.
+/// Topics with the frame published to each.
+pub type Published = Vec<(String, Vec<u8>)>;
+
+/// The client ids whose connections were ended and what was published, in
+/// order, standing in for IoT in tests. Set to fail, it ends none and logs
+/// each as IoT's failure would be, and publishes nothing.
 #[derive(Debug, Clone, Default)]
 pub struct Connections {
     ended: Arc<Mutex<Vec<String>>>,
+    published: Arc<Mutex<Published>>,
     failing: Arc<Mutex<bool>>,
 }
 
 impl Connections {
     pub fn ended(&self) -> Vec<String> {
         self.ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The topics published to, each with its frame.
+    pub fn published(&self) -> Published {
+        self.published
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -89,6 +107,56 @@ impl Relay {
                     });
                 }
                 while calls.join_next().await.is_some() {}
+            }
+        }
+    }
+}
+
+impl Relay {
+    /// Tells `computer` that a message waits for it, with a `mail` frame on
+    /// its own topic. Nothing that is logged names either.
+    pub async fn mail(&self, account: &Id, computer: &Id) {
+        let topic = Topic::ServerTo {
+            account: *account,
+            to: *computer,
+        }
+        .to_string();
+        let frame = FrameHeader {
+            kind: FrameKind::Mail,
+            session: NO_SESSION,
+            counter: 0,
+        }
+        .to_bytes()
+        .to_vec();
+        match self {
+            Self::None => {}
+            Self::Memory(connections) => {
+                let failing = *connections
+                    .failing
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !failing {
+                    connections
+                        .published
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((topic, frame));
+                }
+            }
+            Self::Iot(client) => {
+                let call = client
+                    .publish()
+                    .topic(topic)
+                    .qos(0)
+                    .payload(Blob::new(frame));
+                match tokio::time::timeout(HINT_TIMEOUT, call.send()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => tracing::warn!(
+                        code = error.code().unwrap_or("none"),
+                        "a computer was not told of a message"
+                    ),
+                    Err(_) => tracing::warn!("a computer was not told of a message in time"),
+                }
             }
         }
     }
@@ -198,5 +266,33 @@ mod tests {
         relay.end(&[b]).await;
         assert_eq!(connections.ended(), [a.to_string()]);
         Relay::None.end(&[a, b]).await;
+    }
+
+    #[tokio::test]
+    async fn a_hint_is_a_header_on_the_computer_s_own_topic() {
+        let connections = Connections::default();
+        let relay = Relay::Memory(connections.clone());
+        let (account, computer) = (Id::from([1; 16]), Id::from([2; 16]));
+        relay.mail(&account, &computer).await;
+        connections.fail(true);
+        relay.mail(&account, &computer).await;
+        let mut frame = vec![0; 26];
+        (frame[0], frame[1]) = (1, 8);
+        assert_eq!(
+            connections.published(),
+            [(format!("chord/v1/{account}/{computer}/server"), frame)]
+        );
+        Relay::None.mail(&account, &computer).await;
+    }
+
+    #[tokio::test]
+    async fn a_hint_does_not_hold_the_deposit_up() {
+        let (account, computer) = (Id::from([1; 16]), Id::from([2; 16]));
+        let started = Instant::now();
+        let silent = Relay::Iot(client(&endpoint(None)));
+        silent.mail(&account, &computer).await;
+        let failing = Relay::Iot(client(&endpoint(Some(FAILED))));
+        failing.mail(&account, &computer).await;
+        assert!(started.elapsed() < HINT_TIMEOUT * 3);
     }
 }
