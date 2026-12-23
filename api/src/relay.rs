@@ -2,13 +2,15 @@
 //! a call that fails is logged and left, and the authorizer refuses the
 //! device at the connection's next refresh, within about ten minutes. It
 //! also hints to a computer that a message waits: one that fails is left as
-//! well, and the computer finds the message when it next asks.
+//! well, and the computer finds the message when it next asks. A failure is
+//! logged by its code, without an id or the call's answer, which can hold
+//! one.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use aws_sdk_iotdataplane::error::ProvideErrorMetadata;
-use aws_sdk_iotdataplane::error::{DisplayErrorContext, SdkError};
+use aws_sdk_iotdataplane::error::SdkError;
 use aws_sdk_iotdataplane::operation::delete_connection::DeleteConnectionError;
 use aws_sdk_iotdataplane::primitives::Blob;
 use chord_account_wire::{FrameHeader, FrameKind, Id, NO_SESSION, Topic};
@@ -75,7 +77,7 @@ impl Relay {
                     .unwrap_or_else(PoisonError::into_inner);
                 for device in devices {
                     if failing {
-                        tracing::warn!(%device, "the relay connection was not ended");
+                        tracing::warn!("the relay connection was not ended");
                     } else {
                         connections
                             .ended
@@ -89,20 +91,17 @@ impl Relay {
                 let mut calls = JoinSet::new();
                 for device in devices {
                     let call = client.delete_connection().client_id(device.to_string());
-                    let device = *device;
                     calls.spawn(async move {
                         match tokio::time::timeout(CALL_TIMEOUT, call.send()).await {
                             Ok(Ok(_)) => {}
                             Ok(Err(error)) if not_connected(&error) => {}
                             Ok(Err(error)) => tracing::warn!(
-                                %device,
-                                error = %DisplayErrorContext(error),
+                                code = error.code().unwrap_or("none"),
                                 "the relay connection was not ended"
                             ),
-                            Err(_) => tracing::warn!(
-                                %device,
-                                "the relay connection was not ended in time"
-                            ),
+                            Err(_) => {
+                                tracing::warn!("the relay connection was not ended in time");
+                            }
                         }
                     });
                 }
@@ -114,7 +113,7 @@ impl Relay {
 
 impl Relay {
     /// Tells `computer` that a message waits for it, with a `mail` frame on
-    /// its own topic. Nothing that is logged names either.
+    /// its own topic.
     pub async fn mail(&self, account: &Id, computer: &Id) {
         let topic = Topic::ServerTo {
             account: *account,
@@ -177,6 +176,7 @@ mod tests {
     use std::time::Instant;
 
     use aws_sdk_iotdataplane::config::{BehaviorVersion, Credentials, Region};
+    use aws_sdk_iotdataplane::error::DisplayErrorContext;
 
     use super::*;
 
@@ -228,12 +228,51 @@ mod tests {
         assert!(took < CALL_TIMEOUT * 2, "{took:?}");
     }
 
+    /// What is logged on the test's thread.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn a_failing_endpoint_is_logged_and_left() {
-        let relay = Relay::Iot(client(&endpoint(Some(FAILED))));
-        let started = Instant::now();
-        relay.end(&[Id::from([1; 16]), Id::from([2; 16])]).await;
-        assert!(started.elapsed() < CALL_TIMEOUT * 2);
+        let log = Log::default();
+        let writer = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let device = Id::from([1; 16]);
+        // An answer that names the client id, which is the device's id.
+        let body = format!(r#"{{"message":"{device}"}}"#);
+        let named = format!(
+            "HTTP/1.1 403 Forbidden\r\nx-amzn-ErrorType: ForbiddenException\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        for response in [FAILED, String::leak(named)] {
+            let relay = Relay::Iot(client(&endpoint(Some(response))));
+            let started = Instant::now();
+            relay.end(&[device, Id::from([2; 16])]).await;
+            assert!(started.elapsed() < CALL_TIMEOUT * 2);
+        }
+        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        for code in ["InternalFailureException", "ForbiddenException"] {
+            assert!(logged.contains(code), "{code} is not in {logged}");
+        }
+        for id in [device, Id::from([2; 16])] {
+            assert!(!logged.contains(&id.to_string()), "{id} is in {logged}");
+        }
     }
 
     #[tokio::test]

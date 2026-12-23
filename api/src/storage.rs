@@ -134,8 +134,8 @@ impl Storage {
 
     /// The object's size and checksum, or `None` when there is none. Without
     /// `s3:ListBucket` S3 answers a missing key with 403, so that is read as
-    /// missing too, and logged, since a fault in the API's permissions
-    /// answers the same.
+    /// missing too, and logged without the key, which names the account,
+    /// since a fault in the API's permissions answers the same.
     pub async fn head(&self, key: &str) -> Result<Option<Object>> {
         match self {
             Self::S3 { client, bucket } => {
@@ -152,7 +152,7 @@ impl Storage {
                         return Ok(None);
                     }
                     Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == 403 => {
-                        tracing::warn!(key, "S3 refused to read an object, read as missing");
+                        tracing::warn!("S3 refused to read an object, read as missing");
                         return Ok(None);
                     }
                     Err(error) => return Err(error.into()),

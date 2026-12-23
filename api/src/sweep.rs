@@ -94,8 +94,7 @@ pub async fn run(app: &App, budget: Budget) -> Value {
                     failed += 1;
                     tracing::warn!(
                         ?error,
-                        pk = key.str("pk").unwrap_or_default(),
-                        sk = key.str("sk").unwrap_or_default(),
+                        kind = kind(key.str("sk").unwrap_or_default()),
                         "the sweep could not finish an item"
                     );
                 }
@@ -166,18 +165,23 @@ async fn visit(app: &App, key: &Item, now: u64, max: usize) -> Result<Visit> {
     if item.opt_num("sweep_due")?.is_none_or(|due| due > now) {
         return Ok(Visit::Done);
     }
-    let (kind, _) = sk.split_once('#').unwrap_or((sk, ""));
-    match kind {
+    match kind(sk) {
         META => account_due(app, &account, now, max).await,
         "REC" => tombstone(app, &account, &item, now).await,
         "RESET" => reset(app, &account, &item, max).await,
         "TRIM" => trim(app, &account, &item, max).await,
         "UPLOAD" => upload(app, &account, &item).await,
         _ => {
-            tracing::warn!(sk, "the sweep does not know an item due");
+            tracing::warn!(kind = kind(sk), "the sweep does not know an item due");
             Ok(Visit::Done)
         }
     }
+}
+
+/// What an item is, from its sort key. It is all that is logged of a key,
+/// since the rest names an account and what is its.
+fn kind(sk: &str) -> &str {
+    sk.split_once('#').map_or(sk, |(kind, _)| kind)
 }
 
 fn parse_account(text: &str) -> Result<Id> {

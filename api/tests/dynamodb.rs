@@ -82,6 +82,41 @@ impl Answer {
     }
 }
 
+/// What is logged on the test's thread, at the level the functions log at.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    /// Captures until the guard is dropped.
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        let captured = Self::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(
+                "warn,chord_account_api=trace",
+            ))
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        (captured, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A new account, or `None` when there is no DynamoDB Local to test against.
 async fn account(limits: &[(&str, &str)]) -> Option<Account> {
     if std::env::var_os("AWS_ENDPOINT_URL_DYNAMODB").is_none() {
@@ -1286,11 +1321,18 @@ async fn a_removal_that_does_not_end_the_relay_connection() {
     account.register(b).await;
     account.relay.fail(true);
 
+    let (captured, guard) = Captured::start();
     let removed = account
         .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
         .await;
+    drop(guard);
     assert_eq!(removed.status, 204, "{}", removed.body);
     assert!(account.relay.ended().is_empty());
+    let logged = captured.text();
+    assert!(logged.contains("was not ended"), "{logged}");
+    for id in [account.id, a, b] {
+        assert!(!logged.contains(&id.to_string()), "{id} is in {logged}");
+    }
     account
         .get(b, "/v1/account")
         .await
@@ -3878,6 +3920,48 @@ async fn the_daily_visit() {
     );
     assert!(account.bucket.keys().is_empty());
     account.assert_named().await;
+}
+
+#[tokio::test]
+async fn the_sweep_logs_no_id() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, session) = (device(1), Id::from([0x5E; 16]));
+    account.first_machine(a).await;
+    // An item whose key does not read, one of a kind the sweep does not know, and
+    // one whose key names no account.
+    let pk = account.pk();
+    for (pk, sk) in [
+        (pk.as_str(), format!("TRIM#x{session}")),
+        (pk.as_str(), format!("OTHER#{session}")),
+        ("ACCOUNT#nobody", "META".to_owned()),
+    ] {
+        account
+            .app
+            .db
+            .put_item()
+            .table_name(&account.app.config.table)
+            .item("pk", AttributeValue::S(pk.into()))
+            .item("sk", AttributeValue::S(sk))
+            .item("sweep_pk", AttributeValue::S("SWEEP".into()))
+            .item("sweep_due", AttributeValue::N((NOW - 1).to_string()))
+            .send()
+            .await
+            .expect("the item is written");
+    }
+
+    let (captured, guard) = Captured::start();
+    let swept = account.sweep().await;
+    drop(guard);
+    assert_eq!(swept["failed"], 2, "{swept}");
+    let logged = captured.text();
+    for kind in ["TRIM", "OTHER", "META"] {
+        assert!(logged.contains(kind), "{kind} is not in {logged}");
+    }
+    for id in [account.id.to_string(), session.to_string(), "nobody".into()] {
+        assert!(!logged.contains(&id), "{id} is in {logged}");
+    }
 }
 
 #[tokio::test]
