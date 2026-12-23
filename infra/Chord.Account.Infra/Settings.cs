@@ -172,7 +172,7 @@ internal sealed partial record Settings(
         if (value != "*" && !listed.All(AccountId().IsMatch))
         {
             throw new InvalidOperationException(
-                $"The {name} context value is * or account ids separated by commas, not '{value}'.");
+                $"The {name} context value is * or account ids separated by commas. The value is not shown, since the log is public.");
         }
 
         return value == "*" ? "*" : string.Join(',', listed);
