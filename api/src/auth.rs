@@ -61,14 +61,23 @@ pub async fn authenticate(app: &App, claims: Claims) -> Result<Caller> {
     if claims.auth_time < meta.signed_out_at {
         return Err(signed_out());
     }
-    if let Some(revoked) = find(&store::revoked_sk(&claims.did))
+    let mut device = find(&store::device_sk(&claims.did))
+        .map(StoredDevice::from_item)
+        .transpose()?;
+    // The batch reads each item on its own, so a removal written meanwhile
+    // can show in it as a missing device without its mark.
+    let read_again = if device.is_none() {
+        store::get(app, store::key(&pk, store::revoked_sk(&claims.did))).await?
+    } else {
+        None
+    };
+    if let Some(revoked) = read_again
+        .as_ref()
+        .or_else(|| find(&store::revoked_sk(&claims.did)))
         && !revoked.expired(now)?
     {
         return Err(feed::device_removed());
     }
-    let mut device = find(&store::device_sk(&claims.did))
-        .map(StoredDevice::from_item)
-        .transpose()?;
     if let Some(device) = &mut device
         && now >= device.last_seen + LAST_SEEN_EVERY
     {
