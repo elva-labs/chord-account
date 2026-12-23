@@ -18,6 +18,7 @@ mod devices;
 mod error;
 mod hybrid;
 mod keys;
+mod messages;
 mod notifications;
 mod pairings;
 mod phone_pairings;
@@ -41,6 +42,13 @@ pub use hybrid::{
 pub use keys::{
     AccountKeys, CreateKeys, Keyring, OlderKey, RotateKeys, RotationStatement, SealedAccountKey,
     SealedKeyFor,
+};
+pub use messages::{
+    ClaimMessage, DepositMessage, MESSAGE_CONTENT_VERSION, MESSAGE_ENVELOPE_BYTES, MESSAGE_IDS,
+    MESSAGE_PAGE_MESSAGES, MESSAGE_SECONDS, Message, MessageContent, MessageContentVersion,
+    MessageKind, MessagePage, MessageState, MessagesCapability, MessagesState,
+    REFUSAL_ENVELOPE_BYTES, REFUSAL_PADDED_BYTES, RefusalContent, RefusalReason, RefuseMessage,
+    TakeBackMessage,
 };
 pub use notifications::{
     APNS_DEVICE_TOKEN, CreateNotification, FCM_INSTALLATION_ID, FCM_REGISTRATION_TOKEN,

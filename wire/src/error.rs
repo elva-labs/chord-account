@@ -49,6 +49,8 @@ pub enum ErrorCode {
     ClientNotAllowed,
     NotFound,
     NoKeys,
+    /// The computer a message is for is no longer a device of the account.
+    RecipientGone,
     VersionConflict,
     KeysExist,
     SchemaNewer,
@@ -73,7 +75,7 @@ impl ErrorCode {
             Self::BadRequest | Self::ClockSkew => 400,
             Self::Unauthorized | Self::SignedOut | Self::DeviceRevoked => 401,
             Self::DeviceRequired | Self::SignInRequired | Self::ClientNotAllowed => 403,
-            Self::NotFound | Self::NoKeys => 404,
+            Self::NotFound | Self::NoKeys | Self::RecipientGone => 404,
             Self::VersionConflict
             | Self::KeysExist
             | Self::SchemaNewer

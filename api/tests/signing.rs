@@ -6,17 +6,31 @@
 //!
 //! `CHORD_WRITE_VECTORS=1 cargo test -p chord-account-api --test signing the_vectors_are`
 //! writes the file again.
+//!
+//! The wire crate's message vector is signed here the same way, with the
+//! seeds of the second device below, and the same command writes it.
 
 mod support;
 
-use chord_account_api::signing::{certificate_verifies, removal_verifies, statement_verifies};
+use chord_account_api::signing::{
+    certificate_verifies, removal_verifies, statement_verifies, verifies,
+};
 use chord_account_wire::{
-    DeviceCertificate, Fixed, Id, RemovalStatement, RotationStatement, SigningPublicKey,
+    DepositMessage, DeviceCertificate, Fixed, HybridSignature, Id, RemovalStatement,
+    RotationStatement, SigningPublicKey, TakeBackMessage,
 };
 use serde_json::{Value, json};
+use sha2::Digest;
 use support::{HybridKey, device_keys, hex};
 
 const VECTORS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/hybrid.json");
+
+const MESSAGE_VECTOR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../wire/tests/message-vector.json"
+);
+const DEPOSIT_RND: [u8; 32] = [0x71; 32];
+const TAKE_BACK_RND: [u8; 32] = [0x72; 32];
 
 const ACCOUNT: [u8; 16] = [0x0a; 16];
 const ASK: ([u8; 32], [u8; 32]) = ([0x11; 32], [0x12; 32]);
@@ -197,6 +211,85 @@ fn the_vectors_are_what_the_inputs_give() {
     let text = std::fs::read_to_string(VECTORS).expect("the vectors are there");
     let pinned: Value = serde_json::from_str(&text).expect("the vectors are JSON");
     assert_eq!(pinned, generated);
+}
+
+fn unhex(value: &Value) -> Vec<u8> {
+    let text = value.as_str().expect("hex");
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// The message vector's signed requests, made from its envelope.
+fn signed_message(vector: &Value) -> (DepositMessage, TakeBackMessage) {
+    let phone = &DEVICES[1];
+    let dsk = HybridKey::from_seeds(phone.dsk_ed25519, phone.dsk_ml_dsa);
+    let id = |name: &str| Id::from(<[u8; 16]>::try_from(unhex(&vector[name])).expect("16 bytes"));
+    let unsigned = HybridSignature {
+        ed25519: Fixed::from([0; 64]),
+        ml_dsa_65: Fixed::from([0; 3309]),
+    };
+    let written = vector["written"].as_u64().expect("a time");
+    let mut deposit = DepositMessage {
+        account_id: id("account"),
+        id: id("id"),
+        from: id("from"),
+        to: id("to"),
+        written,
+        sealed: chord_account_wire::Bytes(unhex(&vector["message"]["envelope"])),
+        parts: vec![],
+        signature: unsigned.clone(),
+    };
+    let hash: [u8; 32] = sha2::Sha256::digest(&deposit.sealed.0).into();
+    deposit.signature = dsk.sign(&deposit.signing_bytes(&Fixed::from(hash)), DEPOSIT_RND);
+    let mut take_back = TakeBackMessage {
+        account_id: deposit.account_id,
+        from: deposit.from,
+        to: deposit.to,
+        written,
+        signature: unsigned,
+    };
+    take_back.signature = dsk.sign(&take_back.signing_bytes(&deposit.id), TAKE_BACK_RND);
+    (deposit, take_back)
+}
+
+#[test]
+fn the_vectors_are_right_for_a_message() {
+    let read = || -> Value {
+        let text = std::fs::read_to_string(MESSAGE_VECTOR).expect("the vector is there");
+        serde_json::from_str(&text).expect("the vector is JSON")
+    };
+    let mut generated = read();
+    let (deposit, take_back) = signed_message(&generated);
+    let hash: [u8; 32] = sha2::Sha256::digest(&deposit.sealed.0).into();
+    let hash = Fixed::from(hash);
+    let phone = &DEVICES[1];
+    let dsk = HybridKey::from_seeds(phone.dsk_ed25519, phone.dsk_ml_dsa).public();
+    generated["dsk"] = json!(dsk);
+    generated["deposit"] = json!({
+        "ml_dsa_rnd": hex(&DEPOSIT_RND),
+        "signing_bytes": hex(&deposit.signing_bytes(&hash)),
+        "request": deposit,
+    });
+    generated["take_back"] = json!({
+        "ml_dsa_rnd": hex(&TAKE_BACK_RND),
+        "signing_bytes": hex(&take_back.signing_bytes(&deposit.id)),
+        "request": take_back,
+    });
+    if std::env::var_os("CHORD_WRITE_VECTORS").is_some() {
+        let text = serde_json::to_string_pretty(&generated).expect("JSON") + "\n";
+        std::fs::write(MESSAGE_VECTOR, text).expect("the vector is written");
+    }
+    assert_eq!(read(), generated);
+
+    let sent = deposit.signing_bytes(&hash);
+    let taken_back = take_back.signing_bytes(&deposit.id);
+    assert!(verifies(&dsk, &sent, &deposit.signature));
+    assert!(verifies(&dsk, &taken_back, &take_back.signature));
+    // Neither signature stands for the other request.
+    assert!(!verifies(&dsk, &sent, &take_back.signature));
+    assert!(!verifies(&dsk, &taken_back, &deposit.signature));
 }
 
 #[test]

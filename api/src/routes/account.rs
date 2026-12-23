@@ -38,6 +38,7 @@ pub async fn get(ctx: &Context<'_>) -> Result<Response> {
         settings: meta.settings.clone(),
         feed: meta.feed,
         notifications: notifications::capability(ctx.app, &ctx.account()).await?,
+        messages: None,
     })
 }
 
