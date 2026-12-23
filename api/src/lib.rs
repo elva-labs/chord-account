@@ -25,6 +25,8 @@ mod routes;
 mod sender;
 mod store;
 mod sweep;
+#[cfg(test)]
+mod testing;
 
 use serde_json::Value;
 
