@@ -82,6 +82,41 @@ impl Answer {
     }
 }
 
+/// What is logged on the test's thread, at the level the functions log at.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    /// Captures until the guard is dropped.
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        let captured = Self::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(
+                "warn,chord_account_api=trace",
+            ))
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        (captured, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A new account, or `None` when there is no DynamoDB Local to test against.
 async fn account(limits: &[(&str, &str)]) -> Option<Account> {
     if std::env::var_os("AWS_ENDPOINT_URL_DYNAMODB").is_none() {
@@ -339,6 +374,7 @@ impl Account {
             platform: Platform::Macos,
             chord_version: VERSION.into(),
             label: Bytes::from(b"a sealed label".to_vec()),
+            collects_messages: false,
         }
     }
 
@@ -1286,11 +1322,18 @@ async fn a_removal_that_does_not_end_the_relay_connection() {
     account.register(b).await;
     account.relay.fail(true);
 
+    let (captured, guard) = Captured::start();
     let removed = account
         .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
         .await;
+    drop(guard);
     assert_eq!(removed.status, 204, "{}", removed.body);
     assert!(account.relay.ended().is_empty());
+    let logged = captured.text();
+    assert!(logged.contains("was not ended"), "{logged}");
+    for id in [account.id, a, b] {
+        assert!(!logged.contains(&id.to_string()), "{id} is in {logged}");
+    }
     account
         .get(b, "/v1/account")
         .await
@@ -1361,6 +1404,95 @@ async fn every_removal_with_the_relay_failing() {
         .error(401, ErrorCode::Unauthorized);
 
     assert!(account.relay.ended().is_empty());
+}
+
+impl Account {
+    /// The feed positions of the nudges published since the last `seen`.
+    fn nudges(&self, seen: &mut usize) -> Vec<u64> {
+        let frames = self.relay.published().split_off(*seen);
+        *seen += frames.len();
+        let topic = format!("chord/v1/{}/all/server", self.id);
+        frames
+            .iter()
+            .map(|(to, frame)| {
+                assert_eq!(*to, topic);
+                assert_eq!(frame[..18], [&[1, 7][..], &[0; 16]].concat());
+                u64::from_be_bytes(frame[18..].try_into().expect("the header alone"))
+            })
+            .collect()
+    }
+
+    async fn feed(&self, device: Id) -> u64 {
+        let account: chord_account_wire::Account = self.get(device, "/v1/account").await.ok(200);
+        account.feed
+    }
+}
+
+#[tokio::test]
+async fn nudges_of_the_feed() {
+    let Some(account) = account(&[
+        ("CHORD_RELAY_HOST", "relay.example.com"),
+        ("CHORD_RELAY_ACCOUNTS", "*"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    let mut seen = 0;
+    // The keys and the first device are two changes of one write, and one
+    // nudge with the position after both.
+    account.first_machine(a).await;
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
+    account.register(b).await;
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
+
+    let pairing = device(100);
+    account.start_pairing(c, pairing).await.ok::<Pairing>(201);
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
+    account.answer_pairing(a, pairing).await.ok::<Pairing>(200);
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
+
+    account.rename(a, b, b"label").await.ok::<Value>(200);
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
+    let path = format!("/v1/devices/{b}");
+    let removed = account.call(a, "DELETE", &path, None).await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
+
+    // A change of another type moves the feed and nudges no one.
+    let position = account.feed(a).await;
+    account
+        .put_record(a, &Id::from([7; 16]).to_string(), 0, vec![1; 64])
+        .await
+        .ok::<WriteResult>(200);
+    account
+        .send(a, "PUT", "/v1/account/settings", AccountSettings::default())
+        .await
+        .ok::<AccountSettings>(200);
+    assert_eq!(account.feed(a).await, position + 2);
+    assert_eq!(account.nudges(&mut seen), [0; 0]);
+
+    // A write that is refused changes nothing.
+    let refused = account.call(a, "DELETE", &path, None).await;
+    refused.error(404, ErrorCode::NotFound);
+    assert_eq!(account.nudges(&mut seen), [0; 0]);
+
+    // An account cut off from the relay gets none, and neither does one the
+    // relay is not on for. A relay that fails changes nothing.
+    account.set_number("META", "relay_blocked", 1).await;
+    account.rename(a, a, b"one").await.ok::<Value>(200);
+    account.set_number("META", "relay_blocked", 0).await;
+    let mut app = account.app.clone();
+    app.config.relay.accounts = chord_account_api::config::Accounts::Listed(HashSet::new());
+    let off = account.with_app(app);
+    off.rename(a, a, b"two").await.ok::<Value>(200);
+    account.relay.fail(true);
+    account.rename(a, a, b"three").await.ok::<Value>(200);
+    account.relay.fail(false);
+    assert_eq!(account.nudges(&mut seen), [0; 0]);
+    account.rename(a, a, b"four").await.ok::<Value>(200);
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
 }
 
 const ISSUER: &str = "https://account.example.com/";
@@ -2443,6 +2575,7 @@ async fn a_device_and_its_sizes() {
     let update = UpdateDevice {
         chord_version: Some("1.5.0".into()),
         label: Some(Bytes::from(b"another label".to_vec())),
+        collects_messages: None,
     };
     let updated: chord_account_wire::Device = account
         .send(a, "PATCH", "/v1/devices/me", update)
@@ -2454,6 +2587,7 @@ async fn a_device_and_its_sizes() {
     let large = UpdateDevice {
         chord_version: None,
         label: Some(Bytes::from(vec![1; 1025])),
+        collects_messages: None,
     };
     account
         .send(a, "PATCH", "/v1/devices/me", large)
@@ -2505,6 +2639,7 @@ fn named(label: &[u8]) -> UpdateDevice {
     UpdateDevice {
         chord_version: None,
         label: Some(Bytes::from(label.to_vec())),
+        collects_messages: None,
     }
 }
 
@@ -2615,6 +2750,7 @@ async fn a_device_renames_itself() {
     let report = UpdateDevice {
         chord_version: Some("1.5.0".into()),
         label: None,
+        collects_messages: None,
     };
     let updated: chord_account_wire::Device = account
         .send(a, "PATCH", "/v1/devices/me", report.clone())
@@ -2657,6 +2793,157 @@ async fn a_device_renames_itself() {
         .send(a, "PATCH", &format!("/v1/devices/{a}"), report)
         .await
         .ok::<chord_account_wire::Device>(200);
+}
+
+#[tokio::test]
+async fn a_mark_cleared_many_times_at_once() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let report = |version: &str, collects| UpdateDevice {
+        chord_version: Some(version.into()),
+        label: None,
+        collects_messages: Some(collects),
+    };
+    let set = report("1.5.0", true);
+    let set = account.send(a, "PATCH", "/v1/devices/me", set).await;
+    set.ok::<chord_account_wire::Device>(200);
+    let before: u64 = account.position().await.1.parse().unwrap();
+    // Each finds the mark set as it comes in. One clears it, and the others
+    // have nothing to tell the other devices.
+    let clear = || account.send(a, "PATCH", "/v1/devices/me", report("1.4.0", false));
+    let (one, two, three, four) = tokio::join!(clear(), clear(), clear(), clear());
+    for answer in [one, two, three, four] {
+        let device: chord_account_wire::Device = answer.ok(200);
+        assert!(!device.collects_messages);
+        assert_eq!(device.chord_version, "1.4.0");
+    }
+    let after: u64 = account.position().await.1.parse().unwrap();
+    assert_eq!(after, before + 1);
+    assert_eq!(account.counted("labels").await, 1);
+}
+
+#[tokio::test]
+async fn a_computer_that_collects_messages() {
+    let Some(account) = account(&[("CHORD_LIMIT_LABELS_PER_HOUR", "4")]).await else {
+        return;
+    };
+    let (a, b, phone) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.pair_phone(a, device(100), phone).await;
+    let registration = RegisterDevice {
+        collects_messages: true,
+        ..account.registration(b)
+    };
+    let registered: chord_account_wire::Device = account
+        .send(b, "POST", "/v1/devices", registration)
+        .await
+        .ok(201);
+    assert!(registered.collects_messages);
+    let marked = async || {
+        let list: DeviceList = account.get(phone, "/v1/devices").await.ok(200);
+        let marked = list.devices.iter().filter(|one| one.collects_messages);
+        marked.map(|one| one.id).collect::<Vec<_>>()
+    };
+    assert_eq!(marked().await, [b]);
+
+    let report = |chord_version: Option<&str>, collects_messages| UpdateDevice {
+        chord_version: chord_version.map(str::to_owned),
+        label: None,
+        collects_messages,
+    };
+    let send = async |device: Id, update| -> chord_account_wire::Device {
+        account
+            .send(device, "PATCH", "/v1/devices/me", update)
+            .await
+            .ok(200)
+    };
+    // The same said again changes nothing, whichever version says it.
+    let position = account.position().await;
+    let same = send(b, report(Some("1.5.0"), Some(true))).await;
+    assert!(same.collects_messages);
+    assert_eq!(same.chord_version, "1.5.0");
+    send(b, report(None, Some(true))).await;
+    assert_eq!(account.position().await, position);
+    assert_eq!(account.counted("labels").await, 0);
+
+    // A Chord that says nothing of messages does not collect them, and the
+    // phone hears of it in the feed. The devices version stays, since no
+    // name or key has changed.
+    let since = account.position().await.1;
+    assert!(!send(b, report(Some("1.4.0"), None)).await.collects_messages);
+    assert_eq!(marked().await, []);
+    let path = format!("/v1/changes?since={since}");
+    let changes: Changes = account.get(phone, &path).await.ok(200);
+    assert!(
+        matches!(
+            &changes.changes[..],
+            [Change::Device { device_id, removed: false, .. }] if *device_id == b
+        ),
+        "{changes:?}"
+    );
+    assert_eq!(account.position().await.0, position.0);
+    let back = send(b, report(Some("1.5.0"), Some(true))).await;
+    assert!(back.collects_messages);
+    assert_eq!(back.chord_version, "1.5.0");
+    assert_eq!(marked().await, [b]);
+
+    // A label alone leaves the mark, and so does one with it.
+    account.rename(a, b, b"a name").await.ok::<Value>(200);
+    assert_eq!(marked().await, [b]);
+    // Only the computer itself says it.
+    let path = format!("/v1/devices/{b}");
+    let both = UpdateDevice {
+        collects_messages: Some(false),
+        ..named(b"another")
+    };
+    for update in [report(None, Some(false)), both] {
+        account
+            .send(a, "PATCH", &path, update)
+            .await
+            .error(400, ErrorCode::BadRequest);
+    }
+    // A phone collects nothing, whatever it says.
+    assert!(
+        !send(phone, report(None, Some(true)))
+            .await
+            .collects_messages
+    );
+    assert_eq!(marked().await, [b]);
+
+    // Each time the mark is set counts with the labels, so that no device
+    // moves the feed without end. A version alone is still taken, and so is
+    // one that clears the mark, which a computer that no longer collects
+    // could otherwise not say.
+    assert_eq!(account.counted("labels").await, 2);
+    for label in [b"one", b"two"] {
+        account.rename(a, b, label).await.ok::<Value>(200);
+    }
+    let cleared = send(b, report(Some("1.4.0"), None)).await;
+    assert!(!cleared.collects_messages);
+    assert_eq!(cleared.chord_version, "1.4.0");
+    assert_eq!(marked().await, []);
+    assert_eq!(account.counted("labels").await, 4);
+    account
+        .send(b, "PATCH", "/v1/devices/me", report(None, Some(true)))
+        .await
+        .error(429, ErrorCode::RateLimited);
+    send(b, report(Some("1.6.0"), None)).await;
+    // Registering again without it, a computer no longer collects.
+    account.app.clock.advance(3600);
+    send(b, report(None, Some(true))).await;
+    // A label counts, whatever is reported with it.
+    let both = UpdateDevice {
+        collects_messages: Some(false),
+        ..named(b"another")
+    };
+    send(b, both).await;
+    assert_eq!(account.counted("labels").await, 2);
+    send(b, report(None, Some(true))).await;
+    account.register(b).await;
+    assert_eq!(marked().await, []);
 }
 
 #[tokio::test]
@@ -2792,6 +3079,7 @@ async fn labels_are_counted_by_the_hour() {
     let report = UpdateDevice {
         chord_version: Some("1.5.0".into()),
         label: None,
+        collects_messages: None,
     };
     account
         .send(a, "PATCH", "/v1/devices/me", report)
@@ -3878,6 +4166,48 @@ async fn the_daily_visit() {
     );
     assert!(account.bucket.keys().is_empty());
     account.assert_named().await;
+}
+
+#[tokio::test]
+async fn the_sweep_logs_no_id() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, session) = (device(1), Id::from([0x5E; 16]));
+    account.first_machine(a).await;
+    // An item whose key does not read, one of a kind the sweep does not know, and
+    // one whose key names no account.
+    let pk = account.pk();
+    for (pk, sk) in [
+        (pk.as_str(), format!("TRIM#x{session}")),
+        (pk.as_str(), format!("OTHER#{session}")),
+        ("ACCOUNT#nobody", "META".to_owned()),
+    ] {
+        account
+            .app
+            .db
+            .put_item()
+            .table_name(&account.app.config.table)
+            .item("pk", AttributeValue::S(pk.into()))
+            .item("sk", AttributeValue::S(sk))
+            .item("sweep_pk", AttributeValue::S("SWEEP".into()))
+            .item("sweep_due", AttributeValue::N((NOW - 1).to_string()))
+            .send()
+            .await
+            .expect("the item is written");
+    }
+
+    let (captured, guard) = Captured::start();
+    let swept = account.sweep().await;
+    drop(guard);
+    assert_eq!(swept["failed"], 2, "{swept}");
+    let logged = captured.text();
+    for kind in ["TRIM", "OTHER", "META"] {
+        assert!(logged.contains(kind), "{kind} is not in {logged}");
+    }
+    for id in [account.id.to_string(), session.to_string(), "nobody".into()] {
+        assert!(!logged.contains(&id), "{id} is in {logged}");
+    }
 }
 
 #[tokio::test]
@@ -6375,6 +6705,7 @@ async fn the_times_a_device_ticket_takes() {
     let rename = UpdateDevice {
         chord_version: None,
         label: Some(Bytes::from(b"renamed".to_vec())),
+        collects_messages: None,
     };
     account
         .send(phone, "PATCH", "/v1/devices/me", rename)

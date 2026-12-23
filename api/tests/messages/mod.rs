@@ -150,6 +150,13 @@ impl Account {
         messages.first().map(|message| message.state)
     }
 
+    /// The `mail` frames published, each with its topic.
+    fn hints(&self) -> Vec<(String, Vec<u8>)> {
+        let mut frames = self.relay.published();
+        frames.retain(|(_, frame)| frame[1] == 8);
+        frames
+    }
+
     fn mailbox_table(&self) -> &str {
         self.app.config.messages.table.as_deref().unwrap()
     }
@@ -271,7 +278,7 @@ async fn a_message_from_deposited_to_taken() {
     let mut frame = vec![0; 26];
     (frame[0], frame[1]) = (1, 8);
     let topic = format!("chord/v1/{}/{}/server", account.id, device(COMPUTER));
-    assert_eq!(account.relay.published(), [(topic, frame)]);
+    assert_eq!(account.hints(), [(topic, frame)]);
     let collected = account.collected().await;
     assert_eq!(
         collected,
@@ -317,7 +324,7 @@ async fn a_message_from_deposited_to_taken() {
     assert_eq!(account.tally().await, [1, 0, 0]);
     assert_eq!(account.collected().await, []);
     assert_eq!(account.standing(9).await, Some(MessageState::Taken));
-    assert_eq!(account.relay.published().len(), 1);
+    assert_eq!(account.hints().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -338,7 +345,7 @@ async fn a_deposit_repeated() {
     );
     assert_eq!(account.tally().await, [1, 1, 100]);
     assert_eq!(account.collected().await.len(), 1);
-    assert_eq!(account.relay.published().len(), 1);
+    assert_eq!(account.hints().len(), 1);
 
     // Other bytes under the id are refused, whatever differs.
     for other in [
@@ -511,7 +518,7 @@ async fn a_message_taken_back() {
     assert_eq!(late, taken_back);
     assert_eq!(account.collected().await, []);
     assert_eq!(account.tally().await, [2, 0, 0]);
-    assert_eq!(account.relay.published().len(), 1);
+    assert_eq!(account.hints().len(), 1);
 }
 
 #[tokio::test]
@@ -530,7 +537,7 @@ async fn a_claim_before_the_deposit() {
     assert_eq!(account.deposit(&letter).await.ok::<Message>(201), claimed);
     assert_eq!(account.collected().await, []);
     assert_eq!(account.tally().await, [1, 0, 0]);
-    assert_eq!(account.relay.published(), []);
+    assert_eq!(account.hints(), []);
     // It can't be taken back, though the computer hears that it was asked.
     let asked: Message = account.take_back(&letter).await.ok(200);
     assert_eq!((asked.state, asked.take_back), (MessageState::Taken, true));
@@ -560,7 +567,7 @@ async fn a_taken_message_asked_back() {
         assert_eq!((asked.state, asked.take_back), (MessageState::Taken, true));
     }
     // The computer is told once, by a hint and in its listing.
-    assert_eq!(account.relay.published().len(), 2);
+    assert_eq!(account.hints().len(), 2);
     let collected = account.collected().await;
     assert_eq!(collected.len(), 1);
     assert_eq!(collected[0].state, MessageState::Taken);
@@ -993,6 +1000,9 @@ async fn the_worker_and_the_mailbox() {
         .await
         .error(401, ErrorCode::DeviceRevoked);
 
+    // They take up room until then.
+    assert_eq!(account.tally().await[1..], [3, 300]);
+
     // Within a day the worker deletes them and gives their room back. The
     // one that is held waits on, and the count stays with it.
     account.app.clock.advance(DAY);
@@ -1106,6 +1116,95 @@ async fn a_deleted_accounts_messages() {
     assert!(account.mailbox_items().await.is_empty());
 }
 
+impl Account {
+    /// Whether a feed read by `computer` says that it has something to
+    /// collect, the same from a page with changes and one without.
+    async fn told_of_mail(&self, computer: u8) -> bool {
+        let computer = device(computer);
+        let all: Changes = self.get(computer, "/v1/changes?since=0").await.ok(200);
+        let path = format!("/v1/changes?since={}", all.next_since);
+        let none: Changes = self.get(computer, &path).await.ok(200);
+        assert!(!all.changes.is_empty() && none.changes.is_empty());
+        assert_eq!(all.mail, none.mail);
+        all.mail
+    }
+}
+
+#[tokio::test]
+async fn a_feed_read_that_says_a_message_waits() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    assert!(!account.told_of_mail(COMPUTER).await);
+    let first = account.deposited(1).await;
+    let second = account.deposited(2).await;
+    // It is said to the computer they are for alone.
+    assert!(account.told_of_mail(COMPUTER).await);
+    assert!(!account.told_of_mail(OTHER_COMPUTER).await);
+    let path = "/v1/changes?since=0";
+    let phone = account
+        .call_as("chord-phone", device(PHONE), "GET", path, None)
+        .await;
+    assert!(!phone.ok::<Changes>(200).mail);
+    // Nor is a phone told of an item kept as mail for it, which no deposit
+    // makes, since a phone collects nothing.
+    let mut item = account.mailbox_item(&mail(1)).await.unwrap();
+    let key = format!("MAIL#{}#{}", device(PHONE), message_id(1));
+    item.insert("sk".into(), AttributeValue::S(key));
+    let put = account.app.db.put_item().set_item(Some(item));
+    let put = put.table_name(account.mailbox_table()).send().await;
+    put.expect("the item is put");
+    let phone = account
+        .call_as("chord-phone", device(PHONE), "GET", path, None)
+        .await;
+    assert!(!phone.ok::<Changes>(200).mail);
+
+    // Until each is collected, and again when one of them is asked back.
+    account.claim(&first).await.ok::<Message>(200);
+    assert!(account.told_of_mail(COMPUTER).await);
+    account.claim(&second).await.ok::<Message>(200);
+    assert!(!account.told_of_mail(COMPUTER).await);
+    account.take_back(&first).await.ok::<Message>(200);
+    assert!(account.told_of_mail(COMPUTER).await);
+    account.claim(&first).await.ok::<Message>(200);
+    assert!(!account.told_of_mail(COMPUTER).await);
+
+    // Nothing of a phone that was removed, or past its time, is told of,
+    // though the worker has not been to it.
+    let letter = DepositMessage {
+        from: device(OTHER_PHONE),
+        ..account.letter(3)
+    };
+    account.deposit(&signed(letter)).await.ok::<Message>(201);
+    assert!(account.told_of_mail(COMPUTER).await);
+    account.remove(OTHER_PHONE).await;
+    assert!(!account.told_of_mail(COMPUTER).await);
+    account.deposited(4).await;
+    assert!(account.told_of_mail(COMPUTER).await);
+    account.app.clock.advance(MESSAGE_SECONDS);
+    assert!(!account.told_of_mail(COMPUTER).await);
+}
+
+#[tokio::test]
+async fn a_feed_read_where_no_message_is_told_of() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    account.deposited(1).await;
+    // The mailbox is off for the account, or the service has none.
+    let mut app = account.app.clone();
+    app.config.messages.accounts = chord_account_api::config::Accounts::Listed(HashSet::new());
+    assert!(!account.with_app(app).told_of_mail(COMPUTER).await);
+    let mut app = account.app.clone();
+    app.config.messages.table = None;
+    assert!(!account.with_app(app).told_of_mail(COMPUTER).await);
+    // A mailbox that can't be read does not hold the feed up.
+    let mut app = account.app.clone();
+    app.config.messages.table = Some("no-such-table".into());
+    assert!(!account.with_app(app).told_of_mail(COMPUTER).await);
+    assert!(account.told_of_mail(COMPUTER).await);
+}
+
 #[tokio::test]
 async fn hints_that_are_not_sent() {
     let Some(account) = mailbox(&[]).await else {
@@ -1123,7 +1222,7 @@ async fn hints_that_are_not_sent() {
     let mut app = account.app.clone();
     app.config.relay.accounts = chord_account_api::config::Accounts::Listed(HashSet::new());
     account.with_app(app).deposited(3).await;
-    assert_eq!(account.relay.published(), []);
+    assert_eq!(account.hints(), []);
     assert_eq!(account.collected().await.len(), 3);
 }
 

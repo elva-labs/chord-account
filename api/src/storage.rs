@@ -134,8 +134,8 @@ impl Storage {
 
     /// The object's size and checksum, or `None` when there is none. Without
     /// `s3:ListBucket` S3 answers a missing key with 403, so that is read as
-    /// missing too, and logged, since a fault in the API's permissions
-    /// answers the same.
+    /// missing too, and logged without the key, which names the account,
+    /// since a fault in the API's permissions answers the same.
     pub async fn head(&self, key: &str) -> Result<Option<Object>> {
         match self {
             Self::S3 { client, bucket } => {
@@ -152,7 +152,7 @@ impl Storage {
                         return Ok(None);
                     }
                     Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == 403 => {
-                        tracing::warn!(key, "S3 refused to read an object, read as missing");
+                        tracing::warn!("S3 refused to read an object, read as missing");
                         return Ok(None);
                     }
                     Err(error) => return Err(error.into()),
@@ -212,10 +212,10 @@ impl Storage {
                     .send()
                     .await?;
                 if let Some(error) = output.errors().first() {
+                    // The key names the account, and the message can hold it.
                     return Err(ApiError::internal(format!(
-                        "S3 did not delete {}: {}",
-                        error.key().unwrap_or_default(),
-                        error.message().unwrap_or_default()
+                        "S3 did not delete an object: {}",
+                        error.code().unwrap_or("none")
                     )));
                 }
             }
@@ -345,9 +345,23 @@ pub fn upload_id() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Log, endpoint};
 
     fn s3() -> Storage {
-        let config = aws_sdk_s3::Config::builder()
+        s3_with(aws_sdk_s3::Config::builder())
+    }
+
+    /// A bucket whose every request is answered with `response`.
+    fn s3_answering(response: String) -> Storage {
+        s3_with(
+            aws_sdk_s3::Config::builder()
+                .endpoint_url(endpoint(Some(response)))
+                .force_path_style(true),
+        )
+    }
+
+    fn s3_with(config: aws_sdk_s3::config::Builder) -> Storage {
+        let config = config
             .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
             .region(aws_sdk_s3::config::Region::new("eu-north-1"))
             .credentials_provider(aws_sdk_s3::config::Credentials::new(
@@ -391,6 +405,43 @@ mod tests {
                 name == "host" || upload.headers.contains_key(name),
                 "{name} is signed but not returned"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_object_s3_refuses_to_read_is_missing_and_logged_without_its_key() {
+        let refused = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n";
+        let (log, _guard) = Log::start();
+        let key = segment_key("the-account", "the-session", 1, 2, "the-upload");
+        let object = s3_answering(refused.to_owned()).head(&key).await.unwrap();
+        assert_eq!(object, None);
+        let logged = log.text();
+        assert!(logged.contains("S3 refused to read an object"), "{logged}");
+        for part in ["the-account", "the-session", "the-upload"] {
+            assert!(!logged.contains(part), "{part} is in {logged}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_object_s3_does_not_delete_is_logged_by_the_code_alone() {
+        let key = segment_key("the-account", "the-session", 1, 2, "the-upload");
+        let body = format!(
+            "<DeleteResult><Error><Key>{key}</Key><Code>AccessDenied</Code><Message>No access to {key}</Message></Error></DeleteResult>"
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (log, _guard) = Log::start();
+        let error = s3_answering(response)
+            .delete_many(&[key])
+            .await
+            .expect_err("S3 deleted nothing");
+        assert_eq!(error.status(), 500);
+        let logged = log.text();
+        assert!(logged.contains("AccessDenied"), "{logged}");
+        for part in ["the-account", "the-session", "the-upload"] {
+            assert!(!logged.contains(part), "{part} is in {logged}");
         }
     }
 

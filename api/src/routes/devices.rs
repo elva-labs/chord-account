@@ -1,7 +1,7 @@
 //! The account's devices.
 
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
-use aws_sdk_dynamodb::types::ReturnValue;
+use aws_sdk_dynamodb::types::{AttributeValue, ReturnValue};
 use chord_account_wire::{
     DeviceList, ErrorCode, Id, RegisterDevice, RemovalPage, RemoveDevice, UpdateDevice,
 };
@@ -152,11 +152,13 @@ pub async fn register(ctx: &Context<'_>) -> Result<Response> {
 }
 
 /// Writes the label of any of the account's devices, or the Chord version of
-/// the caller's own. A label is a change other devices show, so it moves the
-/// devices version and the feed; a Chord version alone changes nothing they
+/// the caller's own and whether it collects messages. A label is a change
+/// other devices show, so it moves the devices version and the feed. Whether
+/// a computer collects messages decides what a phone leaves for it, so a
+/// change of it moves the feed. A Chord version alone changes nothing they
 /// act on and moves neither.
 pub async fn update(ctx: &Context<'_>, device: Id) -> Result<Response> {
-    let update: UpdateDevice = ctx.request.json()?;
+    let mut update: UpdateDevice = ctx.request.json()?;
     let own = device == ctx.caller.device_id();
     if let Some(version) = &update.chord_version {
         check_size("The Chord version", version.len(), VERSION_BYTES)?;
@@ -164,13 +166,23 @@ pub async fn update(ctx: &Context<'_>, device: Id) -> Result<Response> {
     if let Some(label) = &update.label {
         check_size("The label", label.0.len(), LABEL_BYTES)?;
     }
-    if !own && (update.chord_version.is_some() || update.label.is_none()) {
+    let more_than_label = update.chord_version.is_some() || update.collects_messages.is_some();
+    if !own && (more_than_label || update.label.is_none()) {
         return Err(ApiError::bad_request(
             "The label is all that can be changed of another device.",
         ));
     }
-    let updated = if update.label.is_some() {
-        rename(ctx, &device, &update).await?
+    let mut collecting_changes = false;
+    if more_than_label {
+        let caller = ctx.caller.device()?;
+        // A Chord that reports its version and nothing of messages does not
+        // collect them, and a phone never does.
+        let collects = update.collects_messages == Some(true) && !store::is_phone(caller.platform);
+        collecting_changes = collects != caller.collects_messages;
+        update.collects_messages = collecting_changes.then_some(collects);
+    }
+    let updated = if update.label.is_some() || collecting_changes {
+        write_shown(ctx, &device, &update).await?
     } else if update.chord_version.is_some() {
         report_version(ctx, &update).await?
     } else {
@@ -193,10 +205,16 @@ fn set_fields(update: &UpdateDevice) -> (String, Expr) {
         let value = expr.value(store::b(label.0.clone()));
         sets.push(format!("{name} = {value}"));
     }
+    if let Some(collects) = update.collects_messages {
+        let name = expr.name("collects_messages");
+        let value = expr.value(AttributeValue::Bool(collects));
+        sets.push(format!("{name} = {value}"));
+    }
     (format!("SET {}", sets.join(", ")), expr)
 }
 
-/// Counts a label in the write that makes it.
+/// Counts a label, or a computer that begins to collect messages, in the
+/// write that makes it.
 fn count_label<T>(ctx: &Context<'_>, write: &mut Write<T>) -> Result<()> {
     rate::count_in(
         write,
@@ -207,10 +225,15 @@ fn count_label<T>(ctx: &Context<'_>, write: &mut Write<T>) -> Result<()> {
     )
 }
 
-/// Writes an update that carries a label, within the hourly limit. The
-/// device is looked up in the caller's account, so one of another account
-/// is not found.
-async fn rename(ctx: &Context<'_>, device: &Id, update: &UpdateDevice) -> Result<StoredDevice> {
+/// Writes an update that the other devices show or act on, within the hourly
+/// limit unless all it does is clear the mark of a computer that collects
+/// messages. The device is looked up in the caller's account, so one of another
+/// account is not found.
+async fn write_shown(
+    ctx: &Context<'_>,
+    device: &Id,
+    update: &UpdateDevice,
+) -> Result<StoredDevice> {
     let account = ctx.account();
     let caller = ctx.caller.device_id();
     let gone = || {
@@ -224,27 +247,43 @@ async fn rename(ctx: &Context<'_>, device: &Id, update: &UpdateDevice) -> Result
         let key = store::key(store::pk(&account), store::device_sk(device));
         let item = store::get(ctx.app, key.clone()).await?.ok_or_else(gone)?;
         let mut updated = StoredDevice::from_item(&item)?;
+        let counts = update.label.is_some() || update.collects_messages == Some(true);
+        // Requests that clear the mark at once each find it set as they come
+        // in, and only the one that clears it has something to show.
+        let shown = counts || updated.collects_messages;
         if let Some(version) = &update.chord_version {
             updated.chord_version.clone_from(version);
         }
         if let Some(label) = &update.label {
             updated.label.clone_from(label);
         }
+        if let Some(collects) = update.collects_messages {
+            updated.collects_messages = collects;
+        }
         let mut write = Write::new(updated);
         if *device != caller {
             write.needs_device(ctx.app, &account, &caller)?;
         }
-        count_label(ctx, &mut write)?;
+        // The mark is cleared only after it was set, which counts, so a
+        // computer that stops collecting can always say so.
+        if counts {
+            count_label(ctx, &mut write)?;
+        }
         let (expression, expr) = set_fields(update);
         write.guard(
             feed::update_existing(ctx.app, key, expression, expr)?,
             gone(),
         );
-        write.meta = MetaUpdate::default().add("devices_version", 1);
-        write.changes.push(FeedChange::Device {
-            id: *device,
-            removed: false,
-        });
+        // A new account key is made from a list confirmed by name, so it is
+        // a name that makes the list another.
+        let renamed = i64::from(update.label.is_some());
+        write.meta = MetaUpdate::default().add("devices_version", renamed);
+        if shown {
+            write.changes.push(FeedChange::Device {
+                id: *device,
+                removed: false,
+            });
+        }
         Ok(write)
     })
     .await?;

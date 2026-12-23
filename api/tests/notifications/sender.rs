@@ -323,36 +323,12 @@ async fn a_new_address_is_kept_when_the_old_one_is_unregistered() {
     assert_eq!(held["address"], AttributeValue::S("another".into()));
 }
 
-/// What the sender's log lines hold, at the level its function logs at.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn nothing_logged_or_queued_holds_an_id_an_address_or_a_token() {
     let Some((account, google)) = sending().await else {
         return;
     };
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(
-            "warn,chord_account_api=trace",
-        ))
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (captured, guard) = Captured::start();
 
     let (first, second) = (event_id(1), event_id(2));
     let mut queued = account.created(first).await;
@@ -387,9 +363,9 @@ async fn nothing_logged_or_queued_holds_an_id_an_address_or_a_token() {
     account.queue.fail(false);
     account.work().await;
     queued.extend(account.queue.take());
-    drop(_guard);
+    drop(guard);
 
-    let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let logged = captured.text();
     assert!(logged.contains("chord_push"), "{logged}");
     // A refusal of the service itself has the line the alarm counts.
     assert!(logged.contains("chord_push_refused"), "{logged}");

@@ -32,6 +32,15 @@ pub enum FeedChange {
 }
 
 impl FeedChange {
+    /// Whether the devices connected to the relay are told at once: of a
+    /// machine that asks to join, and of who is in the account.
+    fn nudges(&self) -> bool {
+        match self {
+            Self::Device { .. } | Self::Keys { .. } | Self::Pairing { .. } => true,
+            Self::Record { .. } | Self::Transcript { .. } | Self::Account => false,
+        }
+    }
+
     fn to_item(&self, account: &Id, position: u64, now: u64) -> Item {
         let mut item = store::key(store::pk(account), store::feed_sk(position));
         let kind = match self {
@@ -252,6 +261,9 @@ pub struct Committed<T> {
 ///
 /// Every item put under a prefix in [`store::GENERATION_PREFIXES`] is given
 /// the account's generation as `gen`.
+///
+/// A committed write with a change the devices are to hear of at once is
+/// followed by a nudge over the relay, when it is on for the account.
 pub async fn write<T>(
     app: &App,
     account: &Id,
@@ -298,6 +310,10 @@ pub async fn write<T>(
             .await;
         match result {
             Ok(_) => {
+                let nudges = write.changes.iter().any(FeedChange::nudges);
+                if nudges && app.config.relay.on_for(account) && !meta.relay_blocked {
+                    app.relay.feed(account, next).await;
+                }
                 return Ok(Committed {
                     value: write.value,
                     feed: next,

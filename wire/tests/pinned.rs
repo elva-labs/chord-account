@@ -201,6 +201,7 @@ fn register() -> RegisterDevice {
         platform: Platform::Macos,
         chord_version: "1.0.0".into(),
         label: bytes("body"),
+        collects_messages: false,
     }
 }
 
@@ -435,6 +436,7 @@ fn devices() {
             last_seen: 1_764_320_400,
             current: true,
             added_by: None,
+            collects_messages: false,
         },
         &format!(
             r#"{{"id":"{DEVICE}","certificate":{},"platform":"linux","chord_version":"1.0.0","label":"Ym9keQ","registered":1764316800,"last_seen":1764320400,"current":true}}"#,
@@ -452,6 +454,7 @@ fn devices() {
             last_seen: 1_764_320_400,
             current: false,
             added_by: Some(id(3)),
+            collects_messages: false,
         },
         &format!(
             r#"{{"id":"{DEVICE}","certificate":{},"platform":"ios","chord_version":"1.0.0","label":"Ym9keQ","registered":1764316800,"last_seen":1764320400,"current":false,"added_by":"{OTHER}"}}"#,
@@ -462,11 +465,44 @@ fn devices() {
         &DeviceList::default(),
         &format!(r#"{{"devices":[],"version":0,"removals":{{"seq":0,"hash":"{ZERO_HASH}"}}}}"#),
     );
+    pin(
+        &RegisterDevice {
+            collects_messages: true,
+            ..register()
+        },
+        &register_json().replace(r#""Ym9keQ"}"#, r#""Ym9keQ","collects_messages":true}"#),
+    );
+    pin(
+        &Device {
+            id: id(2),
+            certificate: certificate(),
+            platform: Platform::Linux,
+            chord_version: "1.0.0".into(),
+            label: bytes("body"),
+            registered: 1,
+            last_seen: 2,
+            current: false,
+            added_by: None,
+            collects_messages: true,
+        },
+        &format!(
+            r#"{{"id":"{DEVICE}","certificate":{},"platform":"linux","chord_version":"1.0.0","label":"Ym9keQ","registered":1,"last_seen":2,"current":false,"collects_messages":true}}"#,
+            certificate_json()
+        ),
+    );
+    pin(
+        &UpdateDevice {
+            collects_messages: Some(true),
+            ..UpdateDevice::default()
+        },
+        r#"{"collects_messages":true}"#,
+    );
     pin(&UpdateDevice::default(), "{}");
     pin(
         &UpdateDevice {
             chord_version: Some("1.1.0".into()),
             label: None,
+            collects_messages: None,
         },
         r#"{"chord_version":"1.1.0"}"#,
     );
@@ -739,6 +775,7 @@ fn changes() {
             ],
             next_since: 45,
             more: false,
+            mail: false,
         },
         &format!(
             concat!(
@@ -754,6 +791,15 @@ fn changes() {
             OTHER,
             OTHER
         ),
+    );
+    pin(
+        &Changes {
+            changes: vec![],
+            next_since: 45,
+            more: false,
+            mail: true,
+        },
+        r#"{"changes":[],"next_since":45,"more":false,"mail":true}"#,
     );
 }
 
@@ -1485,6 +1531,7 @@ fn defaulted_fields_may_be_absent() {
             last_seen: 2,
             current: false,
             added_by: None,
+            collects_messages: false,
         },
     );
     reads(
@@ -1532,6 +1579,7 @@ fn defaulted_fields_may_be_absent() {
             changes: vec![],
             next_since: 0,
             more: false,
+            mail: false,
         },
     );
     reads(

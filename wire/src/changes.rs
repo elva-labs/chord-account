@@ -12,6 +12,11 @@ pub struct Changes {
     /// Whether there are more changes after these.
     #[serde(default)]
     pub more: bool,
+    /// Whether the computer that asks has messages to collect with
+    /// `GET /v1/messages`. A hint, absent when it has none and from a
+    /// service that does not say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mail: bool,
 }
 
 /// One change in the feed, tagged by `type`. A Chord skips a type it does

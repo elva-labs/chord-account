@@ -276,8 +276,8 @@ internal sealed class Relay : Construct
             new[] { $"arn:{Aws.PARTITION}:iot:{Aws.REGION}:{Aws.ACCOUNT_ID}:client/*" });
 
     /// <summary>
-    /// Lets the API tell a device that a message waits for it: a publish to the topics that carry the service's own
-    /// frames, which no device may publish to, and no more.
+    /// Lets the API tell a device that a message waits for it, and all of them that the feed has moved on: a publish to
+    /// the topics that carry the service's own frames, which no device may publish to, and no more.
     /// </summary>
     public static void AllowHints(ServiceFunction function) =>
         function.Allow(

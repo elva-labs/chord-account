@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use chord_account_wire::{Change, Changes, ErrorCode};
 
-use super::Context;
+use super::{Context, messages};
 use crate::error::{ApiError, Result};
 use crate::feed::FeedChange;
 use crate::http::Response;
@@ -37,6 +37,7 @@ pub async fn get(ctx: &Context<'_>) -> Result<Response> {
             changes: Vec::new(),
             next_since: since,
             more: false,
+            mail: messages::has_mail(ctx).await,
         });
     }
     if since + 1 < meta.feed_floor {
@@ -160,6 +161,7 @@ pub async fn get(ctx: &Context<'_>) -> Result<Response> {
         changes,
         next_since,
         more: next_since < meta.feed,
+        mail: messages::has_mail(ctx).await,
     })
 }
 
