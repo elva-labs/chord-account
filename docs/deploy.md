@@ -77,6 +77,7 @@ Repository variables, set under Settings, Secrets and variables, Actions, on the
 | `RESERVE_CONCURRENCY` | no | `true` makes the four functions reserve concurrency, which needs an account limit of at least 181 in `eu-north-1`. Unset, empty or `false`, they reserve none. |
 | `RELAY_ACCOUNTS` | no | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset or empty, none, and the relay is deployed but refuses every connection. |
 | `NOTIFICATION_ACCOUNTS` | no | The accounts notifications are on for, written as `RELAY_ACCOUNTS` is. Production uses the `prod` environment secret of the same name first and falls back to the variable when the secret is unset or empty. Keep lists of account ids in the secret so GitHub masks them in the public log. With both unset or empty, notifications are off. See [Notifications](#notifications) for the sender and privacy checks. |
+| `MESSAGE_ACCOUNTS` | no | The accounts the [mailbox for messages](design.md#messages) is on for, written as `RELAY_ACCOUNTS` is. As with `NOTIFICATION_ACCOUNTS`, the environment secret of the same name comes first, and a list of account ids belongs there. With both unset or empty, the mailbox is off for every account. |
 | `ALARM_EMAIL` | no | An address the topics for the alarms and the budgets send to. It has to confirm each subscription AWS mails it. Unset, the topics have no subscriber. |
 
 The optional [APNs settings](#setting-up-apns) belong on the environment of the stage that sends alerts. The two optional Google variables belong on the `prod` environment. [Setting up production Firebase](#setting-up-production-firebase) gives their values.
@@ -86,7 +87,7 @@ Secrets, on the `prod` environment:
 | Secret | Value |
 | --- | --- |
 | `GH_APP_CLIENT_SECRET` | A client secret of the GitHub App. |
-| `NOTIFICATION_ACCOUNTS` | Optional, as described above. |
+| `NOTIFICATION_ACCOUNTS`, `MESSAGE_ACCOUNTS` | Optional, as described above. |
 
 The CDK app receives the domain, the hosted zone and the client id as context values named `domain`, `hostedZone` and `githubClientId`. A fourth, `reserveConcurrency`, is `true` or `false` and is `false` when not given. A fifth, `minChordVersion`, sets the oldest Chord that may sync. `cdk.json` sets it to `1.0.0-beta.20`, the first Chord built with wire 0.2.1, and the workflow does not pass it; it is `0.0.0` when given nowhere. A sixth, `stage`, names the deployment and is `prod` when not given; [the dev stage](#the-dev-stage) says what it changes. [The relay](#the-relay) has context values of its own. Without `domain`, `npx cdk synth` uses a placeholder domain and stand-ins for the functions, so it needs nothing built. The client secret never passes through the CDK or CloudFormation. The main stack creates an empty Secrets Manager secret named `chord-account/github-app-client-secret`, and after each deploy the workflow writes the environment secret into it. When that secret does not exist yet, the step is skipped.
 
@@ -163,7 +164,7 @@ The `dev` environment has no deployment branch rule. It holds these variables, w
 | `AWS_ACCOUNT_ID` | The dev account's id. |
 | `AWS_DEPLOY_ROLE_ARN` | The dev account's deploy role, which the workflow assumes and passes to the CDK app as `deployRole`. |
 | `ACCOUNT_DOMAIN` | The stage's domain, such as `chord-dev.example.com`. It is also the hosted zone's name. |
-| `RELAY_ACCOUNTS`, `NOTIFICATION_ACCOUNTS`, `ALARM_EMAIL` | As for production, and optional. The relay is always on for the probe's own account on this stage. |
+| `RELAY_ACCOUNTS`, `NOTIFICATION_ACCOUNTS`, `MESSAGE_ACCOUNTS`, `ALARM_EMAIL` | As for production, and optional. `MESSAGE_ACCOUNTS` can be a secret of the environment instead. The relay is always on for the probe's own account on this stage. |
 | `GOOGLE_WORKLOAD_IDENTITY_PROVIDER` | The workload identity provider the Deploy dev workflow signs in to Google through, as `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`. |
 | `GOOGLE_SERVICE_ACCOUNT` | The email of the service account that job acts as. |
 | `PUSH_PROOF` | Optional. `true` adds the [push proof](push-proof.md), a function that shows its role can send to phones through Firebase Cloud Messaging. The CDK app receives it as the context value `pushProof`, and refuses it for production. With it, the stage also has the role the Push proof workflow assumes. |
@@ -264,6 +265,7 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_ORIGIN_SECRET` | The expected value of `x-chord-origin-secret`. |
 | `CHORD_ACCOUNT_TABLE` | The account table's name. Its `sweep` index projects the keys only. |
 | `CHORD_NOTIFICATIONS_TABLE` | The notifications table's name. Unset, the service has no notifications and `GET /v1/account` does not mention them. |
+| `CHORD_MESSAGES_TABLE` | The messages table's name. Unset, the service has no mailbox and `GET /v1/account` does not mention it. |
 | `CHORD_BUCKET` | The bucket for transcripts and assets. |
 | `CHORD_MIN_VERSION` | The oldest Chord version that may sync. |
 | `CHORD_LIMIT_RECORDS` | Records an account may hold: 1000000. |
@@ -286,6 +288,11 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_LIMIT_NOTIFICATIONS_PER_MINUTE` | Notification events created a minute: 10. |
 | `CHORD_LIMIT_NOTIFICATIONS_PER_DAY` | Notification events created a UTC day: 500. |
 | `CHORD_LIMIT_PUSH_REGISTRATIONS_PER_HOUR` | Changes of one phone's push registration an hour: 10. |
+| `CHORD_LIMIT_MESSAGES_PER_MINUTE` | Messages begun a minute: 30. |
+| `CHORD_LIMIT_MESSAGES_PER_DAY` | Messages begun a UTC day: 2000. |
+| `CHORD_LIMIT_MESSAGES_WAITING` | Messages that wait for their computers at once: 500. |
+| `CHORD_LIMIT_MESSAGE_BYTES_WAITING` | The envelopes of those messages, in bytes: 268435456. |
+| `CHORD_MESSAGES_ACCOUNTS` | The accounts the mailbox is on for, written as `CHORD_RELAY_ACCOUNTS` is. The CDK app sets it from `messageAccounts`; unset, it is `off` for every account. |
 | `CHORD_NOTIFICATIONS_ACCOUNTS` | The accounts notifications are on for, written as `CHORD_RELAY_ACCOUNTS` is. The CDK app sets it from `notificationAccounts`; unset, they are `off` for every account. |
 | `CHORD_NOTIFICATIONS_ENVIRONMENT` | The Firebase project phones register for, `dev` or `production`. Unset, or with another value, no Android phone can register. The CDK app sets it on a stage with a Firebase project. |
 | `CHORD_NOTIFICATIONS_QUEUE` | The URL of the queue the API puts messages to phones on. Unset, it queues none and deletes the intent to wake phones alone. The CDK app sets it on a stage with a sender. |
@@ -293,7 +300,7 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_RELAY_ACCOUNTS` | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset, none. A value that is neither also means none, and the function logs an error when it starts. |
 | `CHORD_RELAY_MIN_VERSION` | The oldest Chord version the relay accepts: `0.0.0` when unset. |
 | `CHORD_RELAY_AUTHORIZER` | The authorizer a device names when it connects. Unset when the host's default authorizer applies. |
-| `CHORD_RELAY_DATA_ENDPOINT` | The AWS account's IoT data endpoint, a host name with no scheme, which the API sends `DeleteConnection` to, signed for the function's own region, so the endpoint is the one of the region the function runs in. Unset or not a host name, no connection is ended. |
+| `CHORD_RELAY_DATA_ENDPOINT` | The AWS account's IoT data endpoint, a host name with no scheme, which the API sends `DeleteConnection` and its hints to, signed for the function's own region, so the endpoint is the one of the region the function runs in. Unset or not a host name, no connection is ended and no hint is sent. |
 
 The sync API's role allows:
 
@@ -303,10 +310,12 @@ The sync API's role allows:
 | `dynamodb:Query` | The `sweep` index. |
 | `dynamodb:BatchGetItem`, `Query` | The notifications table. |
 | `dynamodb:PutItem`, `UpdateItem` | The notifications table, in the partitions whose `pk` begins `ACCOUNT#`, which leaves out the stop switch. |
+| `dynamodb:BatchGetItem`, `DeleteItem`, `PutItem`, `Query`, `UpdateItem` | The messages table, in the partitions whose `pk` begins `ACCOUNT#`. |
 | `sqs:SendMessage` | The notifications' queue, on a stage with a sender. |
 | `secretsmanager:DescribeSecret` | Only the configured APNs secrets, to check for a current version. |
 | `s3:GetObject`, `PutObject` | Objects under `t/` and `a/`. |
 | `iot:DeleteConnection` | Any client of the AWS account's IoT in its region. |
+| `iot:Publish` | The topics `chord/v1/*/*/server`, which carry the service's own frames. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
 
 The API queries the `sweep` index only under the `HELD#<account id>#<generation>` partitions, to find the transcripts the limit removes, but the grant covers the whole index. AWS's documentation defines `dynamodb:LeadingKeys` as the table's partition key and does not say whether a query on a global secondary index is checked against the index's partition key, so the grant carries no condition that would rely on it. The role can therefore also query the `SWEEP` partition, where every account's `META` item is, and list every account id and when each account's sweep is next due. The index projects the keys only, so that is all it exposes: the `pk` and `sk` of each item in it, and its `sweep_pk` and `sweep_due`. The role has no `Scan`.
@@ -319,7 +328,7 @@ The sweep's role allows:
 | --- | --- |
 | `dynamodb:BatchGetItem`, `BatchWriteItem`, `ConditionCheckItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
 | `dynamodb:Query` | The `sweep` index. |
-| `dynamodb:BatchWriteItem`, `Query` | The notifications table, in the partitions whose `pk` begins `ACCOUNT#`: it deletes the events of a deleted account. |
+| `dynamodb:BatchWriteItem`, `Query` | The notifications table and the messages table, in the partitions whose `pk` begins `ACCOUNT#`: it deletes the events and messages of a deleted account. |
 | `s3:DeleteObject` | Objects under `t/` and `a/`. |
 | `s3:ListBucket` | The bucket, for the prefixes `t/` and `a/`. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
@@ -328,7 +337,7 @@ It has 512 MB, a 5 minute timeout and, when `RESERVE_CONCURRENCY` is on, a reser
 
 ### The inbox worker
 
-The API's program, run as a function of its own, serves no request. Once a minute EventBridge invokes it with `{"source":"chord.inbox"}`, and it does what [the design](design.md#the-inbox-worker) describes. It is given `CHORD_ACCOUNT_TABLE`, `CHORD_NOTIFICATIONS_TABLE`, `RUST_LOG` and, on a stage with a sender, `CHORD_NOTIFICATIONS_QUEUE`. Its role allows `dynamodb:BatchGetItem` and `DeleteItem` on the notifications table, in the partitions whose `pk` begins `ACCOUNT#`, `dynamodb:Query` on the table's `due` index, `dynamodb:Query` on the account table in the partitions whose `pk` begins `ACCOUNT#` and for the attributes `pk`, `sk` and `push` alone, `sqs:SendMessage` on the queue where there is one, and its own log group. It has 256 MB and a one minute timeout, and reserves no concurrency: the schedule is its only caller, and it deletes only what is still due, so two runs that overlap do no harm.
+The API's program, run as a function of its own, serves no request. Once a minute EventBridge invokes it with `{"source":"chord.inbox"}`, and it does what [the design](design.md#the-inbox-worker) describes. It is given `CHORD_ACCOUNT_TABLE`, `CHORD_NOTIFICATIONS_TABLE`, `CHORD_MESSAGES_TABLE`, `RUST_LOG` and, on a stage with a sender, `CHORD_NOTIFICATIONS_QUEUE`. Its role allows `dynamodb:BatchGetItem` and `DeleteItem` on the notifications table, in the partitions whose `pk` begins `ACCOUNT#`, `BatchGetItem`, `DeleteItem`, `PutItem` and `UpdateItem` on the messages table in the same partitions, `dynamodb:Query` on the two tables' `due` indexes, and on the account table, in the partitions whose `pk` begins `ACCOUNT#`, `dynamodb:Query` for the attributes `pk`, `sk` and `push` alone and `BatchGetItem` for `pk`, `sk` and `generation` alone, `sqs:SendMessage` on the queue where there is one, and its own log group. It has 256 MB and a one minute timeout, and reserves no concurrency: the schedule is its only caller, and it changes only what is still as it read it, so two runs that overlap do no harm.
 
 Each run logs how many items it visited, deleted, left and failed on. A metric filter on its log counts the lines `chord_inbox_long_due`, from a run that found an item due for more than 15 minutes, `chord_inbox_unreadable`, from a run that could not read the index, and `chord_inbox_failed`, from a run that failed on an item, such as one whose messages it could not queue. An alarm notifies the `NotificationAlarms` topic, which `ALARM_EMAIL` subscribes to, when two of three minutes have such a line. Two more notify it when the function fails or times out in two minutes of three, and when it has not been invoked for five minutes.
 
