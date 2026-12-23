@@ -1405,6 +1405,95 @@ async fn every_removal_with_the_relay_failing() {
     assert!(account.relay.ended().is_empty());
 }
 
+impl Account {
+    /// The feed positions of the nudges published since the last `seen`.
+    fn nudges(&self, seen: &mut usize) -> Vec<u64> {
+        let frames = self.relay.published().split_off(*seen);
+        *seen += frames.len();
+        let topic = format!("chord/v1/{}/all/server", self.id);
+        frames
+            .iter()
+            .map(|(to, frame)| {
+                assert_eq!(*to, topic);
+                assert_eq!(frame[..18], [&[1, 7][..], &[0; 16]].concat());
+                u64::from_be_bytes(frame[18..].try_into().expect("the header alone"))
+            })
+            .collect()
+    }
+
+    async fn feed(&self, device: Id) -> u64 {
+        let account: chord_account_wire::Account = self.get(device, "/v1/account").await.ok(200);
+        account.feed
+    }
+}
+
+#[tokio::test]
+async fn nudges_of_the_feed() {
+    let Some(account) = account(&[
+        ("CHORD_RELAY_HOST", "relay.example.com"),
+        ("CHORD_RELAY_ACCOUNTS", "*"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let (a, b, c) = (device(1), device(2), device(3));
+    let mut seen = 0;
+    // The keys and the first device are two changes of one write, and one
+    // nudge with the position after both.
+    account.first_machine(a).await;
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
+    account.register(b).await;
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
+
+    let pairing = device(100);
+    account.start_pairing(c, pairing).await.ok::<Pairing>(201);
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
+    account.answer_pairing(a, pairing).await.ok::<Pairing>(200);
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
+
+    account.rename(a, b, b"label").await.ok::<Value>(200);
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
+    let path = format!("/v1/devices/{b}");
+    let removed = account.call(a, "DELETE", &path, None).await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
+
+    // A change of another type moves the feed and nudges no one.
+    let position = account.feed(a).await;
+    account
+        .put_record(a, &Id::from([7; 16]).to_string(), 0, vec![1; 64])
+        .await
+        .ok::<WriteResult>(200);
+    account
+        .send(a, "PUT", "/v1/account/settings", AccountSettings::default())
+        .await
+        .ok::<AccountSettings>(200);
+    assert_eq!(account.feed(a).await, position + 2);
+    assert_eq!(account.nudges(&mut seen), [0; 0]);
+
+    // A write that is refused changes nothing.
+    let refused = account.call(a, "DELETE", &path, None).await;
+    refused.error(404, ErrorCode::NotFound);
+    assert_eq!(account.nudges(&mut seen), [0; 0]);
+
+    // An account cut off from the relay gets none, and neither does one the
+    // relay is not on for. A relay that fails changes nothing.
+    account.set_number("META", "relay_blocked", 1).await;
+    account.rename(a, a, b"one").await.ok::<Value>(200);
+    account.set_number("META", "relay_blocked", 0).await;
+    let mut app = account.app.clone();
+    app.config.relay.accounts = chord_account_api::config::Accounts::Listed(HashSet::new());
+    let off = account.with_app(app);
+    off.rename(a, a, b"two").await.ok::<Value>(200);
+    account.relay.fail(true);
+    account.rename(a, a, b"three").await.ok::<Value>(200);
+    account.relay.fail(false);
+    assert_eq!(account.nudges(&mut seen), [0; 0]);
+    account.rename(a, a, b"four").await.ok::<Value>(200);
+    assert_eq!(account.nudges(&mut seen), [account.feed(a).await]);
+}
+
 const ISSUER: &str = "https://account.example.com/";
 const IOT_ARN: &str = "arn:aws:iot:eu-north-1:123456789012";
 

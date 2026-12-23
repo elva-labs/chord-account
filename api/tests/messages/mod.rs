@@ -150,6 +150,13 @@ impl Account {
         messages.first().map(|message| message.state)
     }
 
+    /// The `mail` frames published, each with its topic.
+    fn hints(&self) -> Vec<(String, Vec<u8>)> {
+        let mut frames = self.relay.published();
+        frames.retain(|(_, frame)| frame[1] == 8);
+        frames
+    }
+
     fn mailbox_table(&self) -> &str {
         self.app.config.messages.table.as_deref().unwrap()
     }
@@ -271,7 +278,7 @@ async fn a_message_from_deposited_to_taken() {
     let mut frame = vec![0; 26];
     (frame[0], frame[1]) = (1, 8);
     let topic = format!("chord/v1/{}/{}/server", account.id, device(COMPUTER));
-    assert_eq!(account.relay.published(), [(topic, frame)]);
+    assert_eq!(account.hints(), [(topic, frame)]);
     let collected = account.collected().await;
     assert_eq!(
         collected,
@@ -317,7 +324,7 @@ async fn a_message_from_deposited_to_taken() {
     assert_eq!(account.tally().await, [1, 0, 0]);
     assert_eq!(account.collected().await, []);
     assert_eq!(account.standing(9).await, Some(MessageState::Taken));
-    assert_eq!(account.relay.published().len(), 1);
+    assert_eq!(account.hints().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -338,7 +345,7 @@ async fn a_deposit_repeated() {
     );
     assert_eq!(account.tally().await, [1, 1, 100]);
     assert_eq!(account.collected().await.len(), 1);
-    assert_eq!(account.relay.published().len(), 1);
+    assert_eq!(account.hints().len(), 1);
 
     // Other bytes under the id are refused, whatever differs.
     for other in [
@@ -511,7 +518,7 @@ async fn a_message_taken_back() {
     assert_eq!(late, taken_back);
     assert_eq!(account.collected().await, []);
     assert_eq!(account.tally().await, [2, 0, 0]);
-    assert_eq!(account.relay.published().len(), 1);
+    assert_eq!(account.hints().len(), 1);
 }
 
 #[tokio::test]
@@ -530,7 +537,7 @@ async fn a_claim_before_the_deposit() {
     assert_eq!(account.deposit(&letter).await.ok::<Message>(201), claimed);
     assert_eq!(account.collected().await, []);
     assert_eq!(account.tally().await, [1, 0, 0]);
-    assert_eq!(account.relay.published(), []);
+    assert_eq!(account.hints(), []);
     // It can't be taken back, though the computer hears that it was asked.
     let asked: Message = account.take_back(&letter).await.ok(200);
     assert_eq!((asked.state, asked.take_back), (MessageState::Taken, true));
@@ -560,7 +567,7 @@ async fn a_taken_message_asked_back() {
         assert_eq!((asked.state, asked.take_back), (MessageState::Taken, true));
     }
     // The computer is told once, by a hint and in its listing.
-    assert_eq!(account.relay.published().len(), 2);
+    assert_eq!(account.hints().len(), 2);
     let collected = account.collected().await;
     assert_eq!(collected.len(), 1);
     assert_eq!(collected[0].state, MessageState::Taken);
@@ -1123,7 +1130,7 @@ async fn hints_that_are_not_sent() {
     let mut app = account.app.clone();
     app.config.relay.accounts = chord_account_api::config::Accounts::Listed(HashSet::new());
     account.with_app(app).deposited(3).await;
-    assert_eq!(account.relay.published(), []);
+    assert_eq!(account.hints(), []);
     assert_eq!(account.collected().await.len(), 3);
 }
 

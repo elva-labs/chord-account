@@ -925,7 +925,7 @@ A device that closes its connection on purpose, on quitting or signing out, send
 
 ### Nudges from the API
 
-After a change of type `pairing`, `device` or `keys` commits, the API publishes a `feed` frame, the header alone with the new feed position as its counter, to `chord/v1/<account>/all/server`, when the relay is on for the account. A device whose feed position is below the counter reads the feed, at most once a second. A nudge is a hint and nothing more: it is not signed, it carries nothing the device acts on but the read, and a publish that fails is logged and left, since the device reads the feed on its timer anyway. This is what lets a machine connected to the relay see a pairing at once without polling, and a host see a removal at once.
+After a write with a change of type `pairing`, `device` or `keys` commits, the API publishes one `feed` frame, the header alone with the new feed position as its counter, to `chord/v1/<account>/all/server`, when the relay is on for the account and the account is not blocked from it. A device whose feed position is below the counter reads the feed, at most once a second. A nudge is a hint and nothing more: it is not signed, it carries nothing the device acts on but the read, the request that made the change waits at most a second for it, and a publish that fails is logged without an id and left, since the device reads the feed on its timer anyway. This is what lets a machine connected to the relay see a pairing at once without polling, and a host see a removal at once.
 
 ### The handshake
 

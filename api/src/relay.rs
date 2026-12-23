@@ -1,8 +1,9 @@
 //! What the API does at the relay. It ends a removed device's connections:
 //! a call that fails is logged and left, and the authorizer refuses the
 //! device at the connection's next refresh, within about ten minutes. It
-//! also hints to a computer that a message waits: one that fails is left as
-//! well, and the computer finds the message when it next asks. A failure is
+//! also hints to a computer that a message waits, and to every device that the
+//! feed has moved on: a hint that fails is left as well, and the devices find
+//! what it was of when they next ask. A failure is
 //! logged by its code, without an id or the call's answer, which can hold
 //! one.
 
@@ -18,7 +19,7 @@ use tokio::task::JoinSet;
 
 /// How long one `DeleteConnection` may take before it is left.
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long a hint may take, which the phone that deposits waits for.
+/// How long a hint may take, which the request that causes it waits for.
 const HINT_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
@@ -118,12 +119,24 @@ impl Relay {
         let topic = Topic::ServerTo {
             account: *account,
             to: *computer,
-        }
-        .to_string();
+        };
+        self.hint(topic, FrameKind::Mail, 0).await;
+    }
+
+    /// Tells every device of the account that its feed has moved on to
+    /// `position`, with a `feed` frame.
+    pub async fn feed(&self, account: &Id, position: u64) {
+        let topic = Topic::Server { account: *account };
+        self.hint(topic, FrameKind::Feed, position).await;
+    }
+
+    /// Publishes a frame that is its header alone, once.
+    async fn hint(&self, topic: Topic, kind: FrameKind, counter: u64) {
+        let topic = topic.to_string();
         let frame = FrameHeader {
-            kind: FrameKind::Mail,
+            kind,
             session: NO_SESSION,
-            counter: 0,
+            counter,
         }
         .to_bytes()
         .to_vec();
@@ -151,10 +164,11 @@ impl Relay {
                 match tokio::time::timeout(HINT_TIMEOUT, call.send()).await {
                     Ok(Ok(_)) => {}
                     Ok(Err(error)) => tracing::warn!(
+                        ?kind,
                         code = error.code().unwrap_or("none"),
-                        "a computer was not told of a message"
+                        "a hint was not published"
                     ),
-                    Err(_) => tracing::warn!("a computer was not told of a message in time"),
+                    Err(_) => tracing::warn!(?kind, "a hint was not published in time"),
                 }
             }
         }
@@ -325,7 +339,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hint_does_not_hold_the_deposit_up() {
+    async fn a_nudge_carries_the_feed_position_to_every_device() {
+        let connections = Connections::default();
+        let relay = Relay::Memory(connections.clone());
+        let account = Id::from([1; 16]);
+        relay.feed(&account, 0x0102).await;
+        let mut frame = vec![0; 26];
+        (frame[0], frame[1]) = (1, 7);
+        (frame[24], frame[25]) = (1, 2);
+        assert_eq!(
+            connections.published(),
+            [(format!("chord/v1/{account}/all/server"), frame)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hint_does_not_hold_its_request_up() {
         let (account, computer) = (Id::from([1; 16]), Id::from([2; 16]));
         let started = Instant::now();
         let silent = Relay::Iot(client(&endpoint(None)));

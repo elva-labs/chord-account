@@ -224,6 +224,7 @@ Assumed:
 - **The mix of an hour of driving**: 30% a reply streaming, 5% a build printing, 10% typing at about three frames a key (the keystroke, its answer and its echo), and 55% idle at 0.2 frames a second. With 100 ms batching that is 4.4 frames a second while driving, each one unit, counted in and out. This mix is the weakest number here: nothing was recorded from real use.
 - A desktop is connected to the relay whenever Chord is open, `H` hours a month. It connects again with a fresh token four times an hour, and each connection's authorizer runs about three times, at the connect and at two refreshes: 12 runs a connected hour, at 256 MB and 5 ms, with four read units each, since its three reads are strongly consistent.
 - Each connect publishes the device's `here` and, for the connection it replaces, its `gone`, each delivered to the account's other devices: `2m` units a connect.
+- The [nudges](design.md#nudges-from-the-api) after a change of the account's devices, keys or pairings are left out: each is `1 + m` units, and an account has a few a month.
 - A session to another machine is opened twice an hour of driving, at three units for its `open` and `accept`, counted in and out.
 
 ### Per user
