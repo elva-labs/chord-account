@@ -323,7 +323,7 @@ async fn report_version(ctx: &Context<'_>, update: &UpdateDevice) -> Result<Stor
                 Some(UpdateItemError::ConditionalCheckFailedException(_))
             ) =>
         {
-            Err(ApiError::device_required())
+            Err(feed::device_removed())
         }
         Err(error) => Err(error.into()),
     }
