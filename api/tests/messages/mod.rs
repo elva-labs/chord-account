@@ -1113,6 +1113,83 @@ async fn a_deleted_accounts_messages() {
     assert!(account.mailbox_items().await.is_empty());
 }
 
+impl Account {
+    /// Whether a feed read by `computer` says that it has something to
+    /// collect, the same from a page with changes and one without.
+    async fn told_of_mail(&self, computer: u8) -> bool {
+        let computer = device(computer);
+        let all: Changes = self.get(computer, "/v1/changes?since=0").await.ok(200);
+        let path = format!("/v1/changes?since={}", all.next_since);
+        let none: Changes = self.get(computer, &path).await.ok(200);
+        assert!(!all.changes.is_empty() && none.changes.is_empty());
+        assert_eq!(all.mail, none.mail);
+        all.mail
+    }
+}
+
+#[tokio::test]
+async fn a_feed_read_that_says_a_message_waits() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    assert!(!account.told_of_mail(COMPUTER).await);
+    let first = account.deposited(1).await;
+    let second = account.deposited(2).await;
+    // It is said to the computer they are for alone.
+    assert!(account.told_of_mail(COMPUTER).await);
+    assert!(!account.told_of_mail(OTHER_COMPUTER).await);
+    let path = "/v1/changes?since=0";
+    let phone = account
+        .call_as("chord-phone", device(PHONE), "GET", path, None)
+        .await;
+    assert!(!phone.ok::<Changes>(200).mail);
+
+    // Until each is collected, and again when one of them is asked back.
+    account.claim(&first).await.ok::<Message>(200);
+    assert!(account.told_of_mail(COMPUTER).await);
+    account.claim(&second).await.ok::<Message>(200);
+    assert!(!account.told_of_mail(COMPUTER).await);
+    account.take_back(&first).await.ok::<Message>(200);
+    assert!(account.told_of_mail(COMPUTER).await);
+    account.claim(&first).await.ok::<Message>(200);
+    assert!(!account.told_of_mail(COMPUTER).await);
+
+    // Nothing of a phone that was removed, or past its time, is told of,
+    // though the worker has not been to it.
+    let letter = DepositMessage {
+        from: device(OTHER_PHONE),
+        ..account.letter(3)
+    };
+    account.deposit(&signed(letter)).await.ok::<Message>(201);
+    assert!(account.told_of_mail(COMPUTER).await);
+    account.remove(OTHER_PHONE).await;
+    assert!(!account.told_of_mail(COMPUTER).await);
+    account.deposited(4).await;
+    assert!(account.told_of_mail(COMPUTER).await);
+    account.app.clock.advance(MESSAGE_SECONDS);
+    assert!(!account.told_of_mail(COMPUTER).await);
+}
+
+#[tokio::test]
+async fn a_feed_read_where_no_message_is_told_of() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    account.deposited(1).await;
+    // The mailbox is off for the account, or the service has none.
+    let mut app = account.app.clone();
+    app.config.messages.accounts = chord_account_api::config::Accounts::Listed(HashSet::new());
+    assert!(!account.with_app(app).told_of_mail(COMPUTER).await);
+    let mut app = account.app.clone();
+    app.config.messages.table = None;
+    assert!(!account.with_app(app).told_of_mail(COMPUTER).await);
+    // A mailbox that can't be read does not hold the feed up.
+    let mut app = account.app.clone();
+    app.config.messages.table = Some("no-such-table".into());
+    assert!(!account.with_app(app).told_of_mail(COMPUTER).await);
+    assert!(account.told_of_mail(COMPUTER).await);
+}
+
 #[tokio::test]
 async fn hints_that_are_not_sent() {
     let Some(account) = mailbox(&[]).await else {

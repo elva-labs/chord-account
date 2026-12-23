@@ -739,6 +739,7 @@ fn changes() {
             ],
             next_since: 45,
             more: false,
+            mail: false,
         },
         &format!(
             concat!(
@@ -754,6 +755,15 @@ fn changes() {
             OTHER,
             OTHER
         ),
+    );
+    pin(
+        &Changes {
+            changes: vec![],
+            next_since: 45,
+            more: false,
+            mail: true,
+        },
+        r#"{"changes":[],"next_since":45,"more":false,"mail":true}"#,
     );
 }
 
@@ -1532,6 +1542,7 @@ fn defaulted_fields_may_be_absent() {
             changes: vec![],
             next_since: 0,
             more: false,
+            mail: false,
         },
     );
     reads(

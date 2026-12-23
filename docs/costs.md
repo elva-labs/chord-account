@@ -169,7 +169,7 @@ What a [message](design.md#messages) from a phone adds, on top of everything abo
 | Hint over the relay | 2 messages, one in and one out | 2 |
 | **Sum** | | **about 50** |
 
-A message is therefore about $0.00005: $0.15 a month at 100 messages a day, and $0.03 at 20. One that waits costs a few units more for each day. Storage is next to nothing, since an envelope goes when its message is taken. The most an account may have waiting, 256 MiB, is about $0.07 a month.
+A message is therefore about $0.00005: $0.15 a month at 100 messages a day, and $0.03 at 20. One that waits costs a few units more for each day. Storage is next to nothing, since an envelope goes when its message is taken. The most an account may have waiting, 256 MiB, is about $0.07 a month. While the mailbox is on for an account, each feed read also looks for messages, one read unit when there are none: $0.005 a month for the Power User.
 
 ## Fixed costs
 

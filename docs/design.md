@@ -1566,7 +1566,7 @@ A waiting message becomes `taken_back`. For an id the API does not hold it recor
 
 ### Telling the computer
 
-After a deposit, and after a message was asked back, the API publishes a `mail` frame to the computer's own topic on the relay, `chord/v1/<account>/<computer>/server`, when the relay is on for the account and the account is not blocked from it. The frame is the header alone and names no message. It is a hint: it is not signed, the phone's answer waits at most a second for it, and one that fails is logged without an id and not sent again. The computer does nothing on it but list its messages. It lists them also each time it connects to the relay, so a lost hint delays a message and loses none.
+After a deposit, and after a message was asked back, the API publishes a `mail` frame to the computer's own topic on the relay, `chord/v1/<account>/<computer>/server`, when the relay is on for the account and the account is not blocked from it. The frame is the header alone and names no message. It is a hint: it is not signed, the phone's answer waits at most a second for it, and one that fails is logged without an id and not sent again. The computer does nothing on it but list its messages. It lists them also each time it connects to the relay, and when a read of [the change feed](#the-change-feed) carries `mail`, so a lost hint delays a message and loses none.
 
 ### How long a message is kept
 
@@ -1587,7 +1587,7 @@ An ended message is kept so that a phone can learn how it ended, and so that a c
 | the account is deleted | every request is refused, and the sweep deletes the messages with the account's other items |
 | a new account key | nothing is sealed again. The keyring opens the messages that wait |
 
-Messages are not in the change feed, which would keep their times for 90 days.
+Messages are not among the changes of the feed, which would keep their times for 90 days.
 
 ### What the service sees of a message
 
@@ -1810,6 +1810,8 @@ Every change to an account gets the next number in the account's feed: a record 
 
 `GET /v1/changes?since=<n>` returns the changes after `n` in order, with the current form of each changed record inline, each record once, up to `limit` (default 200, at most 500) and up to 4 MiB of response, whichever comes first, since a Lambda response is at most 6 MB. A page can hold fewer changes than were asked for. A change to a record that the sweep has since removed is left out, so a page can hold none and still move the position on. `more` says whether there are more. Each change has a `type`, one of `record`, `device`, `keys`, `pairing`, `transcript` and `account`; a Chord skips types it does not know. A `transcript` change names the session whose transcript was removed, whether by the limit, the retention or the user, with `removed` true, or one that a commit brought back after a removal, with `removed` false. The feed keeps 90 days; an older `since` gets `410 cursor_expired`, and Chord lists every record again.
 
+The answer also carries `mail`, true when the caller is a computer with a [message](#messages) to collect and left out otherwise. It is no change and has no position: it says what waits at the time of the read, on a page with changes and on one without. It is said only while the mailbox is on for the account, and a mailbox that cannot be read leaves it out and does not hold the feed up.
+
 A new machine lists the records with `GET /v1/records`, in pages bounded by count and by bytes in the same way, which also returns the feed position when the listing began, and follows the feed from there. `GET /v1/transcripts` is paged in the same way, up to 1,000 transcripts and 4 MiB, with `next` passed back as `after`. A page of these listings or of the history reads at most 4,000 items and 32 queries, counting the items a reset left that it passes over, so a page can hold few records or none and still carry a cursor; the listing ends at the page without one.
 
 `GET /v1/history` returns the entries of the account, of a kind or of one record in the order of their sort keys, by kind, then id, then version. It is paged in the same way: up to `limit` entries (default 500, at most 500) and up to 4 MiB, with `next` an opaque cursor that is passed back as `cursor` and is absent on the last page.
@@ -1828,6 +1830,7 @@ Chord reads the feed at launch, when its window gains focus (at most every five 
 - Wire 0.5.0 adds notifications: `notifications` in `Account`, the push registration, the event's requests and answers, and the content sealed in an event. Every addition is a new type or optional, so the minimum Chord version does not move. [What an older Chord does](#what-an-older-chord-does) says how the versions behave beside each other.
 - Wire 0.6.0 adds APNs to [Registrations](#registrations). A phone or host using 0.5.0 reads `apns` as `Unknown` and still reads the FCM senders. A service using 0.5.0 refuses the unknown provider. The FCM forms stay the same.
 - Wire 0.7.0 adds [Messages](#messages): `messages` in `Account`, the deposit, take-back, claim and refusal, the message and its page, the sealed content, the error `recipient_gone`, and the frame kind `mail` with its topic. Every addition is a new type, a new value of an enum that reads an unknown value as unknown, or optional, so the minimum Chord version does not move. A Chord built with an older wire crate deposits nothing, collects nothing, and drops a `mail` frame as one of a kind it does not know. A message to it waits until its time runs out.
+- Wire 0.8.0 adds `mail` to the answer of [the change feed](#the-change-feed). It is optional, so the minimum Chord version does not move. A Chord built with an older wire crate ignores it.
 - A Chord ignores kinds it does not know and never deletes them. A feed change of a type it does not know is skipped.
 - Schemas are described in [Schemas](#schemas).
 

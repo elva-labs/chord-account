@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use aws_sdk_dynamodb::types::TransactWriteItem;
 use chord_account_wire::{
     ClaimMessage, DepositMessage, ErrorCode, HybridSignature, Id, MESSAGE_ENVELOPE_BYTES,
-    MESSAGE_IDS, MESSAGE_PAGE_MESSAGES, MESSAGE_SECONDS, MessagePage, MessageState,
+    MESSAGE_IDS, MESSAGE_PAGE_MESSAGES, MESSAGE_SECONDS, Message, MessagePage, MessageState,
     REFUSAL_ENVELOPE_BYTES, RefuseMessage, Sha256, TakeBackMessage,
 };
 use sha2::Digest;
@@ -24,7 +24,7 @@ use crate::http::{Client, Request, Response};
 use crate::messages::{self as mailbox, Room, StoredMessage, Tally};
 use crate::notifications::commit;
 use crate::signing;
-use crate::store::{self, Attrs, DAY, Expr, META, Meta, Range, StoredDevice};
+use crate::store::{self, Attrs, Collected, DAY, Expr, META, Meta, Range, StoredDevice};
 
 const ATTEMPTS: u32 = 8;
 /// The attempts that take the count to hold every waiting message. The two
@@ -264,25 +264,47 @@ pub async fn list(ctx: &Context<'_>) -> Result<Response> {
     if ctx.caller.claims.client == Client::Phone {
         return list_named(ctx).await;
     }
-    let caller = ctx.caller.device_id();
-    let prefix = mailbox::mail_prefix(&caller);
     let after = ctx
         .request
         .query("after")
         .map(str::parse::<Id>)
         .transpose()
-        .map_err(|_| ApiError::bad_request("The message to list after is not an id."))?
-        .map(|id| format!("{prefix}{id}"));
+        .map_err(|_| ApiError::bad_request("The message to list after is not an id."))?;
+    let page = collectable(ctx, after, MESSAGE_PAGE_MESSAGES).await?;
+    let next = match (&page.last_sk, page.more) {
+        (Some(last), true) => Some(
+            last.strip_prefix(&mailbox::mail_prefix(&ctx.caller.device_id()))
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| store::malformed("sk"))?,
+        ),
+        _ => None,
+    };
+    Response::ok(&MessagePage {
+        messages: page.values,
+        next,
+    })
+}
+
+/// Up to `max` of the messages the calling computer has to collect, from the
+/// one after `after` on.
+async fn collectable(
+    ctx: &Context<'_>,
+    after: Option<Id>,
+    max: usize,
+) -> Result<Collected<Message>> {
+    let caller = ctx.caller.device_id();
+    let prefix = mailbox::mail_prefix(&caller);
+    let after = after.map(|id| format!("{prefix}{id}"));
     let account = ctx.account();
     let (generation, now) = (ctx.caller.meta.generation, ctx.now());
     let devices = store::load_device_ids(ctx.app, &account).await?;
-    let page = store::collect_in(
+    store::collect_in(
         ctx.app,
         mailbox::table(ctx.app)?,
         &store::pk(&account),
-        &Range::Prefix(prefix.clone()),
+        &Range::Prefix(prefix),
         after.as_deref(),
-        MESSAGE_PAGE_MESSAGES,
+        max,
         PAGE_BYTES,
         |item| {
             let (message, held_in) = mailbox::mail_from_item(item, &caller)?;
@@ -297,19 +319,44 @@ pub async fn list(ctx: &Context<'_>) -> Result<Response> {
             Ok(Some((message, weight + 256)))
         },
     )
+    .await
+}
+
+/// Whether the caller is a computer with something to collect, which its
+/// read of the feed tells it. A mailbox that can't be read has nothing to
+/// tell, so it holds no feed up.
+pub async fn has_mail(ctx: &Context<'_>) -> bool {
+    if ctx.caller.claims.client == Client::Phone || !mailbox::is_on(ctx.app, &ctx.account()) {
+        return false;
+    }
+    match any_collectable(ctx).await {
+        Ok(any) => any,
+        Err(_) => {
+            tracing::warn!("a feed read could not say whether a message waits");
+            false
+        }
+    }
+}
+
+async fn any_collectable(ctx: &Context<'_>) -> Result<bool> {
+    // Most reads find nothing, and one query says so.
+    let (page, _) = store::query_page_in(
+        ctx.app,
+        mailbox::table(ctx.app)?,
+        &store::pk(&ctx.account()),
+        &Range::Prefix(mailbox::mail_prefix(&ctx.caller.device_id())),
+        None,
+        Some(1),
+        false,
+    )
     .await?;
-    let next = match (&page.last_sk, page.more) {
-        (Some(last), true) => Some(
-            last.strip_prefix(&prefix)
-                .and_then(|id| id.parse().ok())
-                .ok_or_else(|| store::malformed("sk"))?,
-        ),
-        _ => None,
-    };
-    Response::ok(&MessagePage {
-        messages: page.values,
-        next,
-    })
+    if page.is_empty() {
+        return Ok(false);
+    }
+    let page = collectable(ctx, None, 1).await?;
+    // A page that ran out of items to read before it found one leaves it to
+    // the listing.
+    Ok(!page.values.is_empty() || page.more)
 }
 
 /// The messages of the calling phone's among those it names. One the account
