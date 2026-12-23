@@ -1146,6 +1146,18 @@ async fn a_feed_read_that_says_a_message_waits() {
         .call_as("chord-phone", device(PHONE), "GET", path, None)
         .await;
     assert!(!phone.ok::<Changes>(200).mail);
+    // Nor is a phone told of an item kept as mail for it, which no deposit
+    // makes, since a phone collects nothing.
+    let mut item = account.mailbox_item(&mail(1)).await.unwrap();
+    let key = format!("MAIL#{}#{}", device(PHONE), message_id(1));
+    item.insert("sk".into(), AttributeValue::S(key));
+    let put = account.app.db.put_item().set_item(Some(item));
+    let put = put.table_name(account.mailbox_table()).send().await;
+    put.expect("the item is put");
+    let phone = account
+        .call_as("chord-phone", device(PHONE), "GET", path, None)
+        .await;
+    assert!(!phone.ok::<Changes>(200).mail);
 
     // Until each is collected, and again when one of them is asked back.
     account.claim(&first).await.ok::<Message>(200);
