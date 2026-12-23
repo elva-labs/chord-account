@@ -212,6 +212,20 @@ The Relay probe workflow, which Deploy dev runs once the stacks are deployed and
 
 It is given `CHORD_ACCOUNT_TABLE`, the relay's settings as the sync API is given them, `CHORD_ISSUER`, the issuer's URL, whose key set it reads, and `CHORD_RELAY_IOT_ARN`, the `arn:aws:iot:<region>:<account>` prefix its policies are written for. Its role allows `dynamodb:GetItem` on the account table, for keys under `ACCOUNT#` and the attributes the design names, and its own log group. It has 256 MB, five seconds and, when `RESERVE_CONCURRENCY` is on, a reserved concurrency of 10. It logs the reason for each refusal at info.
 
+## Messages
+
+The [mailbox for messages](design.md#messages) is deployed on every stage and is off until `MESSAGE_ACCOUNTS` lists an account. Keep a list of account ids in the environment secret of that name, so GitHub masks them in the public log. A change of it takes effect at the stage's next deploy. `GET /v1/account` then gives the listed account `messages` with the state `on`, and every other account `off`.
+
+### The messages probe
+
+`GET /v1/messages` takes a token and shares its path with `POST /v1/messages`, which takes none. The probe checks from outside that API Gateway keeps the two apart. Run it against the dev stage after a deploy that touches the routes, and before the first account is listed:
+
+```
+python3 ops/messages-probe.py https://<the stage's domain>
+```
+
+It needs Python 3 and nothing else, no credentials included. It sends listings without a token and with one that is not a token, which API Gateway has to refuse itself, and an empty deposit, which has to reach the function and be refused there. It writes nothing. Each check prints a line that begins `ok` or `FAIL`, and it exits with 1 when one fails. Do not list an account in `MESSAGE_ACCOUNTS` while a check fails.
+
 ## Idle cost
 
 [Hosting costs](costs.md#fixed-costs) lists what the service costs with no users.
