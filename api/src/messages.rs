@@ -8,7 +8,7 @@
 
 use aws_sdk_dynamodb::types::{Delete, TransactWriteItem};
 use chord_account_wire::{
-    Bytes, HybridSignature, Id, MESSAGE_SECONDS, Message, MessageState, MessagesCapability,
+    Bytes, HybridSignature, Id, MESSAGE_RECORD_SECONDS, Message, MessageState, MessagesCapability,
     MessagesState, Sha256,
 };
 
@@ -162,7 +162,7 @@ impl StoredMessage {
         let (due, end) = if self.state == MessageState::Waiting {
             (
                 self.expires.min(now + DAY),
-                self.expires.saturating_add(MESSAGE_SECONDS),
+                self.expires.saturating_add(MESSAGE_RECORD_SECONDS),
             )
         } else {
             (self.expires, self.expires)
@@ -201,11 +201,12 @@ impl StoredMessage {
         self
     }
 
-    /// Ends the message at `now`. It is kept at least until a copy of its
-    /// deposit is too old to be taken.
+    /// Ends the message at `now`. How it ended is kept at least until a copy
+    /// of its deposit is too old to be taken, also when it was written ahead
+    /// of the API's clock.
     pub fn end(&mut self, state: MessageState, now: u64) {
         self.state = state;
-        self.expires = now.max(self.written).saturating_add(MESSAGE_SECONDS);
+        self.expires = now.max(self.written).saturating_add(MESSAGE_RECORD_SECONDS);
     }
 
     /// The put of a new message, on the condition that no item has its id.
@@ -512,6 +513,8 @@ pub fn drop_waiting(
 
 #[cfg(test)]
 mod tests {
+    use chord_account_wire::MESSAGE_SECONDS;
+
     use super::*;
 
     const NOW: u64 = 1_800_000_000;
@@ -522,8 +525,8 @@ mod tests {
             from: Id::from([3; 16]),
             to: Id::from([2; 16]),
             state: MessageState::Waiting,
-            written: NOW - 5,
-            created: NOW,
+            written: NOW,
+            created: NOW + 5,
             expires: NOW + MESSAGE_SECONDS,
             generation: 4,
             digest: Some(Sha256::from([7; 32])),
@@ -540,10 +543,10 @@ mod tests {
         let item = message.to_item(&account, NOW).unwrap();
         assert_eq!(StoredMessage::from_item(&item).unwrap(), message);
         assert_eq!(item.num("due").unwrap(), NOW + DAY);
-        assert_eq!(item.num("ttl").unwrap(), NOW + 60 * DAY + 3_600);
+        assert_eq!(item.num("ttl").unwrap(), NOW + 33 * DAY + 3_600);
         // On its last day it is due when it runs out.
-        let item = message.to_item(&account, NOW + 29 * DAY + 5).unwrap();
-        assert_eq!(item.num("due").unwrap(), NOW + 30 * DAY);
+        let item = message.to_item(&account, NOW + 2 * DAY + 5).unwrap();
+        assert_eq!(item.num("due").unwrap(), NOW + 3 * DAY);
 
         let mut ended = StoredMessage {
             reason: Some(Bytes(vec![1; 8])),
@@ -564,17 +567,44 @@ mod tests {
         assert_eq!(waiting().at(ends - 1), waiting());
         let expired = waiting().at(ends);
         assert_eq!(expired.state, MessageState::Expired);
-        assert_eq!(expired.expires, ends + MESSAGE_SECONDS);
+        assert_eq!(expired.expires, ends + MESSAGE_RECORD_SECONDS);
         assert_eq!(expired.clone().at(ends + DAY), expired);
     }
 
     #[test]
     fn an_ended_message_outlives_its_deposit() {
-        let mut message = StoredMessage {
-            written: NOW + 100,
+        for written in [NOW - MESSAGE_SECONDS + 1, NOW, NOW + 100, NOW + DAY] {
+            let read = StoredMessage {
+                written,
+                expires: NOW.min(written) + MESSAGE_SECONDS,
+                ..waiting()
+            };
+            let mut taken = read.clone();
+            taken.end(MessageState::Taken, NOW);
+            assert_eq!(taken.expires, NOW.max(written) + MESSAGE_RECORD_SECONDS);
+            for ended in [taken, read.at(NOW + MESSAGE_SECONDS)] {
+                assert_ne!(ended.state, MessageState::Waiting);
+                assert!(ended.expires >= written + MESSAGE_SECONDS);
+            }
+        }
+    }
+
+    /// The time a message waits is the one it was stored with.
+    #[test]
+    fn a_message_stored_with_a_longer_wait_runs_it_out() {
+        let account = Id::from([1; 16]);
+        let ends = NOW + 30 * DAY;
+        let message = StoredMessage {
+            expires: ends,
             ..waiting()
         };
-        message.end(MessageState::Taken, NOW);
-        assert_eq!(message.expires, NOW + 100 + MESSAGE_SECONDS);
+        let late = NOW + 4 * DAY;
+        assert_eq!(message.clone().at(late), message);
+        let item = message.to_item(&account, late).unwrap();
+        assert_eq!(item.num("due").unwrap(), late + DAY);
+        assert_eq!(item.num("ttl").unwrap(), NOW + 60 * DAY + 3_600);
+        let expired = message.at(ends);
+        assert_eq!(expired.state, MessageState::Expired);
+        assert_eq!(expired.expires, ends + MESSAGE_RECORD_SECONDS);
     }
 }

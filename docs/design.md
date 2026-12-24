@@ -1574,7 +1574,7 @@ A waiting message becomes `taken_back`. For an id the API does not hold it recor
 | Request | Case | Answer |
 |---|---|---|
 | deposit | taken, or sent again | 201 with the message as it is now |
-| deposit, take-back, claim | written 30 days ago or longer, and not held | 201 for a deposit and 200 for the others, with the message as `expired`. Nothing is stored |
+| deposit, take-back, claim | written 3 days ago or longer, and not held | 201 for a deposit and 200 for the others, with the message as `expired`. Nothing is stored |
 | deposit, take-back, claim | written more than a day ahead of the API's time, and not held | `400 clock_skew` |
 | deposit, take-back, claim | the id is in use with another phone, computer or `written`, or was used before a reset | `400 bad_request` |
 | deposit | the id is held with other content; the message has parts; the envelope is of another version | `400 bad_request` |
@@ -1595,12 +1595,11 @@ After a deposit, and after a message was asked back, the API publishes a `mail` 
 
 | What | Kept |
 |---|---|
-| an envelope and its signature | until the message ends, and at most 30 days from the deposit |
-| the rest of a message | until 30 days after it ended |
-| a message that was claimed or taken back before its deposit | until 30 days after it was written, when a deposit of it is too old to be taken |
+| an envelope and its signature | until the message ends, and at most 3 days from when the message was written |
+| the rest of a message, also of one that was claimed or taken back before its deposit | until 30 days after it ended, or after it was written when that is later by the API's clock |
 | the count of an account's messages | until the UTC day it counts has ended and none waits |
 
-An ended message is kept so that a phone can learn how it ended, and so that a copy of its deposit, sent again, finds it ended. It is kept at least until that deposit is too old to be taken.
+A message can be collected for 3 days from when it was written, however late it was deposited, and is never delivered after that. `expires` of a waiting message is therefore 3 days after the earlier of `written` and the time of the deposit, so a `written` ahead of the API's clock does not make it wait longer. A phone can work the time out itself from `written`. An ended message is kept for longer so that a phone that was off can still learn how it ended, and so that a copy of its deposit, sent again, finds it ended. It is always kept until that deposit is too old to be taken, which is 3 days after the message was written.
 
 | When | What happens |
 |---|---|
@@ -1618,7 +1617,7 @@ Messages are not among the changes of the feed, which would keep their times for
 
 **It does not get** the words, the session, the project, whether it was a message or an answer, or why a computer refused it. A refused message followed by one from the same phone to another computer can still suggest that the session moved, and a [notification](#notifications) that is resolved just after a message was taken can suggest that the message was an answer.
 
-Which phone wrote to which computer, and when, is something the service learns from nothing else it stores. A message can be there for 30 days and what is left of it for 30 more, so the link is kept for up to 60 days. From the time of a message and what the computer syncs just after it, the service can often tell which session the message was for, as [The privacy contract](#the-privacy-contract) says of an event.
+Which phone wrote to which computer, and when, is something the service learns from nothing else it stores. A message can be there for 3 days from when it was written, and what is left of it for 30 more, so the link is kept for up to 33 days. From the time of a message and what the computer syncs just after it, the service can often tell which session the message was for, as [The privacy contract](#the-privacy-contract) says of an event.
 
 **Whoever runs the service** can withhold a message, delay it, delete it, or say that it was taken, taken back or expired when it was not. They can send the computer a message again, and the computer has to drop one whose id it has taken before. They cannot change a message, its `written` included, since the signature fails, and cannot make one, since that takes a phone's DSK.
 
@@ -1856,6 +1855,7 @@ Chord reads the feed at launch, when its window gains focus (at most every five 
 - Wire 0.8.0 adds `mail` to the answer of [the change feed](#the-change-feed), and `collects_messages` to a device, its registration and its update. Each is optional, so the minimum Chord version does not move. A computer built with an older wire crate never says that it collects messages, so no phone leaves one for it, and it ignores `mail`.
 - Wire 0.9.0 adds the reason `session_moved` and the optional `moved_to` to the sealed content of a [refusal](#requests-about-a-message). The service sees neither, so the minimum Chord version does not move. A phone built with an older wire crate reads the reason as unknown, ignores `moved_to`, and shows a message that was refused.
 - Wire 0.10.0 adds `answer` to the sealed content of [a message](#what-a-message-holds) and the reason `request_over` to that of a refusal. The service sees neither, so the minimum Chord version does not move. The content's `version` stays 1, since a reader built with 0.9.0 misreads neither: it finds a message of kind `answer` without words, and a reason it reads as unknown and shows as a message that was refused. A higher version would make every message and refusal unreadable to it.
+- Wire 0.11.0 sets the time a message can be collected to 3 days from when it was written, and gives the 30 days its ending is kept a constant of its own. No serialized form changes, so the minimum Chord version does not move. A phone built with an older wire crate gets the time a message runs out in the answer's `expires`, and a message it deposits 3 days or more after writing it is answered as `expired`.
 - A Chord ignores kinds it does not know and never deletes them. A feed change of a type it does not know is skipped.
 - Schemas are described in [Schemas](#schemas).
 
