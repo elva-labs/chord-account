@@ -863,12 +863,15 @@ impl Place {
         let counted = self.attempt <= TRUSTING_ATTEMPTS
             || self.tally.is_some_and(|tally| tally.holds(message));
         let mut items = self.devices_exist(app, account, &Named::of(message))?;
+        let table = mailbox::table(app)?;
         items.extend(mailbox::end(
-            mailbox::table(app)?,
+            table,
             account,
             message,
             ended,
-            counted,
+            counted
+                .then(|| Tally::remove(table, account, message, None))
+                .transpose()?,
             self.now,
         )?);
         Ok(items)

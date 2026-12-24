@@ -240,8 +240,14 @@ async fn visit_message(app: &App, table: &str, account: &Id, id: &Id, now: u64) 
         }
         return notifications::commit(app, items).await;
     }
-    let counted = tally.is_some_and(|tally| tally.holds(&message));
     let gone = !is_held(app, account, &message).await?;
+    let lower_count = || {
+        tally
+            .as_ref()
+            .filter(|read| (!gone || !read.released) && read.holds(&message))
+            .map(|read| Tally::remove(table, account, &message, Some(read)))
+            .transpose()
+    };
     let items = if gone {
         if let Some(parts) = &message.parts {
             app.storage.delete_many(&parts.keys(account, id)).await?;
@@ -252,13 +258,13 @@ async fn visit_message(app: &App, table: &str, account: &Id, id: &Id, now: u64) 
                 return Ok(false);
             }
         }
-        messages::drop_waiting(table, account, &message, counted)?
+        messages::drop_waiting(table, account, &message, lower_count()?)?
     } else {
         let next = message.clone().at(now);
         if next.is_open() {
             arriving(app, table, account, &message, now).await?
         } else {
-            messages::end(table, account, &message, &next, counted, now)?
+            messages::end(table, account, &message, &next, lower_count()?, now)?
         }
     };
     // What changed meanwhile is due when it says, or again next minute.

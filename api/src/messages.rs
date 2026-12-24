@@ -609,6 +609,102 @@ impl Room {
     }
 }
 
+/// Counts only the open messages between devices that will remain. A deposit
+/// changes the rates, and a claim or expiry lowers the count. Either makes
+/// the removal retry, even when the first deposit creates COUNT.
+pub async fn release(
+    app: &App,
+    account: &Id,
+    generation: u64,
+    removed: &[Id],
+) -> Result<Option<TransactWriteItem>> {
+    let Some(table) = app.config.messages.table.as_deref() else {
+        return Ok(None);
+    };
+    let key = count_key(account);
+    let items = store::batch_get_in(app, table, vec![key.clone()]).await?;
+    let Some(item) = items.first() else {
+        // A conditional delete of an absent item guards the first deposit
+        // using the API's existing permissions on this table.
+        let check = Delete::builder()
+            .table_name(table)
+            .set_key(Some(key))
+            .condition_expression("attribute_not_exists(pk)")
+            .build()?;
+        return Ok(Some(TransactWriteItem::builder().delete(check).build()));
+    };
+    let tally = Tally::from_item(item)?;
+    let mut kept = Vec::new();
+    if tally.generation == generation && tally.waiting > 0 {
+        kept = store::load_device_ids(app, account).await?;
+        kept.retain(|id| !removed.contains(id));
+    }
+    let (waiting, bytes) = if kept.len() >= 2 {
+        remaining(app, table, account, generation, &kept).await?
+    } else {
+        (0, 0)
+    };
+    let mut expr = Expr::default();
+    let condition = tally.unchanged(&mut expr);
+    let update = format!(
+        "SET {} = {}, {} = {}, {} = {}",
+        expr.name("waiting"),
+        expr.value(store::n(waiting)),
+        expr.name("bytes"),
+        expr.value(store::n(bytes)),
+        expr.name("released"),
+        expr.value(AttributeValue::Bool(true))
+    );
+    feed::update_in(table, key, update, condition, expr).map(Some)
+}
+
+/// Reads message headers only. A filtered page can be empty and still
+/// have another page after it.
+async fn remaining(
+    app: &App,
+    table: &str,
+    account: &Id,
+    generation: u64,
+    kept: &[Id],
+) -> Result<(u64, u64)> {
+    let mut waiting = 0;
+    let mut bytes = 0;
+    let mut start = None;
+    loop {
+        let page = app
+            .db
+            .query()
+            .table_name(table)
+            .consistent_read(true)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :prefix)")
+            .filter_expression("gen = :gen AND #state IN (:waiting, :arriving)")
+            .projection_expression("#from, #to, #size")
+            .expression_attribute_names("#state", "state")
+            .expression_attribute_names("#from", "from")
+            .expression_attribute_names("#to", "to")
+            .expression_attribute_names("#size", "size")
+            .expression_attribute_values(":pk", store::s(store::pk(account)))
+            .expression_attribute_values(":prefix", store::s(MESSAGE_PREFIX))
+            .expression_attribute_values(":gen", store::n(generation))
+            .expression_attribute_values(":waiting", store::s("waiting"))
+            .expression_attribute_values(":arriving", store::s("arriving"))
+            .set_exclusive_start_key(start)
+            .send()
+            .await?;
+        for item in page.items() {
+            if kept.contains(&item.id("from")?) && kept.contains(&item.id("to")?) {
+                waiting += 1;
+                bytes += item.num("size")?;
+            }
+        }
+        start = page.last_evaluated_key;
+        if start.is_none() {
+            break;
+        }
+    }
+    Ok((waiting, bytes))
+}
+
 /// The `COUNT` item: the messages the account began in the latest minute and
 /// UTC day, the deposits of arriving messages sent again in the latest that
 /// had any, and the messages of its generation that wait, with their bytes.
@@ -616,6 +712,8 @@ impl Room {
 pub struct Tally {
     rate: Count,
     again: Option<Count>,
+    /// True when removal itself returns the room of messages between devices.
+    pub released: bool,
     generation: u64,
     pub waiting: u64,
     pub bytes: u64,
@@ -625,6 +723,7 @@ impl Tally {
     pub fn from_item(item: &Item) -> Result<Self> {
         Ok(Self {
             rate: Count::from_item(item)?,
+            released: item.flag("released")?,
             again: item
                 .contains_key(&format!("{AGAIN}minute"))
                 .then(|| Count::from_attrs(item, AGAIN))
@@ -633,6 +732,20 @@ impl Tally {
             waiting: item.num("waiting")?,
             bytes: item.num("bytes")?,
         })
+    }
+
+    fn unchanged(&self, expr: &mut Expr) -> String {
+        self.rate
+            .fields()
+            .into_iter()
+            .chain([
+                ("gen", self.generation),
+                ("waiting", self.waiting),
+                ("bytes", self.bytes),
+            ])
+            .map(|(name, value)| format!("{} = {}", expr.name(name), expr.value(store::n(value))))
+            .collect::<Vec<_>>()
+            .join(" AND ")
     }
 
     /// The write that counts one more message at `now`, with `size` the
@@ -699,6 +812,11 @@ impl Tally {
                 ));
             }
         } else {
+            set.push(format!(
+                "{} = {}",
+                expr.name("released"),
+                expr.value(AttributeValue::Bool(true))
+            ));
             set.push(format!("{waiting_name} = {more}"));
             set.push(format!("{bytes_name} = {size_value}"));
             let generation = expr.value(store::n(generation));
@@ -765,7 +883,12 @@ impl Tally {
 
     /// The write that takes a waiting `message` out of the count, on the
     /// condition that the count holds it.
-    fn remove(table: &str, account: &Id, message: &StoredMessage) -> Result<TransactWriteItem> {
+    pub fn remove(
+        table: &str,
+        account: &Id,
+        message: &StoredMessage,
+        snapshot: Option<&Self>,
+    ) -> Result<TransactWriteItem> {
         let mut expr = Expr::default();
         let waiting = expr.name("waiting");
         let bytes = expr.name("bytes");
@@ -774,11 +897,18 @@ impl Tally {
         let less = expr.value(store::n(-1));
         let less_bytes = expr.value(store::n(format!("-{}", message.size)));
         let generation = feed::generation_attr_is(&mut expr, "gen", message.generation);
+        // A worker can read the devices just before a removal returns the
+        // room. Its expiry must not lower the remaining count again.
+        let mut condition = format!("{generation} AND {waiting} >= {one} AND {bytes} >= {size}");
+        if let Some(read) = snapshot {
+            condition.push_str(" AND ");
+            condition.push_str(&read.unchanged(&mut expr));
+        }
         feed::update_in(
             table,
             count_key(account),
             format!("ADD {waiting} {less}, {bytes} {less_bytes}"),
-            format!("{generation} AND {waiting} >= {one} AND {bytes} >= {size}"),
+            condition,
             expr,
         )
     }
@@ -792,16 +922,14 @@ pub fn end(
     account: &Id,
     read: &StoredMessage,
     ended: &StoredMessage,
-    counted: bool,
+    counted: Option<TransactWriteItem>,
     now: u64,
 ) -> Result<Vec<TransactWriteItem>> {
     let mut items = vec![
         ended.replace(table, account, read, now)?,
         read.delete_mail(table, account)?,
     ];
-    if counted {
-        items.push(Tally::remove(table, account, read)?);
-    }
+    items.extend(counted);
     Ok(items)
 }
 
@@ -810,15 +938,13 @@ pub fn drop_waiting(
     table: &str,
     account: &Id,
     read: &StoredMessage,
-    counted: bool,
+    counted: Option<TransactWriteItem>,
 ) -> Result<Vec<TransactWriteItem>> {
     let mut items = vec![
         read.delete(table, account)?,
         read.delete_mail(table, account)?,
     ];
-    if counted {
-        items.push(Tally::remove(table, account, read)?);
-    }
+    items.extend(counted);
     Ok(items)
 }
 

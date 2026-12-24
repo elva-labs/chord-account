@@ -4848,8 +4848,8 @@ async fn deletions_limited_per_github_user() {
     assert_eq!(delete(other).await.status, 204);
 }
 
-/// Runs a step once, as the first transaction with a condition check is
-/// about to be sent: in the sweep, between its reads of a due upload and the
+/// Runs a step once before a transaction with a condition check or a
+/// message expiry. In the sweep it runs between reads of a due upload and the
 /// transaction that deletes what the upload was begun for, and in a phone
 /// pairing's cancel and a rename of another device, between the read of what
 /// each changes and its write.
@@ -4875,10 +4875,12 @@ impl Intercept for Between {
             .input()
             .downcast_ref::<TransactWriteItemsInput>()
             .is_some_and(|input| {
-                input
-                    .transact_items()
-                    .iter()
-                    .any(|item| item.condition_check().is_some())
+                input.transact_items().iter().any(|item| {
+                    item.condition_check().is_some()
+                        || item.put().is_some_and(|put| {
+                            put.item().get("state") == Some(&AttributeValue::S("expired".into()))
+                        })
+                })
             });
         if checks && let Some(step) = self.0.lock().unwrap().take() {
             step();

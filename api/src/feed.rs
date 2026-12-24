@@ -274,7 +274,23 @@ pub async fn write<T>(
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let write = build(&meta).await?;
+        let mut write = build(&meta).await?;
+        if !write.resets {
+            let removed: Vec<_> = write
+                .changes
+                .iter()
+                .filter_map(|change| match change {
+                    FeedChange::Device { id, removed: true } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            if !removed.is_empty()
+                && let Some(item) =
+                    crate::messages::release(app, account, meta.generation, &removed).await?
+            {
+                write.guard_stale(item);
+            }
+        }
         if write.items.is_empty() && write.changes.is_empty() && write.meta.is_empty() {
             return Ok(Committed {
                 value: write.value,
