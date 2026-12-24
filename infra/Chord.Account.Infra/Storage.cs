@@ -88,6 +88,13 @@ internal sealed class Storage : Construct
                         },
                     },
                 },
+                // Behind the inbox worker and the sweep, which delete a message's parts when it ends. A part can be
+                // needed for three days from when the message was written, and is put within them.
+                new LifecycleRule
+                {
+                    Prefix = "m/",
+                    Expiration = Duration.Days(7),
+                },
             },
         });
         // CloudFormation types this property as a string.

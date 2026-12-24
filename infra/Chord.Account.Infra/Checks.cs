@@ -36,6 +36,7 @@ internal static partial class Checks
         ("dynamodb:BatchGetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageNotificationsTable"),
         ("dynamodb:BatchGetItem dynamodb:DeleteItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageMessagesTable"),
         ("s3:GetObject s3:PutObject", "StorageBucketV2/a/*"),
+        ("s3:GetObject s3:PutObject", "StorageBucketV2/m/*"),
         ("s3:GetObject s3:PutObject", "StorageBucketV2/t/*"),
         ("iot:DeleteConnection", IotClients),
         ("iot:Publish", IotHints));
@@ -59,8 +60,9 @@ internal static partial class Checks
             + "dynamodb:GetItem dynamodb:PutItem dynamodb:Query dynamodb:UpdateItem", "StorageAccountTableV2"),
         ("dynamodb:Query", "StorageAccountTableV2/index/sweep"),
         ("dynamodb:BatchWriteItem dynamodb:Query", "StorageNotificationsTable"),
-        ("dynamodb:BatchWriteItem dynamodb:Query", "StorageMessagesTable"),
+        ("dynamodb:BatchGetItem dynamodb:BatchWriteItem dynamodb:Query", "StorageMessagesTable"),
         ("s3:DeleteObject", "StorageBucketV2/a/*"),
+        ("s3:DeleteObject", "StorageBucketV2/m/*"),
         ("s3:DeleteObject", "StorageBucketV2/t/*"),
         ("s3:ListBucket", "StorageBucketV2"));
 
@@ -70,6 +72,7 @@ internal static partial class Checks
         ("dynamodb:Query", "StorageNotificationsTable/index/due"),
         ("dynamodb:BatchGetItem dynamodb:DeleteItem dynamodb:PutItem dynamodb:UpdateItem", "StorageMessagesTable"),
         ("dynamodb:Query", "StorageMessagesTable/index/due"),
+        ("s3:DeleteObject s3:GetObject", "StorageBucketV2/m/*"),
         ("dynamodb:BatchGetItem dynamodb:Query", "StorageAccountTableV2"));
 
     /// <summary>What a function that hands messages to the queue is given on a stage with a sender.</summary>
@@ -451,7 +454,9 @@ internal static partial class Checks
                     .Contains("WebPagesAutoDeleteObjectsCustomResource"),
             "the pages bucket is filled only once the resource that empties it exists");
 
-        var rule = main.Named("StorageBucketV2")["Properties"]!["LifecycleConfiguration"]!["Rules"]!.AsArray().Single()!;
+        var rules = main.Named("StorageBucketV2")["Properties"]!["LifecycleConfiguration"]!["Rules"]!.AsArray();
+        Require(rules.Count == 2, "the bucket has two lifecycle rules");
+        var rule = rules.Single(rule => rule!["Transitions"] is not null)!;
         var transition = rule["Transitions"]!.AsArray().Single()!;
         Require(
             Text(rule["Status"]) == "Enabled"
@@ -459,6 +464,12 @@ internal static partial class Checks
                 && Text(transition["StorageClass"]) == "STANDARD_IA"
                 && transition["TransitionInDays"]!.ToString() == "30",
             "objects over 128 KiB move to Infrequent Access after 30 days");
+        var parts = rules.Single(rule => rule!["Transitions"] is null)!;
+        Require(
+            Text(parts["Status"]) == "Enabled"
+                && Text(parts["Prefix"]) == "m/"
+                && parts["ExpirationInDays"]!.ToString() == "7",
+            "the parts of messages are deleted after seven days, and nothing else is");
     }
 
     /// <summary>
@@ -711,10 +722,10 @@ internal static partial class Checks
             {
                 Require(Condition("dynamodb:BatchWriteItem", "StorageNotificationsTable") == AccountPartitions,
                     "the sweep writes only the accounts' partitions of the notifications table");
-                Require(new[] { "BatchWriteItem", "Query" }
+                Require(new[] { "BatchGetItem", "BatchWriteItem", "Query" }
                         .All(action => Condition($"dynamodb:{action}", "StorageMessagesTable") == AccountPartitions),
                     "the sweep reaches only the accounts' partitions of the messages table");
-                Require(Condition("s3:ListBucket", "StorageBucketV2") == """{"StringLike":{"s3:prefix":["a/*","t/*"]}}""",
+                Require(Condition("s3:ListBucket", "StorageBucketV2") == """{"StringLike":{"s3:prefix":["a/*","m/*","t/*"]}}""",
                     "listing is held to the account prefixes");
             }
             else if (name == "RelayAuthorizer")
@@ -801,16 +812,18 @@ internal static partial class Checks
         Require(
             inbox.Select(variable => variable.Key).Order().SequenceEqual(new[]
             {
-                "CHORD_ACCOUNT_TABLE", "CHORD_MESSAGES_TABLE", "CHORD_NOTIFICATIONS_TABLE", "RUST_LOG",
+                "CHORD_ACCOUNT_TABLE", "CHORD_BUCKET", "CHORD_MESSAGES_TABLE", "CHORD_NOTIFICATIONS_TABLE", "RUST_LOG",
             }.Concat(sender ? new[] { "CHORD_NOTIFICATIONS_QUEUE" } : Array.Empty<string>()).Order())
                 && (!sender || Render(inbox["CHORD_NOTIFICATIONS_QUEUE"]) == "NotificationsQueue")
                 && Render(api["CHORD_NOTIFICATIONS_TABLE"]) == "StorageNotificationsTable"
                 && Render(inbox["CHORD_NOTIFICATIONS_TABLE"]) == "StorageNotificationsTable"
                 && Render(api["CHORD_MESSAGES_TABLE"]) == "StorageMessagesTable"
                 && Render(inbox["CHORD_MESSAGES_TABLE"]) == "StorageMessagesTable"
+                && Render(api["CHORD_BUCKET"]) == "StorageBucketV2"
+                && Render(inbox["CHORD_BUCKET"]) == "StorageBucketV2"
                 && main.Named("InboxWorkerFunction")["Properties"]!["Code"]!.ToJsonString()
                     == main.Named("ApiFunction")["Properties"]!["Code"]!.ToJsonString(),
-            "the inbox worker is the API's program, given its tables and its queue and nothing else");
+            "the inbox worker is the API's program, given its tables, the bucket and its queue and nothing else");
         var behind = main.Named("InboxBehind")["Properties"]!;
         Require(
             Render(behind["LogGroupName"]) == "InboxWorkerLogs"
