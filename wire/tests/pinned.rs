@@ -2789,6 +2789,7 @@ fn message_content() {
         text: "Run the tests".into(),
         at: "2027-01-15T09:00:00+01:00".into(),
         after: Some(id(3)),
+        answer: None,
     };
     let first = r#"{"version":1,"kind":"message","session":"5d7c1f0e-session","text":"Run the tests","at":"2027-01-15T09:00:00+01:00"}"#;
     pin(
@@ -2813,6 +2814,7 @@ fn message_content() {
     for (reason, name) in [
         (RefusalReason::SessionGone, "session_gone"),
         (RefusalReason::SessionMoved, "session_moved"),
+        (RefusalReason::RequestOver, "request_over"),
         (RefusalReason::Unreadable, "unreadable"),
     ] {
         let refusal = RefusalContent {
@@ -2836,6 +2838,134 @@ fn message_content() {
     let json = format!(r#"{{"version":1,"reason":"session_moved","moved_to":"{OTHER}"}}"#);
     pin(&moved, &json);
     assert_eq!(format!("{moved:?}"), "RefusalContent { version: 1, .. }");
+}
+
+/// A content of kind `answer`, given `given`.
+fn answer_content(given: AnswerGiven) -> MessageContent {
+    MessageContent {
+        version: MESSAGE_CONTENT_VERSION,
+        kind: MessageKind::Answer,
+        session: "5d7c1f0e-session".into(),
+        text: String::new(),
+        at: "2027-01-15T09:00:00+01:00".into(),
+        after: None,
+        answer: Some(MessageAnswer {
+            request: "req-7".into(),
+            run: "run-3".into(),
+            instance: "instance-1".into(),
+            asked: "mark-2".into(),
+            given,
+        }),
+    }
+}
+
+/// The JSON of [`answer_content`], with `given` as the fields that say what
+/// the person gave.
+fn answer_json(given: &str) -> String {
+    format!(
+        r#"{{"version":1,"kind":"answer","session":"5d7c1f0e-session","text":"","at":"2027-01-15T09:00:00+01:00","answer":{{"request":"req-7","run":"run-3","instance":"instance-1","asked":"mark-2"{given}}}}}"#
+    )
+}
+
+fn permission(choice: PermissionChoice, message: Option<&str>) -> AnswerGiven {
+    AnswerGiven::Permission {
+        choice,
+        message: message.map(Into::into),
+    }
+}
+
+#[test]
+fn an_answer_s_content() {
+    for (choice, name) in [
+        (PermissionChoice::Allow, "allow"),
+        (PermissionChoice::AllowSession, "allowSession"),
+        (PermissionChoice::AllowAlways, "allowAlways"),
+        (PermissionChoice::Deny, "deny"),
+        (PermissionChoice::Cancel, "cancel"),
+    ] {
+        pin(
+            &answer_content(permission(choice, None)),
+            &answer_json(&format!(r#","choice":"{name}""#)),
+        );
+        pin(
+            &answer_content(permission(choice, Some("Not on main"))),
+            &answer_json(&format!(r#","choice":"{name}","message":"Not on main""#)),
+        );
+    }
+    for (answers, json) in [
+        (
+            Some(vec![vec!["Blue".into(), "Green".into()], vec![]]),
+            r#","answers":[["Blue","Green"],[]]"#,
+        ),
+        (None, r#","answers":null"#),
+    ] {
+        pin(
+            &answer_content(AnswerGiven::Question { answers }),
+            &answer_json(json),
+        );
+    }
+
+    let content = answer_content(permission(PermissionChoice::Deny, Some("Not on main")));
+    assert_eq!(format!("{content:?}"), "MessageContent { version: 1, .. }");
+    let answer = content.answer.unwrap();
+    assert_eq!(format!("{answer:?}"), "MessageAnswer { .. }");
+    assert_eq!(format!("{:?}", answer.given), "AnswerGiven { .. }");
+}
+
+#[test]
+fn an_answer_that_is_not_one_is_unreadable() {
+    let unreadable = |json: &str| {
+        serde_json::from_str::<Value>(json).expect("it is JSON");
+        assert!(
+            serde_json::from_str::<MessageContent>(json).is_err(),
+            "{json}"
+        );
+    };
+    for given in [
+        // Neither, which is not the `null` that declines.
+        "",
+        r#","message":"Not on main""#,
+        // Both.
+        r#","choice":"allow","answers":[["Blue"]]"#,
+        r#","choice":"allow","answers":null"#,
+        r#","message":"Not on main","answers":null"#,
+        // A choice that is not known, and none.
+        r#","choice":"allowForever""#,
+        r#","choice":"Allow""#,
+        r#","choice":"unknown""#,
+        r#","choice":"""#,
+        r#","choice":null"#,
+        r#","choice":null,"answers":null"#,
+        r#","choice":"deny","choice":"allow""#,
+        // Replies that are not one list for each part.
+        r#","answers":["Blue"]"#,
+        r#","answers":[null]"#,
+    ] {
+        unreadable(&answer_json(given));
+    }
+
+    let whole = answer_json(r#","choice":"allow""#);
+    assert!(serde_json::from_str::<MessageContent>(&whole).is_ok());
+    // Each of the marks that say which request it is.
+    for mark in [
+        r#""request":"req-7","#,
+        r#""run":"run-3","#,
+        r#""instance":"instance-1","#,
+        r#","asked":"mark-2""#,
+    ] {
+        assert!(whole.contains(mark));
+        unreadable(&whole.replace(mark, ""));
+    }
+
+    // A kind and a body that do not belong together.
+    unreadable(&whole.replace(r#""text":"""#, r#""text":"Yes""#));
+    unreadable(&whole.replace(r#""kind":"answer""#, r#""kind":"message""#));
+    unreadable(&whole.replace(r#""kind":"answer""#, r#""kind":"poke""#));
+    let bare =
+        r#"{"version":1,"kind":"answer","session":"s","text":"","at":"2027-01-15T09:00:00+01:00"}"#;
+    unreadable(bare);
+    unreadable(&bare.replace(r#""text":"""#, r#""text":"Yes""#));
+    unreadable(&bare.replace(r#"+01:00""#, r#"+01:00","answer":null"#));
 }
 
 #[test]
@@ -2889,10 +3019,46 @@ fn the_message_vector_has_the_form_the_design_gives() {
     );
     assert_eq!(content.after, Some(id(0xe0)));
 
+    for (name, given, padded_len) in [
+        (
+            "answer_permission",
+            permission(PermissionChoice::Deny, Some("Not on main")),
+            240,
+        ),
+        (
+            "answer_question",
+            AnswerGiven::Question {
+                answers: Some(vec![vec!["Blue".into(), "Green".into()], vec![]]),
+            },
+            224,
+        ),
+        (
+            "answer_declined",
+            AnswerGiven::Question { answers: None },
+            208,
+        ),
+    ] {
+        let answer = &vector[name];
+        checks(
+            answer,
+            "chord message v1",
+            bound(&["account", "id", "from", "to"]),
+            padded_len,
+        );
+        let content = answer_content(given);
+        let json = hex(&answer["content"]);
+        assert_eq!(
+            serde_json::from_slice::<MessageContent>(&json).unwrap(),
+            content
+        );
+        assert_eq!(serde_json::to_vec(&content).unwrap(), json, "field order");
+    }
+
     // The size of the envelope does not tell the reasons apart.
     for (name, reason, moved_to) in [
         ("refusal", RefusalReason::SessionGone, None),
         ("refusal_moved", RefusalReason::SessionMoved, Some(id(0x51))),
+        ("refusal_over", RefusalReason::RequestOver, None),
     ] {
         let refusal = &vector[name];
         checks(
@@ -2987,6 +3153,129 @@ fn a_phone_from_before_session_moved_reads_an_unknown_reason() {
         reason: RefusalReason070::Unknown,
     };
     reads(&serde_json::to_string(&refusal).unwrap(), &older);
+}
+
+/// `MessageContent` as the wire crate 0.9.0 has it. Its `MessageKind` is
+/// the one of today.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct MessageContent090 {
+    version: u32,
+    kind: MessageKind,
+    session: String,
+    text: String,
+    at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<Id>,
+}
+
+/// `RefusalContent` as the wire crate 0.9.0 has it. It reads
+/// `moved_to` for `session_moved` alone.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct RefusalContent090 {
+    version: u32,
+    reason: RefusalReason090,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moved_to: Option<Id>,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RefusalReason090 {
+    SessionGone,
+    SessionMoved,
+    Unreadable,
+    #[serde(other)]
+    Unknown,
+}
+
+#[test]
+fn messages_between_a_chord_from_before_answers_and_this_one() {
+    let content090 = |kind, text: &str, after| MessageContent090 {
+        version: 1,
+        kind,
+        session: "5d7c1f0e-session".into(),
+        text: text.into(),
+        at: "2027-01-15T09:00:00+01:00".into(),
+        after,
+    };
+    // Words are the same bytes in both, so each reads the other's.
+    for after in [None, Some(id(3))] {
+        let older = content090(MessageKind::Message, "Run the tests", after);
+        let newer = MessageContent {
+            version: MESSAGE_CONTENT_VERSION,
+            kind: MessageKind::Message,
+            session: older.session.clone(),
+            text: older.text.clone(),
+            at: older.at.clone(),
+            after,
+            answer: None,
+        };
+        let json = serde_json::to_string(&older).unwrap();
+        assert_eq!(serde_json::to_string(&newer).unwrap(), json);
+        reads(&json, &newer);
+        reads(&json, &older);
+    }
+    // The older type can hold an answer only without what it answers.
+    let bare = serde_json::to_string(&content090(MessageKind::Answer, "Yes", None)).unwrap();
+    assert!(serde_json::from_str::<MessageContent>(&bare).is_err());
+
+    // An older reader finds an answer of the version it knows, with no
+    // words that could go to the agent.
+    for given in [
+        permission(PermissionChoice::Allow, Some("Go on")),
+        AnswerGiven::Question { answers: None },
+    ] {
+        reads(
+            &serde_json::to_string(&answer_content(given)).unwrap(),
+            &content090(MessageKind::Answer, "", None),
+        );
+    }
+
+    for (older, newer, moved_to) in [
+        (
+            RefusalReason090::SessionGone,
+            RefusalReason::SessionGone,
+            None,
+        ),
+        (
+            RefusalReason090::SessionMoved,
+            RefusalReason::SessionMoved,
+            Some(id(3)),
+        ),
+        (
+            RefusalReason090::Unreadable,
+            RefusalReason::Unreadable,
+            None,
+        ),
+    ] {
+        let older = RefusalContent090 {
+            version: 1,
+            reason: older,
+            moved_to,
+        };
+        let newer = RefusalContent {
+            version: 1,
+            reason: newer,
+            moved_to,
+        };
+        let json = serde_json::to_string(&older).unwrap();
+        assert_eq!(serde_json::to_string(&newer).unwrap(), json);
+        reads(&json, &newer);
+        reads(&json, &older);
+    }
+    let over = RefusalContent {
+        version: 1,
+        reason: RefusalReason::RequestOver,
+        moved_to: None,
+    };
+    reads(
+        &serde_json::to_string(&over).unwrap(),
+        &RefusalContent090 {
+            version: 1,
+            reason: RefusalReason090::Unknown,
+            moved_to: None,
+        },
+    );
 }
 
 #[test]
