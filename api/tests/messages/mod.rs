@@ -76,6 +76,7 @@ impl Account {
             written: self.app.clock.now(),
             sealed: envelope(n, 100),
             parts: vec![],
+            part_sizes: vec![],
             signature: unsigned(),
         };
         signed(message)
@@ -108,6 +109,7 @@ impl Account {
         let claim = ClaimMessage {
             from: message.from,
             written: message.written,
+            parts_read: false,
         };
         let body = serde_json::to_value(claim).unwrap();
         self.event(message.to, "POST", &path, Some(body))
@@ -260,6 +262,8 @@ async fn a_message_from_deposited_to_taken() {
         sealed: None,
         signature: None,
         parts: vec![],
+        part_sizes: vec![],
+        uploads: vec![],
         reason: None,
     };
     assert_eq!(deposited, expected);

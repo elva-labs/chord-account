@@ -586,6 +586,7 @@ impl StoredDevice {
             current,
             added_by: self.added_by,
             collects_messages: self.collects_messages,
+            collects_parts: false,
         }
     }
 }
@@ -1268,6 +1269,7 @@ fn registration_from(account: Id, map: &Item) -> Result<RegisterDevice> {
         chord_version: map.str("chord_version")?.to_owned(),
         label: Bytes(map.bytes("label")?),
         collects_messages: false,
+        collects_parts: false,
     })
 }
 
@@ -2080,6 +2082,7 @@ mod tests {
                     chord_version: "1.0.0".into(),
                     label: Bytes(vec![20]),
                     collects_messages: false,
+                    collects_parts: false,
                 },
             },
             epoch: 2,

@@ -202,6 +202,7 @@ fn register() -> RegisterDevice {
         chord_version: "1.0.0".into(),
         label: bytes("body"),
         collects_messages: false,
+        collects_parts: false,
     }
 }
 
@@ -437,6 +438,7 @@ fn devices() {
             current: true,
             added_by: None,
             collects_messages: false,
+            collects_parts: false,
         },
         &format!(
             r#"{{"id":"{DEVICE}","certificate":{},"platform":"linux","chord_version":"1.0.0","label":"Ym9keQ","registered":1764316800,"last_seen":1764320400,"current":true}}"#,
@@ -455,6 +457,7 @@ fn devices() {
             current: false,
             added_by: Some(id(3)),
             collects_messages: false,
+            collects_parts: false,
         },
         &format!(
             r#"{{"id":"{DEVICE}","certificate":{},"platform":"ios","chord_version":"1.0.0","label":"Ym9keQ","registered":1764316800,"last_seen":1764320400,"current":false,"added_by":"{OTHER}"}}"#,
@@ -473,6 +476,17 @@ fn devices() {
         &register_json().replace(r#""Ym9keQ"}"#, r#""Ym9keQ","collects_messages":true}"#),
     );
     pin(
+        &RegisterDevice {
+            collects_messages: true,
+            collects_parts: true,
+            ..register()
+        },
+        &register_json().replace(
+            r#""Ym9keQ"}"#,
+            r#""Ym9keQ","collects_messages":true,"collects_parts":true}"#,
+        ),
+    );
+    pin(
         &Device {
             id: id(2),
             certificate: certificate(),
@@ -484,9 +498,10 @@ fn devices() {
             current: false,
             added_by: None,
             collects_messages: true,
+            collects_parts: true,
         },
         &format!(
-            r#"{{"id":"{DEVICE}","certificate":{},"platform":"linux","chord_version":"1.0.0","label":"Ym9keQ","registered":1,"last_seen":2,"current":false,"collects_messages":true}}"#,
+            r#"{{"id":"{DEVICE}","certificate":{},"platform":"linux","chord_version":"1.0.0","label":"Ym9keQ","registered":1,"last_seen":2,"current":false,"collects_messages":true,"collects_parts":true}}"#,
             certificate_json()
         ),
     );
@@ -497,12 +512,21 @@ fn devices() {
         },
         r#"{"collects_messages":true}"#,
     );
+    pin(
+        &UpdateDevice {
+            collects_messages: Some(true),
+            collects_parts: Some(true),
+            ..UpdateDevice::default()
+        },
+        r#"{"collects_messages":true,"collects_parts":true}"#,
+    );
     pin(&UpdateDevice::default(), "{}");
     pin(
         &UpdateDevice {
             chord_version: Some("1.1.0".into()),
             label: None,
             collects_messages: None,
+            collects_parts: None,
         },
         r#"{"chord_version":"1.1.0"}"#,
     );
@@ -1532,6 +1556,7 @@ fn defaulted_fields_may_be_absent() {
             current: false,
             added_by: None,
             collects_messages: false,
+            collects_parts: false,
         },
     );
     reads(
@@ -2612,6 +2637,7 @@ fn deposit() -> DepositMessage {
         written: 1_764_316_800,
         sealed: bytes("body"),
         parts: vec![],
+        part_sizes: vec![],
         signature: signature(),
     }
 }
@@ -2633,6 +2659,8 @@ fn message(state: MessageState) -> Message {
         sealed: None,
         signature: None,
         parts: vec![],
+        part_sizes: vec![],
+        uploads: vec![],
         reason: None,
     }
 }
@@ -2655,9 +2683,10 @@ fn messages() {
     pin(
         &DepositMessage {
             parts: vec![Fixed([10; 32])],
+            part_sizes: vec![1_069],
             ..deposit()
         },
-        &deposit_json(&format!(r#","parts":["{PART}"]"#)),
+        &deposit_json(&format!(r#","parts":["{PART}"],"part_sizes":[1069]"#)),
     );
     pin(
         &TakeBackMessage {
@@ -2676,8 +2705,17 @@ fn messages() {
         &ClaimMessage {
             from: id(3),
             written: 1_764_316_800,
+            parts_read: false,
         },
         &format!(r#"{{"from":"{OTHER}","written":1764316800}}"#),
+    );
+    pin(
+        &ClaimMessage {
+            from: id(3),
+            written: 1_764_316_800,
+            parts_read: true,
+        },
+        &format!(r#"{{"from":"{OTHER}","written":1764316800,"parts_read":true}}"#),
     );
     pin(
         &RefuseMessage {
@@ -2715,13 +2753,40 @@ fn messages() {
     );
     pin(
         &Message {
-            parts: vec![Fixed([10; 32])],
             reason: Some(bytes("body")),
             ..message(MessageState::Refused)
         },
+        &message_json("refused", r#","reason":"Ym9keQ""#),
+    );
+    pin(
+        &Message {
+            parts: vec![Fixed([10; 32])],
+            part_sizes: vec![1_069],
+            ..waiting.clone()
+        },
         &message_json(
-            "refused",
-            &format!(r#","parts":["{PART}"],"reason":"Ym9keQ""#),
+            "waiting",
+            &format!(
+                r#","sealed":"Ym9keQ","signature":{},"parts":["{PART}"],"part_sizes":[1069]"#,
+                signature_json()
+            ),
+        ),
+    );
+    pin(
+        &Message {
+            uploads: vec![PartUpload {
+                part: 2,
+                upload: Upload {
+                    url: "https://objects.example/m".into(),
+                    headers: BTreeMap::from([("content-length".into(), "1069".into())]),
+                    expires: 1_764_317_700,
+                },
+            }],
+            ..message(MessageState::Arriving)
+        },
+        &message_json(
+            "arriving",
+            r#","uploads":[{"part":2,"upload":{"url":"https://objects.example/m","headers":{"content-length":"1069"},"expires":1764317700}}]"#,
         ),
     );
     pin(
@@ -2735,6 +2800,10 @@ fn messages() {
     reads("{}", &MessagePage::default());
     assert_eq!(MESSAGE_SECONDS, 259_200);
     assert_eq!(MESSAGE_RECORD_SECONDS, 2_592_000);
+    assert_eq!(MESSAGE_PARTS, 64);
+    assert_eq!(MESSAGE_PART_BYTES, 921_600);
+    assert_eq!(MESSAGE_PART_CONTENT_BYTES, 917_503);
+    assert_eq!(MESSAGE_BYTES, 33_554_432);
 }
 
 #[test]
@@ -2746,24 +2815,41 @@ fn a_message_s_signed_bytes_follow_the_design() {
     let ids = [lp(&[1; 16]), lp(&[9; 16]), lp(&[3; 16]), lp(&[2; 16])].concat();
     let written = 1_764_316_800_u64.to_be_bytes();
     let envelope = Fixed([0xee; 32]);
+    let plain = [
+        &lp(b"chord message sent v1"),
+        &ids[..],
+        &written,
+        &[0xee; 32],
+        &0_u32.to_be_bytes(),
+    ]
+    .concat();
+    assert_eq!(deposit().signing_bytes(&envelope), plain);
+    assert_eq!(
+        message(MessageState::Waiting).signing_bytes(&id(1), &envelope),
+        plain
+    );
     let with_parts = DepositMessage {
         parts: vec![Fixed([10; 32]), Fixed([11; 32])],
+        part_sizes: vec![921_600, 1_069],
         ..deposit()
     };
     let expected = [
-        &lp(b"chord message sent v1"),
+        &lp(b"chord message sent v2"),
         &ids[..],
         &written,
         &[0xee; 32],
         &2_u32.to_be_bytes(),
         &[10; 32],
         &[11; 32],
+        &921_600_u64.to_be_bytes(),
+        &1_069_u64.to_be_bytes(),
     ]
     .concat();
     assert_eq!(with_parts.signing_bytes(&envelope), expected);
     // The computer builds the same bytes from what it collected.
     let collected = Message {
         parts: with_parts.parts.clone(),
+        part_sizes: with_parts.part_sizes.clone(),
         ..message(MessageState::Waiting)
     };
     assert_eq!(collected.signing_bytes(&id(1), &envelope), expected);
@@ -2791,6 +2877,7 @@ fn message_content() {
         at: "2027-01-15T09:00:00+01:00".into(),
         after: Some(id(3)),
         answer: None,
+        images: vec![],
     };
     let first = r#"{"version":1,"kind":"message","session":"5d7c1f0e-session","text":"Run the tests","at":"2027-01-15T09:00:00+01:00"}"#;
     pin(
@@ -2841,6 +2928,52 @@ fn message_content() {
     assert_eq!(format!("{moved:?}"), "RefusalContent { version: 1, .. }");
 }
 
+fn images_content() -> MessageContent {
+    MessageContent {
+        version: MESSAGE_IMAGES_VERSION,
+        kind: MessageKind::Message,
+        session: "5d7c1f0e-session".into(),
+        text: "What is wrong here?".into(),
+        at: "2027-01-15T09:00:00+01:00".into(),
+        after: None,
+        answer: None,
+        images: vec![MessageImage {
+            media_type: "image/png".into(),
+            size: 50,
+            parts: 2,
+        }],
+    }
+}
+
+const IMAGES_JSON: &str = r#"{"version":2,"kind":"message","session":"5d7c1f0e-session","text":"What is wrong here?","at":"2027-01-15T09:00:00+01:00","images":[{"media_type":"image/png","size":50,"parts":2}]}"#;
+
+#[test]
+fn a_message_s_images() {
+    let content = images_content();
+    pin(&content, IMAGES_JSON);
+    assert_eq!(format!("{content:?}"), "MessageContent { version: 2, .. }");
+    assert_eq!(format!("{:?}", content.images[0]), "MessageImage { .. }");
+
+    // Images whose reader would lose them, or that no message has.
+    for (from, to) in [
+        (r#""version":2"#, r#""version":1"#),
+        (r#""parts":2"#, r#""parts":0"#),
+        (r#""kind":"message""#, r#""kind":"poke""#),
+    ] {
+        assert!(IMAGES_JSON.contains(from));
+        let json = IMAGES_JSON.replace(from, to);
+        assert!(
+            serde_json::from_str::<MessageContent>(&json).is_err(),
+            "{json}"
+        );
+    }
+    let answer = answer_json(r#","choice":"allow""#).replace(
+        r#""version":1"#,
+        r#""version":2,"images":[{"media_type":"image/png","size":50,"parts":2}]"#,
+    );
+    assert!(serde_json::from_str::<MessageContent>(&answer).is_err());
+}
+
 /// A content of kind `answer`, given `given`.
 fn answer_content(given: AnswerGiven) -> MessageContent {
     MessageContent {
@@ -2857,6 +2990,7 @@ fn answer_content(given: AnswerGiven) -> MessageContent {
             asked: "mark-2".into(),
             given,
         }),
+        images: vec![],
     }
 }
 
@@ -3055,6 +3189,40 @@ fn the_message_vector_has_the_form_the_design_gives() {
         assert_eq!(serde_json::to_vec(&content).unwrap(), json, "field order");
     }
 
+    let images = &vector["message_images"];
+    checks(
+        images,
+        "chord message v1",
+        bound(&["account", "id", "from", "to"]),
+        192,
+    );
+    let json = hex(&images["content"]);
+    assert_eq!(String::from_utf8(json.clone()).unwrap(), IMAGES_JSON);
+    assert_eq!(
+        serde_json::from_slice::<MessageContent>(&json).unwrap(),
+        images_content()
+    );
+    // Its image is cut into two parts, each bound to its number.
+    let parts = [(1_u32, "part_1", 44), (2, "part_2", 12)].map(|(number, name, padded_len)| {
+        let part = &vector[name];
+        checks(
+            part,
+            "chord message part v1",
+            [
+                bound(&["account", "id", "from", "to"]),
+                number.to_be_bytes().to_vec(),
+            ]
+            .concat(),
+            padded_len,
+        );
+        part
+    });
+    let image: Vec<u8> = parts
+        .iter()
+        .flat_map(|part| hex(&part["content"]))
+        .collect();
+    assert_eq!(image.len() as u64, images_content().images[0].size);
+
     // The size of the envelope does not tell the reasons apart.
     for (name, reason, moved_to) in [
         ("refusal", RefusalReason::SessionGone, None),
@@ -3092,6 +3260,19 @@ fn the_message_vector_has_the_form_the_design_gives() {
         deposit.signing_bytes(&Fixed(hash)),
         hex(&vector["deposit"]["signing_bytes"])
     );
+    let with_parts: DepositMessage =
+        serde_json::from_value(vector["deposit_with_parts"]["request"].clone()).unwrap();
+    assert_eq!(with_parts.sealed.0, hex(&images["envelope"]));
+    let hash = |entry: &Value| Fixed(hex(&entry["envelope_sha256"]).try_into().unwrap());
+    assert_eq!(with_parts.parts, parts.map(hash));
+    assert_eq!(
+        with_parts.part_sizes,
+        parts.map(|part| hex(&part["envelope"]).len() as u64)
+    );
+    assert_eq!(
+        with_parts.signing_bytes(&hash(images)),
+        hex(&vector["deposit_with_parts"]["signing_bytes"])
+    );
     let take_back: TakeBackMessage =
         serde_json::from_value(vector["take_back"]["request"].clone()).unwrap();
     assert_eq!(
@@ -3117,13 +3298,23 @@ fn a_chord_and_a_service_from_before_messages() {
         (MessagesState::Paused, "paused"),
         (MessagesState::Off, "off"),
     ] {
-        account.messages = Some(MessagesCapability { state });
+        account.messages = Some(MessagesCapability {
+            state,
+            parts: false,
+        });
         let json = serde_json::to_string(&account).unwrap();
         assert!(json.ends_with(&format!(r#","messages":{{"state":"{name}"}}}}"#)));
         // An older Chord reads the account without them.
         assert!(serde_json::from_str::<Account040>(&json).is_ok());
         reads(&json, &account);
     }
+    pin(
+        &MessagesCapability {
+            state: MessagesState::On,
+            parts: true,
+        },
+        r#"{"state":"on","parts":true}"#,
+    );
 }
 
 /// `RefusalContent` as the wire crate 0.7.0 has it.
@@ -3210,6 +3401,7 @@ fn messages_between_a_chord_from_before_answers_and_this_one() {
             at: older.at.clone(),
             after,
             answer: None,
+            images: vec![],
         };
         let json = serde_json::to_string(&older).unwrap();
         assert_eq!(serde_json::to_string(&newer).unwrap(), json);
@@ -3279,12 +3471,166 @@ fn messages_between_a_chord_from_before_answers_and_this_one() {
     );
 }
 
+/// `DepositMessage` as the wire crate 0.11.0 has it.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct DepositMessage0110 {
+    account_id: Id,
+    id: Id,
+    from: Id,
+    to: Id,
+    written: u64,
+    sealed: Bytes,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<Sha256>,
+    signature: HybridSignature,
+}
+
+/// `Message` as the wire crate 0.11.0 has it.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Message0110 {
+    id: Id,
+    from: Id,
+    to: Id,
+    state: MessageState,
+    written: u64,
+    created: u64,
+    expires: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    take_back: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed: Option<Bytes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<HybridSignature>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<Sha256>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<Bytes>,
+}
+
+/// `ClaimMessage` as the wire crate 0.11.0 has it.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct ClaimMessage0110 {
+    from: Id,
+    written: u64,
+}
+
+/// `MessagesCapability` as the wire crate 0.11.0 has it.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct MessagesCapability0110 {
+    state: MessagesState,
+}
+
+#[test]
+fn a_chord_or_a_service_from_before_parts_and_this_one() {
+    // A phone's deposit without parts is the same bytes in both.
+    let older = DepositMessage0110 {
+        account_id: id(1),
+        id: id(9),
+        from: id(3),
+        to: id(2),
+        written: 1_764_316_800,
+        sealed: bytes("body"),
+        parts: vec![],
+        signature: signature(),
+    };
+    let json = serde_json::to_string(&older).unwrap();
+    assert_eq!(serde_json::to_string(&deposit()).unwrap(), json);
+    reads(&json, &deposit());
+
+    // A service from before parts reads the hashes and not the sizes, and
+    // refuses the deposit for having any.
+    let with_parts = DepositMessage {
+        parts: vec![Fixed([10; 32])],
+        part_sizes: vec![1_069],
+        ..deposit()
+    };
+    reads(
+        &serde_json::to_string(&with_parts).unwrap(),
+        &DepositMessage0110 {
+            parts: vec![Fixed([10; 32])],
+            ..older
+        },
+    );
+
+    // A computer from before parts that is given a message with them reads
+    // it, and builds other bytes than the phone signed.
+    let waiting = Message {
+        sealed: Some(bytes("body")),
+        signature: Some(signature()),
+        parts: with_parts.parts.clone(),
+        part_sizes: with_parts.part_sizes.clone(),
+        ..message(MessageState::Waiting)
+    };
+    let seen: Message0110 =
+        serde_json::from_str(&serde_json::to_string(&waiting).unwrap()).unwrap();
+    assert_eq!(seen.parts, waiting.parts);
+    let without_sizes = Message {
+        part_sizes: vec![],
+        ..waiting.clone()
+    };
+    let envelope = Fixed([0xee; 32]);
+    assert_ne!(
+        without_sizes.signing_bytes(&id(1), &envelope),
+        waiting.signing_bytes(&id(1), &envelope)
+    );
+    // It finds a content version it does not know.
+    reads(IMAGES_JSON, &MessageContentVersion { version: 2 });
+    assert_ne!(MESSAGE_IMAGES_VERSION, MESSAGE_CONTENT_VERSION);
+
+    // Its claim does not say that it has the parts.
+    let claim = ClaimMessage0110 {
+        from: id(3),
+        written: 1_764_316_800,
+    };
+    reads(
+        &serde_json::to_string(&claim).unwrap(),
+        &ClaimMessage {
+            from: id(3),
+            written: 1_764_316_800,
+            parts_read: false,
+        },
+    );
+
+    // A phone from before parts reads where its messages stand.
+    let arriving = Message {
+        uploads: vec![PartUpload {
+            part: 1,
+            upload: Upload {
+                url: "https://objects.example/m".into(),
+                headers: BTreeMap::new(),
+                expires: 1_764_317_700,
+            },
+        }],
+        ..message(MessageState::Arriving)
+    };
+    let seen: Message0110 =
+        serde_json::from_str(&serde_json::to_string(&arriving).unwrap()).unwrap();
+    assert_eq!(seen.state, MessageState::Arriving);
+
+    // A service from before parts says nothing of them, and a phone from
+    // before them passes over that this one takes them.
+    reads(
+        r#"{"state":"on"}"#,
+        &MessagesCapability {
+            state: MessagesState::On,
+            parts: false,
+        },
+    );
+    reads(
+        r#"{"state":"on","parts":true}"#,
+        &MessagesCapability0110 {
+            state: MessagesState::On,
+        },
+    );
+}
+
 #[test]
 fn a_newer_version_s_messages_are_read_for_what_is_known() {
     assert_eq!(
         serde_json::from_str::<MessagesCapability>(r#"{"state":"draining"}"#).unwrap(),
         MessagesCapability {
-            state: MessagesState::Unknown
+            state: MessagesState::Unknown,
+            parts: false,
         }
     );
     assert_eq!(
@@ -3299,10 +3645,10 @@ fn a_newer_version_s_messages_are_read_for_what_is_known() {
         serde_json::from_str::<RefusalReason>(r#""tired""#).unwrap(),
         RefusalReason::Unknown
     );
-    let later = r#"{"version":2,"about":{"session":7}}"#;
+    let later = r#"{"version":3,"about":{"session":7}}"#;
     assert_eq!(
         serde_json::from_str::<MessageContentVersion>(later).unwrap(),
-        MessageContentVersion { version: 2 }
+        MessageContentVersion { version: 3 }
     );
     assert!(serde_json::from_str::<MessageContent>(later).is_err());
 }

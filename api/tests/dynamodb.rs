@@ -375,6 +375,7 @@ impl Account {
             chord_version: VERSION.into(),
             label: Bytes::from(b"a sealed label".to_vec()),
             collects_messages: false,
+            collects_parts: false,
         }
     }
 
@@ -2576,6 +2577,7 @@ async fn a_device_and_its_sizes() {
         chord_version: Some("1.5.0".into()),
         label: Some(Bytes::from(b"another label".to_vec())),
         collects_messages: None,
+        collects_parts: None,
     };
     let updated: chord_account_wire::Device = account
         .send(a, "PATCH", "/v1/devices/me", update)
@@ -2588,6 +2590,7 @@ async fn a_device_and_its_sizes() {
         chord_version: None,
         label: Some(Bytes::from(vec![1; 1025])),
         collects_messages: None,
+        collects_parts: None,
     };
     account
         .send(a, "PATCH", "/v1/devices/me", large)
@@ -2640,6 +2643,7 @@ fn named(label: &[u8]) -> UpdateDevice {
         chord_version: None,
         label: Some(Bytes::from(label.to_vec())),
         collects_messages: None,
+        collects_parts: None,
     }
 }
 
@@ -2751,6 +2755,7 @@ async fn a_device_renames_itself() {
         chord_version: Some("1.5.0".into()),
         label: None,
         collects_messages: None,
+        collects_parts: None,
     };
     let updated: chord_account_wire::Device = account
         .send(a, "PATCH", "/v1/devices/me", report.clone())
@@ -2806,6 +2811,7 @@ async fn a_mark_cleared_many_times_at_once() {
         chord_version: Some(version.into()),
         label: None,
         collects_messages: Some(collects),
+        collects_parts: None,
     };
     let set = report("1.5.0", true);
     let set = account.send(a, "PATCH", "/v1/devices/me", set).await;
@@ -2853,6 +2859,7 @@ async fn a_computer_that_collects_messages() {
         chord_version: chord_version.map(str::to_owned),
         label: None,
         collects_messages,
+        collects_parts: None,
     };
     let send = async |device: Id, update| -> chord_account_wire::Device {
         account
@@ -2897,6 +2904,7 @@ async fn a_computer_that_collects_messages() {
     let path = format!("/v1/devices/{b}");
     let both = UpdateDevice {
         collects_messages: Some(false),
+        collects_parts: None,
         ..named(b"another")
     };
     for update in [report(None, Some(false)), both] {
@@ -2937,6 +2945,7 @@ async fn a_computer_that_collects_messages() {
     // A label counts, whatever is reported with it.
     let both = UpdateDevice {
         collects_messages: Some(false),
+        collects_parts: None,
         ..named(b"another")
     };
     send(b, both).await;
@@ -3080,6 +3089,7 @@ async fn labels_are_counted_by_the_hour() {
         chord_version: Some("1.5.0".into()),
         label: None,
         collects_messages: None,
+        collects_parts: None,
     };
     account
         .send(a, "PATCH", "/v1/devices/me", report)
@@ -6706,6 +6716,7 @@ async fn the_times_a_device_ticket_takes() {
         chord_version: None,
         label: Some(Bytes::from(b"renamed".to_vec())),
         collects_messages: None,
+        collects_parts: None,
     };
     account
         .send(phone, "PATCH", "/v1/devices/me", rename)

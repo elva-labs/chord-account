@@ -68,7 +68,10 @@ pub fn capability(app: &App, account: &Id) -> Option<MessagesCapability> {
     } else {
         MessagesState::Off
     };
-    Some(MessagesCapability { state })
+    Some(MessagesCapability {
+        state,
+        parts: false,
+    })
 }
 
 fn state_name(state: MessageState) -> Result<&'static str> {
@@ -187,6 +190,8 @@ impl StoredMessage {
             sealed: None,
             signature: None,
             parts: Vec::new(),
+            part_sizes: Vec::new(),
+            uploads: Vec::new(),
             reason: self.reason.clone(),
         }
     }
@@ -319,6 +324,8 @@ pub fn mail_from_item(item: &Item, computer: &Id) -> Result<(Message, u64)> {
         signature: waits.then(|| item.signature("signature")).transpose()?,
         sealed,
         parts: Vec::new(),
+        part_sizes: Vec::new(),
+        uploads: Vec::new(),
         reason: None,
     };
     Ok((message, item.num("gen")?))

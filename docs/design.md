@@ -120,6 +120,7 @@ Content keys are derived from the epoch key with HKDF-SHA256, salt the account i
 | an asset | `chord asset v1` |
 | a notification | `chord notification v1` |
 | a message | `chord message v1` |
+| a part of a message | `chord message part v1` |
 | the reason a message was refused | `chord message refused v1` |
 
 The associated data binds the envelope to where it is stored, so the server cannot move one into another place. It is the envelope's version byte, `0x01`, followed by:
@@ -133,11 +134,12 @@ The associated data binds the envelope to where it is stored, so the server cann
 | asset | `lp("chord asset v1") || lp(account id) || lp(asset id) || epoch (u32)` |
 | notification | `lp("chord notification v1") || lp(account id) || lp(event id) || lp(host's device id) || epoch (u32)` |
 | message | `lp("chord message v1") || lp(account id) || lp(message id) || lp(phone's device id) || lp(computer's device id) || epoch (u32)` |
+| part of a message | `lp("chord message part v1") || lp(account id) || lp(message id) || lp(phone's device id) || lp(computer's device id) || number of the part (u32) || epoch (u32)` |
 | reason of a refusal | `lp("chord message refused v1") || lp(account id) || lp(message id) || lp(computer's device id) || epoch (u32)` |
 
 A record's version is the one the server will give it. The server sets a written record's version to the version it replaces plus one, and the writer names the version it replaces, so the writer knows the new version before it encrypts.
 
-Record, tombstone and message plaintexts are UTF-8 JSON padded before encryption, so that sizes say less: a byte `0x80` is appended and then zero bytes up to the Padmé length of the result (Nikitin et al., 2019). Write `bits(n)` for the number of binary digits of a whole number `n`, with `bits(0)` being 0. For a length `L` of 2 or more, with `E = bits(L) - 1` and `S = bits(E)`, the Padmé length is `L` rounded up to a multiple of 2 to the power of `E - S`. A length below 2 is its own Padmé length, as is every length up to 8; 9 becomes 10 and 1,000 becomes 1,024. Reading strips trailing zeros and the `0x80`. Records are not compressed.
+Record, tombstone and message plaintexts are UTF-8 JSON padded before encryption, so that sizes say less: a byte `0x80` is appended and then zero bytes up to the Padmé length of the result (Nikitin et al., 2019). Write `bits(n)` for the number of binary digits of a whole number `n`, with `bits(0)` being 0. For a length `L` of 2 or more, with `E = bits(L) - 1` and `S = bits(E)`, the Padmé length is `L` rounded up to a multiple of 2 to the power of `E - S`. A length below 2 is its own Padmé length, as is every length up to 8; 9 becomes 10 and 1,000 becomes 1,024. Reading strips trailing zeros and the `0x80`. Records are not compressed. A part of a message holds bytes of an image and no JSON, and is padded in the same way.
 
 A device label is padded to a fixed size instead: the name in UTF-8, cut at a character boundary to at most 63 bytes, a byte `0x80`, and zero bytes up to 64. A notification and the reason of a refusal are padded to fixed sizes in the same way, as [The sealed event](#the-sealed-event) and [Requests about a message](#requests-about-a-message) describe. Transcript segments are compressed with zstd at level 3 before encryption and are not padded. Assets are not padded.
 
@@ -1485,13 +1487,14 @@ A message is one envelope under the newest epoch key the phone holds, with the c
 
 | Field | Holds |
 |---|---|
-| `version` | 1 |
+| `version` | 1, or 2 for a message with images |
 | `kind` | `message`, words for the session's agent, or `answer`, an answer to one of its questions or requests. A computer refuses a kind it does not know |
 | `session` | the id of the session it is written to |
 | `text` | the words, empty in an answer |
 | `at` | the phone's local time when it was written, in RFC 3339 with its offset |
 | `after` | the id of the message before it from the same phone to the same session, absent for the first |
 | `answer` | what is answered and how, in an answer and in no other kind |
+| `images` | the images that go with the words, in the order the person put them, left out when there are none. Each has its `media_type`, its `size` in bytes and its number of `parts` |
 
 `answer` names the request and holds what the person gave it:
 
@@ -1509,13 +1512,21 @@ An answer holds either `choice` or `answers`. A content with both or neither, wi
 
 The computer uses an answer only while the very request it names is open, by all of `request`, `run`, `instance` and `asked`. It refuses any other with `request_over`.
 
+The bytes of an image are not in the envelope. They are cut into pieces of at most 917,503 bytes, and each piece is padded and sealed as an envelope of its own: a part. A piece of that size makes a part of 917,549 bytes. The parts of a message are numbered from 1 through all its images, so the first image has the first parts and the next those that follow. A part's number is in its associated data, so the service cannot swap two of them. A message has at most 64 parts of at most 900 KiB each, and is at most 32 MiB with its envelope.
+
+A reader that knows only version 1 would give the agent the words and drop the images, so a message with images has version 2, which it refuses as unreadable. Images in a message of version 1 or of another kind, and an image without a part, make a message unreadable. So do images whose numbers of parts do not add up to the parts the phone signed, or whose pieces do not add up to their `size`.
+
 Every device of the account holds the epoch keys, so the envelope alone does not say who wrote it. The phone therefore signs the message with both halves of its DSK, over:
 
 ```
 lp("chord message sent v1") || lp(account id) || lp(message id) || lp(phone's device id) || lp(computer's device id) || written (u64) || SHA-256(envelope) || number of parts (u32) || SHA-256 of each part
 ```
 
-`written` is when the message was written, by the phone's clock. A part is sealed content that belongs to a message and is stored beside it. The API takes no message with parts, so their number is 0.
+`written` is when the message was written, by the phone's clock. The hashes are of the sealed parts, in the order of their numbers. Of a message without parts, their number is 0. A phone that signs a message with parts signs their sizes too, under a label of its own:
+
+```
+lp("chord message sent v2") || the same fields || size of each part (u64)
+```
 
 The API checks the signature against the DSK it holds for the phone. The computer checks it again, against the phone's certificate and the removals it knows, before it opens the envelope. A message whose signature does not verify is given to no one.
 
@@ -1856,6 +1867,7 @@ Chord reads the feed at launch, when its window gains focus (at most every five 
 - Wire 0.9.0 adds the reason `session_moved` and the optional `moved_to` to the sealed content of a [refusal](#requests-about-a-message). The service sees neither, so the minimum Chord version does not move. A phone built with an older wire crate reads the reason as unknown, ignores `moved_to`, and shows a message that was refused.
 - Wire 0.10.0 adds `answer` to the sealed content of [a message](#what-a-message-holds) and the reason `request_over` to that of a refusal. The service sees neither, so the minimum Chord version does not move. The content's `version` stays 1, since a reader built with 0.9.0 misreads neither: it finds a message of kind `answer` without words, and a reason it reads as unknown and shows as a message that was refused. A higher version would make every message and refusal unreadable to it.
 - Wire 0.11.0 sets the time a message can be collected to 3 days from when it was written, and gives the 30 days its ending is kept a constant of its own. No serialized form changes, so the minimum Chord version does not move. A phone built with an older wire crate gets the time a message runs out in the answer's `expires`, and a message it deposits 3 days or more after writing it is answered as `expired`.
+- Wire 0.12.0 adds images to [a message](#what-a-message-holds): `part_sizes` beside the `parts` of a deposit and of a message, the addresses the parts are put to, `parts_read` of a claim, `collects_parts` of a device, `parts` in the account's `messages`, and `images` in the sealed content, whose `version` is then 2. Each is optional or a new type, and a message without images is the same bytes as before, so the minimum Chord version does not move. A phone built with an older wire crate sends no parts. A computer built with one never says that it collects them, so no phone leaves it a message with images, and the API does not list one to it. Were it given one, it would find the signature to be of something else, and its claim, which does not say that it has the parts, would take nothing. A service from before 0.12.0 does not say that it takes parts, so a phone deposits none with it.
 - A Chord ignores kinds it does not know and never deletes them. A feed change of a type it does not know is skipped.
 - Schemas are described in [Schemas](#schemas).
 
