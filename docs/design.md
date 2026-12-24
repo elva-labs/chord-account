@@ -1477,7 +1477,7 @@ The service is deployed with notifications before a Chord that uses them is rele
 
 A phone can leave a message for one of the account's computers while that computer is asleep, off or out of reach. The phone seals the message, signs it and deposits it with the API. The computer collects it when it is back. Until the computer has taken it, the phone can take it back.
 
-A computer says that it collects messages with `collects_messages`, when it registers and beside the Chord version it reports. A version reported without it says that the computer does not, so a computer that goes back to a Chord without messages loses the mark, and a phone never has it. The device list shows the mark, and a phone leaves messages only for a computer that has it. The API does not check it at a deposit, since a message for a computer that has just lost it waits as any other does.
+A computer says that it collects messages with `collects_messages`, when it registers and beside the Chord version it reports. A version reported without it says that the computer does not, so a computer that goes back to a Chord without messages loses the mark, and a phone never has it. In the same way it says with `collects_parts` that it also collects messages with images, which a computer that collects no messages cannot say. The device list shows both marks, and a phone leaves messages only for a computer that has the first, and messages with images only for one that has both. The API does not check it at a deposit, since a message for a computer that has just lost it waits as any other does.
 
 The service stores and counts messages. It cannot read one, make one that a computer accepts, or put one under another id or computer.
 
@@ -2000,6 +2000,7 @@ The four items both functions read are fixed attribute by attribute, since each 
 | `registered`, `last_seen` | N | |
 | `added_by` | B | for a phone, the device id of the desktop that added it |
 | `collects_messages` | BOOL | true for a computer that collects messages, and false or absent otherwise |
+| `collects_parts` | BOOL | true for one that also collects messages with images, and false or absent otherwise |
 | `ticket_time` | N | the time of the last device ticket request the API took from the device, absent until the first |
 | `push` | M | for a phone with notifications on, its registration: `provider`, `environment` and `address` S, `address_version`, `registered` and `refreshed` N. Absent otherwise. Written by the API, and removed by the API and the notification sender |
 | `sealed` | M | after a rotation that kept the device: `epoch` N, and `enc` B and `key` B, the HPKE encapsulated key (1,120 bytes) and the account key sealed with it (32 bytes) |

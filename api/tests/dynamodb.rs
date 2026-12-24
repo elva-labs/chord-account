@@ -2956,6 +2956,83 @@ async fn a_computer_that_collects_messages() {
 }
 
 #[tokio::test]
+async fn a_computer_that_collects_parts() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, phone) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.pair_phone(a, device(100), phone).await;
+    let registration = RegisterDevice {
+        collects_messages: true,
+        collects_parts: true,
+        ..account.registration(b)
+    };
+    let registered: chord_account_wire::Device = account
+        .send(b, "POST", "/v1/devices", registration.clone())
+        .await
+        .ok(201);
+    assert!(registered.collects_messages && registered.collects_parts);
+    let marks = async |of: Id| {
+        let list: DeviceList = account.get(phone, "/v1/devices").await.ok(200);
+        let device = list.devices.iter().find(|one| one.id == of).unwrap();
+        (device.collects_messages, device.collects_parts)
+    };
+    assert_eq!(marks(b).await, (true, true));
+
+    let report = |messages, parts| UpdateDevice {
+        chord_version: Some("1.6.0".into()),
+        label: None,
+        collects_messages: messages,
+        collects_parts: parts,
+    };
+    let send = async |device: Id, update| {
+        account
+            .send(device, "PATCH", "/v1/devices/me", update)
+            .await
+            .ok::<chord_account_wire::Device>(200)
+    };
+    // The same said again moves nothing.
+    let position = account.position().await;
+    send(b, report(Some(true), Some(true))).await;
+    assert_eq!(account.position().await, position);
+    // A Chord from before parts loses this mark alone, and the phone hears
+    // of it.
+    send(b, report(Some(true), None)).await;
+    assert_eq!(marks(b).await, (true, false));
+    assert_ne!(account.position().await.1, position.1);
+    assert_eq!(account.counted("labels").await, 0);
+    send(b, report(Some(true), Some(true))).await;
+    assert_eq!(marks(b).await, (true, true));
+    assert_eq!(account.counted("labels").await, 1);
+    // One from before messages loses both.
+    send(b, report(None, None)).await;
+    assert_eq!(marks(b).await, (false, false));
+
+    // Without messages there are no parts to collect.
+    send(b, report(None, Some(true))).await;
+    assert_eq!(marks(b).await, (false, false));
+    let parts_alone = RegisterDevice {
+        collects_messages: false,
+        ..registration
+    };
+    let again = account.send(b, "POST", "/v1/devices", parts_alone).await;
+    assert!(!again.ok::<chord_account_wire::Device>(201).collects_parts);
+    // A phone collects none, and no device says it of another.
+    send(phone, report(Some(true), Some(true))).await;
+    assert_eq!(marks(phone).await, (false, false));
+    let path = format!("/v1/devices/{b}");
+    let of_another = UpdateDevice {
+        collects_parts: Some(true),
+        ..named(b"another")
+    };
+    account
+        .send(a, "PATCH", &path, of_another)
+        .await
+        .error(400, ErrorCode::BadRequest);
+}
+
+#[tokio::test]
 async fn renames_that_are_refused() {
     let Some(mut account) = account(&[]).await else {
         return;

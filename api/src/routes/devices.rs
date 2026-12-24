@@ -152,7 +152,7 @@ pub async fn register(ctx: &Context<'_>) -> Result<Response> {
 }
 
 /// Writes the label of any of the account's devices, or the Chord version of
-/// the caller's own and whether it collects messages. A label is a change
+/// the caller's own and whether it collects messages and their parts. A label is a change
 /// other devices show, so it moves the devices version and the feed. Whether
 /// a computer collects messages decides what a phone leaves for it, so a
 /// change of it moves the feed. A Chord version alone changes nothing they
@@ -166,7 +166,9 @@ pub async fn update(ctx: &Context<'_>, device: Id) -> Result<Response> {
     if let Some(label) = &update.label {
         check_size("The label", label.0.len(), LABEL_BYTES)?;
     }
-    let more_than_label = update.chord_version.is_some() || update.collects_messages.is_some();
+    let more_than_label = update.chord_version.is_some()
+        || update.collects_messages.is_some()
+        || update.collects_parts.is_some();
     if !own && (more_than_label || update.label.is_none()) {
         return Err(ApiError::bad_request(
             "The label is all that can be changed of another device.",
@@ -178,8 +180,10 @@ pub async fn update(ctx: &Context<'_>, device: Id) -> Result<Response> {
         // A Chord that reports its version and nothing of messages does not
         // collect them, and a phone never does.
         let collects = update.collects_messages == Some(true) && !store::is_phone(caller.platform);
-        collecting_changes = collects != caller.collects_messages;
-        update.collects_messages = collecting_changes.then_some(collects);
+        let parts = update.collects_parts == Some(true) && collects;
+        update.collects_messages = (collects != caller.collects_messages).then_some(collects);
+        update.collects_parts = (parts != caller.collects_parts).then_some(parts);
+        collecting_changes = update.collects_messages.is_some() || update.collects_parts.is_some();
     }
     let updated = if update.label.is_some() || collecting_changes {
         write_shown(ctx, &device, &update).await?
@@ -210,6 +214,11 @@ fn set_fields(update: &UpdateDevice) -> (String, Expr) {
         let value = expr.value(AttributeValue::Bool(collects));
         sets.push(format!("{name} = {value}"));
     }
+    if let Some(parts) = update.collects_parts {
+        let name = expr.name("collects_parts");
+        let value = expr.value(AttributeValue::Bool(parts));
+        sets.push(format!("{name} = {value}"));
+    }
     (format!("SET {}", sets.join(", ")), expr)
 }
 
@@ -227,7 +236,7 @@ fn count_label<T>(ctx: &Context<'_>, write: &mut Write<T>) -> Result<()> {
 
 /// Writes an update that the other devices show or act on, within the hourly
 /// limit unless all it does is clear the mark of a computer that collects
-/// messages. The device is looked up in the caller's account, so one of another
+/// messages or their parts. The device is looked up in the caller's account, so one of another
 /// account is not found.
 async fn write_shown(
     ctx: &Context<'_>,
@@ -247,10 +256,14 @@ async fn write_shown(
         let key = store::key(store::pk(&account), store::device_sk(device));
         let item = store::get(ctx.app, key.clone()).await?.ok_or_else(gone)?;
         let mut updated = StoredDevice::from_item(&item)?;
-        let counts = update.label.is_some() || update.collects_messages == Some(true);
+        let counts = update.label.is_some()
+            || update.collects_messages == Some(true)
+            || update.collects_parts == Some(true);
         // Requests that clear the mark at once each find it set as they come
         // in, and only the one that clears it has something to show.
-        let shown = counts || updated.collects_messages;
+        let shown = counts
+            || (update.collects_messages.is_some() && updated.collects_messages)
+            || (update.collects_parts.is_some() && updated.collects_parts);
         if let Some(version) = &update.chord_version {
             updated.chord_version.clone_from(version);
         }
@@ -259,6 +272,9 @@ async fn write_shown(
         }
         if let Some(collects) = update.collects_messages {
             updated.collects_messages = collects;
+        }
+        if let Some(parts) = update.collects_parts {
+            updated.collects_parts = parts;
         }
         let mut write = Write::new(updated);
         if *device != caller {
