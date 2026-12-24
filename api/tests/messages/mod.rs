@@ -1195,11 +1195,9 @@ async fn the_worker_and_the_mailbox() {
         .await
         .error(401, ErrorCode::DeviceRevoked);
 
-    // They take up room until then.
-    assert_eq!(account.tally().await[1..], [3, 300]);
-
-    // Within a day the worker deletes them and gives their room back. The
-    // one that is held waits on, and the count stays with it.
+    // Removal gives their room back. The worker must leave the count
+    // of the surviving message alone when it deletes them.
+    assert_eq!(account.tally().await, [3, 1, 100]);
     account.app.clock.advance(DAY);
     account.work().await;
     assert_eq!(
@@ -1467,4 +1465,255 @@ async fn a_mailbox_that_is_off() {
     ] {
         answer.error(404, ErrorCode::NotFound);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removal_and_claim_in_either_order() {
+    for removal_first in [true, false] {
+        let Some(account) = mailbox(&[]).await else {
+            return;
+        };
+        let letter = account.deposited(1).await;
+        let other = signed(DepositMessage {
+            from: device(OTHER_PHONE),
+            ..account.letter(2)
+        });
+        account.deposit(&other).await.ok::<Message>(201);
+        let path = format!("/v1/devices/{}", device(PHONE));
+        let remove = account.event(device(COMPUTER), "DELETE", &path, None);
+        if removal_first {
+            let (app, status) = account.with_between(remove);
+            account
+                .with_app(app)
+                .claim(&letter)
+                .await
+                .error(404, ErrorCode::NotFound);
+            assert_eq!(status.load(Ordering::SeqCst), 204);
+        } else {
+            let (app, status) = account.with_between(account.claim_event(&letter));
+            account.with_app(app).answer(remove).await.ok::<Value>(204);
+            assert_eq!(status.load(Ordering::SeqCst), 200);
+        }
+        account
+            .deposit(&account.letter(3))
+            .await
+            .error(401, ErrorCode::DeviceRevoked);
+        assert_eq!(account.tally().await, [2, 1, 100]);
+        assert_eq!(account.collected().await[0].id, other.id);
+    }
+}
+
+#[tokio::test]
+async fn signing_out_empties_the_mailbox() {
+    for device_id in [PHONE, COMPUTER] {
+        let Some(account) = mailbox(&[]).await else {
+            return;
+        };
+        let letter = account.deposited(1).await;
+        account
+            .call(device(device_id), "DELETE", "/v1/devices/me", None)
+            .await
+            .ok::<Value>(204);
+        assert_eq!(account.tally().await, [1, 0, 0]);
+        if device_id == PHONE {
+            assert!(account.collected().await.is_empty());
+            account
+                .deposit(&letter)
+                .await
+                .error(401, ErrorCode::DeviceRevoked);
+        } else {
+            assert!(account.stands(PHONE, &[letter.id]).await.is_empty());
+            account
+                .deposit(&letter)
+                .await
+                .error(404, ErrorCode::RecipientGone);
+        }
+    }
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    account.deposited(1).await;
+    let other = signed(DepositMessage {
+        from: device(OTHER_PHONE),
+        to: device(OTHER_COMPUTER),
+        ..account.letter(2)
+    });
+    account.deposit(&other).await.ok::<Message>(201);
+    account
+        .call(
+            device(COMPUTER),
+            "POST",
+            "/v1/account/sign-out-everywhere",
+            None,
+        )
+        .await
+        .ok::<Value>(204);
+    assert_eq!(account.tally().await, [2, 0, 0]);
+    account
+        .deposit(&other)
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deposit_between_the_removals_read_and_write() {
+    for existing in [false, true] {
+        let Some(account) = mailbox(&[]).await else {
+            return;
+        };
+        if existing {
+            account.deposited(1).await;
+        }
+        let letter = signed(DepositMessage {
+            to: device(OTHER_COMPUTER),
+            ..account.letter(2)
+        });
+        let deposit = account.tokenless_event("POST", MESSAGES, Some(json!(letter)));
+        let (app, status) = account.with_between(deposit);
+        account.with_app(app).remove(OTHER_COMPUTER).await;
+        assert_eq!(status.load(Ordering::SeqCst), 201);
+        account
+            .deposit(&letter)
+            .await
+            .error(404, ErrorCode::RecipientGone);
+        assert_eq!(
+            account.tally().await,
+            if existing { [2, 1, 100] } else { [1, 0, 0] }
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_between_the_workers_read_and_expiry() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    let expiring = signed(DepositMessage {
+        to: device(OTHER_COMPUTER),
+        ..account.letter_of(1, NOW - MESSAGE_SECONDS + 120)
+    });
+    let answer: Message = account.deposit(&expiring).await.ok(201);
+    assert_eq!(answer.state, MessageState::Waiting);
+    account.deposited(2).await;
+    account.app.clock.advance(120);
+    let path = format!("/v1/devices/{}", device(OTHER_COMPUTER));
+    let remove = account.event(device(COMPUTER), "DELETE", &path, None);
+    let (app, status) = account.with_between(remove);
+    account.with_app(app).work().await;
+    assert_eq!(status.load(Ordering::SeqCst), 204);
+    assert_eq!(account.tally().await[1..], [1, 100]);
+    account.work().await;
+    assert!(account.mailbox_item(&stored(1)).await.is_none());
+    assert_eq!(account.tally().await[1..], [1, 100]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_depositing_on_every_removal_attempt_is_still_removed() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    let phone = account.with_app(account.app.clone());
+    let mut n = 0;
+    let app = account.before_each(async move || {
+        n += 1;
+        phone.deposited(n).await;
+    });
+    account.with_app(app).remove(PHONE).await;
+    account
+        .deposit(&account.letter(10))
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+    let [begun, waiting, bytes] = account.tally().await;
+    assert!((1..=4).contains(&begun));
+    assert_eq!([waiting, bytes], [begun, begun * 100]);
+    assert!(
+        !account
+            .mailbox_item("COUNT")
+            .await
+            .unwrap()
+            .contains_key("released")
+    );
+    account.app.clock.advance(DAY);
+    account.work().await;
+    if account.mailbox_item("COUNT").await.is_some() {
+        assert_eq!(account.tally().await[1..], [0, 0]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_recount_does_not_prevent_removal_with_or_without_a_count() {
+    for disappears in [false, true] {
+        let Some(account) = mailbox(&[]).await else {
+            return;
+        };
+        account.deposited(1).await;
+        // A message whose sender cannot be read makes the recount fail.
+        let mut broken = account.mailbox_item(&stored(1)).await.unwrap();
+        broken.remove("from");
+        account
+            .app
+            .db
+            .put_item()
+            .table_name(account.mailbox_table())
+            .set_item(Some(broken))
+            .send()
+            .await
+            .unwrap();
+        if disappears {
+            let db = account.app.db.clone();
+            let table = account.mailbox_table().to_owned();
+            let pk = account.pk();
+            let app = account.between(async move || {
+                db.delete_item()
+                    .table_name(table)
+                    .key("pk", AttributeValue::S(pk))
+                    .key("sk", AttributeValue::S("COUNT".into()))
+                    .send()
+                    .await
+                    .unwrap();
+            });
+            account.with_app(app).remove(PHONE).await;
+            assert!(account.mailbox_item("COUNT").await.is_none());
+        } else {
+            account.remove(PHONE).await;
+            assert_eq!(account.tally().await, [1, 1, 100]);
+            assert!(
+                !account
+                    .mailbox_item("COUNT")
+                    .await
+                    .unwrap()
+                    .contains_key("released")
+            );
+        }
+        account
+            .deposit(&account.letter(2))
+            .await
+            .error(401, ErrorCode::DeviceRevoked);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_retries_when_only_released_changes() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    let letter = account.letter_of(1, NOW - MESSAGE_SECONDS + 120);
+    account.deposit(&letter).await.ok::<Message>(201);
+    account.app.clock.advance(120);
+    let mut count = account.mailbox_item("COUNT").await.unwrap();
+    assert!(count.remove("released").is_some());
+    let db = account.app.db.clone();
+    let table = account.mailbox_table().to_owned();
+    let app = account.between(async move || {
+        db.put_item()
+            .table_name(table)
+            .set_item(Some(count))
+            .send()
+            .await
+            .unwrap();
+    });
+    account.with_app(app).work().await;
+    assert_eq!(account.tally().await, [1, 1, 100]);
+    account.work().await;
+    assert_eq!(account.tally().await, [1, 0, 0]);
 }

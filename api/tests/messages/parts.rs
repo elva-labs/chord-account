@@ -504,6 +504,7 @@ async fn parts_of_what_the_account_no_longer_holds() {
     let answer: Message = account.deposit(&begun).await.ok(201);
     account.put_parts(&begun, &answer.uploads[..1]);
     account.remove(PHONE).await;
+    assert_eq!(account.tally().await, [2, 0, 0]);
     account
         .part(COMPUTER, 1, "1")
         .await
@@ -520,13 +521,12 @@ async fn parts_of_what_the_account_no_longer_holds() {
     account.app.clock.advance(1);
     account.work().await;
     assert_eq!(account.bucket.keys().len(), 3);
-    assert_eq!(account.tally().await[1..], [1, SIZE]);
+    assert_eq!(account.tally().await[1..], [0, 0]);
     // The other goes within a day.
     account.app.clock.advance(DAY);
     account.work().await;
     assert!(account.bucket.keys().is_empty());
-    assert_eq!(account.mailbox_keys().await, ["COUNT"]);
-    assert_eq!(account.tally().await[1..], [0, 0]);
+    assert!(account.mailbox_keys().await.is_empty());
 }
 
 #[tokio::test]
@@ -648,4 +648,50 @@ async fn the_room_parts_take() {
     let capability: chord_account_wire::Account =
         account.get(device(COMPUTER), "/v1/account").await.ok(200);
     assert!(capability.messages.unwrap().parts);
+}
+
+#[tokio::test]
+async fn removing_a_computer_releases_waiting_and_arriving_parts() {
+    let bytes = (2 * SIZE).to_string();
+    let Some(account) = mailbox(&[
+        ("CHORD_LIMIT_MESSAGES_WAITING", "2"),
+        ("CHORD_LIMIT_MESSAGE_BYTES_WAITING", &bytes),
+    ])
+    .await
+    else {
+        return;
+    };
+    let waiting = account.deposited_album(1).await;
+    let arriving = account.album(2);
+    let begun: Message = account.deposit(&arriving).await.ok(201);
+    let other = signed(DepositMessage {
+        to: device(OTHER_COMPUTER),
+        ..account.album(3)
+    });
+    account
+        .deposit(&other)
+        .await
+        .error(429, ErrorCode::RateLimited);
+    account
+        .call(
+            device(OTHER_COMPUTER),
+            "DELETE",
+            &format!("/v1/devices/{}", device(COMPUTER)),
+            None,
+        )
+        .await
+        .ok::<Value>(204);
+    assert_eq!(account.tally().await, [2, 0, 0]);
+    for message in [waiting, arriving.clone(), account.letter(4)] {
+        account
+            .deposit(&message)
+            .await
+            .error(404, ErrorCode::RecipientGone);
+    }
+    account.deposit(&other).await.ok::<Message>(201);
+    account.put_parts(&arriving, &begun.uploads);
+    account.app.clock.advance(DAY);
+    account.work().await;
+    assert!(account.bucket.keys().is_empty());
+    assert_eq!(account.tally().await[1..], [1, SIZE]);
 }

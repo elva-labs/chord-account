@@ -4848,12 +4848,12 @@ async fn deletions_limited_per_github_user() {
     assert_eq!(delete(other).await.status, 204);
 }
 
-/// Runs a step once, as the first transaction with a condition check is
-/// about to be sent: in the sweep, between its reads of a due upload and the
+/// Runs a step before a transaction with a condition check or a
+/// message expiry. In the sweep it runs between reads of a due upload and the
 /// transaction that deletes what the upload was begun for, and in a phone
 /// pairing's cancel and a rename of another device, between the read of what
 /// each changes and its write.
-struct Between(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+struct Between(Mutex<Box<dyn FnMut() + Send>>);
 
 impl std::fmt::Debug for Between {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4875,13 +4875,15 @@ impl Intercept for Between {
             .input()
             .downcast_ref::<TransactWriteItemsInput>()
             .is_some_and(|input| {
-                input
-                    .transact_items()
-                    .iter()
-                    .any(|item| item.condition_check().is_some())
+                input.transact_items().iter().any(|item| {
+                    item.condition_check().is_some()
+                        || item.put().is_some_and(|put| {
+                            put.item().get("state") == Some(&AttributeValue::S("expired".into()))
+                        })
+                })
             });
-        if checks && let Some(step) = self.0.lock().unwrap().take() {
-            step();
+        if checks {
+            self.0.lock().unwrap()();
         }
         Ok(())
     }
@@ -4908,9 +4910,18 @@ impl Account {
     /// The app with `step` run between its reads and its first transaction
     /// with a condition check. It needs a runtime of several threads.
     fn between(&self, step: impl AsyncFnOnce() + Send + 'static) -> App {
-        let between = Between(Mutex::new(Some(Box::new(move || {
+        let mut once = Some(step);
+        self.before_each(async move || {
+            if let Some(step) = once.take() {
+                step().await;
+            }
+        })
+    }
+
+    fn before_each(&self, mut step: impl AsyncFnMut() + Send + 'static) -> App {
+        let between = Between(Mutex::new(Box::new(move || {
             tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(step()));
-        }))));
+        })));
         let db = self.app.db.config().to_builder().interceptor(between);
         App {
             db: aws_sdk_dynamodb::Client::from_conf(db.build()),
