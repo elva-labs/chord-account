@@ -1512,7 +1512,7 @@ An answer holds either `choice` or `answers`. A content with both or neither, wi
 
 The computer uses an answer only while the very request it names is open, by all of `request`, `run`, `instance` and `asked`. It refuses any other with `request_over`.
 
-The bytes of an image are not in the envelope. They are cut into pieces of at most 917,503 bytes, and each piece is padded and sealed as an envelope of its own: a part. A piece of that size makes a part of 917,549 bytes. The parts of a message are numbered from 1 through all its images, so the first image has the first parts and the next those that follow. A part's number is in its associated data, so the service cannot swap two of them. A message has at most 64 parts of at most 900 KiB each, and is at most 32 MiB with its envelope.
+The bytes of an image are not in the envelope. They are cut into pieces of at most 917,503 bytes, and each piece is padded and sealed as an envelope of its own: a part. A piece of that size makes a part of 917,549 bytes. The parts of a message are numbered from 1 through all its images, so the first image has the first parts and the next those that follow. A part's number is in its associated data, so the service cannot swap two of them. A message has at most 24 parts of at most 900 KiB each, and is at most 16 MiB with its envelope.
 
 A reader that knows only version 1 would give the agent the words and drop the images, so a message with images has version 2, which it refuses as unreadable. Images in a message of version 1 or of another kind, and an image without a part, make a message unreadable. So do images whose numbers of parts do not add up to the parts the phone signed, or whose pieces do not add up to their `size`.
 
