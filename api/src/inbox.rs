@@ -1,14 +1,16 @@
 //! The inbox worker: the run of every minute that removes the notification
 //! events that have expired and the counts whose day has ended, and queues
 //! the messages of the `OUTBOX` items no request has handled. In the
-//! messages table it expires the messages whose time ran out, and removes
-//! those that ended long enough ago or that the account no longer holds.
+//! messages table it expires the messages whose time ran out, removes those
+//! that ended long enough ago or that the account no longer holds, lets
+//! those wait whose parts have all arrived, and deletes the parts of those
+//! that ended.
 //!
 //! No key is logged, since it names an account and an event or a message.
 
 use std::time::{Duration, Instant};
 
-use aws_sdk_dynamodb::types::Delete;
+use aws_sdk_dynamodb::types::{Delete, TransactWriteItem};
 use chord_account_wire::{Id, MessageState, NotificationState};
 use serde_json::{Value, json};
 
@@ -201,10 +203,12 @@ async fn delete_due(app: &App, table: &str, key: Item, now: u64) -> Result<bool>
     }
 }
 
-/// Handles a message, and says whether it is gone. One that waits expires
+/// Handles a message, and says whether it is gone. One that is open expires
 /// when its time runs out, and goes at once when the account no longer holds
 /// it: it is from before a reset, or its phone or computer was removed. One
-/// that has ended goes when it is due. Any other is due again in a day.
+/// that arrives waits once its parts are all there. One that has ended loses
+/// its parts, and goes when its record is no longer kept. Any other is due
+/// again in a day.
 async fn visit_message(app: &App, table: &str, account: &Id, id: &Id, now: u64) -> Result<bool> {
     let keys = vec![
         messages::message_key(account, id),
@@ -225,7 +229,10 @@ async fn visit_message(app: &App, table: &str, account: &Id, id: &Id, now: u64) 
     if due > now {
         return Ok(false);
     }
-    if message.state != MessageState::Waiting {
+    if !message.is_open() {
+        if delete_parts(app, table, account, &message, now).await? {
+            return Ok(false);
+        }
         let mut items = vec![message.delete(table, account)?];
         if message.take_back {
             items.push(message.delete_mail(table, account)?);
@@ -235,17 +242,87 @@ async fn visit_message(app: &App, table: &str, account: &Id, id: &Id, now: u64) 
     let counted = tally.is_some_and(|tally| tally.holds(&message));
     let gone = !is_held(app, account, &message).await?;
     let items = if gone {
+        if let Some(parts) = &message.parts {
+            app.storage.delete_many(&parts.keys(account, id)).await?;
+            if now < parts.puts_until {
+                let until = parts.puts_until;
+                let again = message.replace_until(table, account, &message, until)?;
+                notifications::commit(app, vec![again]).await?;
+                return Ok(false);
+            }
+        }
         messages::drop_waiting(table, account, &message, counted)?
     } else {
         let next = message.clone().at(now);
-        if next.state == MessageState::Waiting {
-            vec![next.replace(table, account, &message, now)?]
+        if next.is_open() {
+            match arrived(app, table, account, &message, now).await? {
+                Some(items) => items,
+                None => vec![next.replace(table, account, &message, now)?],
+            }
         } else {
             messages::end(table, account, &message, &next, counted, now)?
         }
     };
     // What changed meanwhile is due when it says, or again next minute.
     Ok(notifications::commit(app, items).await? && gone)
+}
+
+/// The items that let an arriving message wait, when all of its parts are
+/// there. The phone's app may never have run since it put the last of them.
+async fn arrived(
+    app: &App,
+    table: &str,
+    account: &Id,
+    message: &StoredMessage,
+    now: u64,
+) -> Result<Option<Vec<TransactWriteItem>>> {
+    let Some(parts) = &message.parts else {
+        return Ok(None);
+    };
+    if message.state != MessageState::Arriving {
+        return Ok(None);
+    }
+    let objects = parts.objects(account, &message.id);
+    if !app.storage.hold(objects).await?.iter().all(|held| *held) {
+        return Ok(None);
+    }
+    let key = vec![message.arriving_key(account)];
+    let items = store::batch_get_in(app, table, key).await?;
+    // It ended or began to wait since it was read.
+    let Some(item) = items.first() else {
+        return Ok(None);
+    };
+    let (sealed, signature) = messages::sealed_from_item(item)?;
+    let (_, items) = message.arrive(table, account, (&sealed, &signature), now)?;
+    Ok(Some(items))
+}
+
+/// Deletes the parts of a message that has ended, and says whether that is
+/// all there is to do now. While a phone's address may still put one, they
+/// are deleted again once it can't, and only then does the message no longer
+/// name them.
+async fn delete_parts(
+    app: &App,
+    table: &str,
+    account: &Id,
+    message: &StoredMessage,
+    now: u64,
+) -> Result<bool> {
+    let Some(parts) = &message.parts else {
+        return Ok(false);
+    };
+    let keys = parts.keys(account, &message.id);
+    app.storage.delete_many(&keys).await?;
+    let mut next = message.clone();
+    let due = if now < parts.puts_until {
+        parts.puts_until
+    } else {
+        next.parts = None;
+        next.expires
+    };
+    let items = vec![next.replace_until(table, account, message, due)?];
+    notifications::commit(app, items).await?;
+    Ok(true)
 }
 
 /// Whether the account still holds the message, from its generation and the

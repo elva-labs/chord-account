@@ -137,6 +137,7 @@ enum Endpoint {
     ListMessages,
     ClaimMessage,
     RefuseMessage,
+    DownloadPart,
 }
 
 impl Endpoint {
@@ -188,6 +189,7 @@ impl Endpoint {
                     | Self::ResolveNotification
                     | Self::ClaimMessage
                     | Self::RefuseMessage
+                    | Self::DownloadPart
             ),
             Client::Other => {
                 self.is_for_phones()
@@ -200,6 +202,7 @@ impl Endpoint {
                             | Self::ListMessages
                             | Self::ClaimMessage
                             | Self::RefuseMessage
+                            | Self::DownloadPart
                     )
             }
         }
@@ -284,6 +287,7 @@ fn route(method: &str, segments: &[&str]) -> Option<Endpoint> {
         ("POST", ["messages", _, "take-back"]) => TakeBackMessage,
         ("POST", ["messages", _, "claim"]) => ClaimMessage,
         ("POST", ["messages", _, "refuse"]) => RefuseMessage,
+        ("GET", ["messages", _, "parts", _]) => DownloadPart,
         _ => return None,
     })
 }
@@ -406,6 +410,7 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         ListMessages => messages::list(&context).await,
         ClaimMessage => messages::claim(&context, parse_id(path[1])?).await,
         RefuseMessage => messages::refuse(&context, parse_id(path[1])?).await,
+        DownloadPart => messages::part(&context, parse_id(path[1])?, path[3]).await,
     }
 }
 
@@ -569,6 +574,7 @@ mod tests {
             Endpoint::ListMessages,
             Endpoint::ClaimMessage,
             Endpoint::RefuseMessage,
+            Endpoint::DownloadPart,
         ] {
             assert_eq!(endpoint.needs(), Needs::Device, "{endpoint:?}");
         }

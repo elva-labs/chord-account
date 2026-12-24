@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::error::{ApiError, Result};
 use crate::feed::{generation_attr_is, generation_is};
+use crate::messages::{StoredMessage, message_key};
 use crate::routes::transcripts;
 use crate::storage::{self, DELETE_KEYS};
 use crate::store::{
@@ -476,7 +477,7 @@ async fn below(
 }
 
 /// Lists up to `max` of the account's objects after `after` and deletes
-/// those that no segment, asset or upload item names. Answers with the last
+/// those that no segment, asset, upload or message item names. Answers with the last
 /// key listed when the listing goes on past it, and `None` once it reaches
 /// the end. An object is put only after the item that names it is written,
 /// and an item goes only after its object, so one listed and then found
@@ -493,6 +494,7 @@ async fn delete_orphans(
     let account_text = account.to_string();
     for page in listed.chunks(DELETE_KEYS) {
         let mut keys = HashSet::new();
+        let mut messages = HashSet::new();
         for object in page {
             match storage::key_of(&account_text, object) {
                 Some(storage::KeyOf::Segment {
@@ -508,6 +510,9 @@ async fn delete_orphans(
                     keys.insert(store::asset_sk(&asset));
                     keys.insert(store::upload_sk(&upload));
                 }
+                Some(storage::KeyOf::Part { message }) => {
+                    messages.insert(message);
+                }
                 None => {}
             }
         }
@@ -516,6 +521,17 @@ async fn delete_orphans(
         for item in store::batch_get(app, keys).await? {
             if let Some(object) = item.opt_str("object")? {
                 named.insert(object.to_owned());
+            }
+        }
+        if let Some(table) = app.config.messages.table.as_deref()
+            && !messages.is_empty()
+        {
+            let keys = messages.iter().map(|id| message_key(account, id));
+            for item in store::batch_get_in(app, table, keys.collect()).await? {
+                let message = StoredMessage::from_item(&item)?;
+                if let Some(parts) = &message.parts {
+                    named.extend(parts.keys(account, &message.id));
+                }
             }
         }
         let orphans = page

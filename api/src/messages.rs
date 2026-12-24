@@ -2,11 +2,12 @@
 //! service takes messages for an account.
 //!
 //! A message is a `MESSAGE` item that says where it stands and, while the
-//! computer has something to collect, a `MAIL` item with what that is. The
-//! two change in one transaction. No account, device or message id is
+//! computer has something to collect, a `MAIL` item with what that is. Until
+//! every part of a message has arrived, an `ARRIVING` item holds what the
+//! `MAIL` item will. The items change in one transaction. No account, device or message id is
 //! logged or put in an error.
 
-use aws_sdk_dynamodb::types::{Delete, TransactWriteItem};
+use aws_sdk_dynamodb::types::{AttributeValue, Delete, TransactWriteItem};
 use chord_account_wire::{
     Bytes, HybridSignature, Id, MESSAGE_RECORD_SECONDS, Message, MessageState, MessagesCapability,
     MessagesState, Sha256,
@@ -16,10 +17,15 @@ use crate::App;
 use crate::error::{ApiError, Result};
 use crate::feed;
 use crate::notifications::{Count, DUE};
+use crate::storage::{self, Object};
 use crate::store::{self, Attrs, DAY, Expr, Item, malformed};
 
 pub const MESSAGE_PREFIX: &str = "MESSAGE#";
+const ARRIVING_PREFIX: &str = "ARRIVING#";
 const COUNT: &str = "COUNT";
+/// The seconds between two looks for the parts of an arriving message, while
+/// the phone's addresses for them work.
+const ARRIVING_LOOK: u64 = 60;
 /// DynamoDB's own expiry of an item comes this long after its end.
 const TTL_AFTER_END: u64 = 3600;
 /// The seconds after which a phone tries again while the mailbox is full.
@@ -68,21 +74,90 @@ pub fn capability(app: &App, account: &Id) -> Option<MessagesCapability> {
     } else {
         MessagesState::Off
     };
-    Some(MessagesCapability {
-        state,
-        parts: false,
-    })
+    Some(MessagesCapability { state, parts: true })
 }
 
 fn state_name(state: MessageState) -> Result<&'static str> {
     Ok(match state {
+        MessageState::Arriving => "arriving",
         MessageState::Waiting => "waiting",
         MessageState::Taken => "taken",
         MessageState::TakenBack => "taken_back",
         MessageState::Refused => "refused",
         MessageState::Expired => "expired",
-        MessageState::Arriving | MessageState::Unknown => return Err(malformed("state")),
+        MessageState::Unknown => return Err(malformed("state")),
     })
+}
+
+/// A sealed part as the phone signed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    pub sha256: Sha256,
+    pub size: u64,
+}
+
+/// The bytes a part takes in an item: its SHA-256 and its size.
+const PART_BYTES: usize = 40;
+
+fn parts_attr(parts: &[Part]) -> AttributeValue {
+    let bytes = parts
+        .iter()
+        .flat_map(|part| [&part.sha256.as_bytes()[..], &part.size.to_be_bytes()].concat())
+        .collect::<Vec<u8>>();
+    store::b(bytes)
+}
+
+fn parts_from(item: &Item) -> Result<Vec<Part>> {
+    let bytes = item.opt_bytes("parts")?.unwrap_or_default();
+    let (parts, rest) = bytes.as_chunks::<PART_BYTES>();
+    if !rest.is_empty() {
+        return Err(malformed("parts"));
+    }
+    parts
+        .iter()
+        .map(|part| {
+            let (sha256, size) = part.split_at(32);
+            Ok(Part {
+                sha256: <[u8; 32]>::try_from(sha256)
+                    .map_err(|_| malformed("parts"))?
+                    .into(),
+                size: u64::from_be_bytes(size.try_into().map_err(|_| malformed("parts"))?),
+            })
+        })
+        .collect()
+}
+
+/// The parts of a message and where their objects are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parts {
+    pub list: Vec<Part>,
+    /// Ends the objects' keys, so that nothing tells them but the service.
+    pub upload: String,
+    /// When the last address given to put one no longer works.
+    pub puts_until: u64,
+}
+
+impl Parts {
+    /// The objects, in the order of the parts, by their keys.
+    pub fn objects(&self, account: &Id, message: &Id) -> Vec<(String, Object)> {
+        self.list
+            .iter()
+            .zip(1..)
+            .map(|(part, number)| {
+                let object = Object {
+                    size: part.size,
+                    sha256: Some(*part.sha256.as_bytes()),
+                };
+                let key = storage::part_key(account, message, number, &self.upload);
+                (key, object)
+            })
+            .collect()
+    }
+
+    pub fn keys(&self, account: &Id, message: &Id) -> Vec<String> {
+        let objects = self.objects(account, message);
+        objects.into_iter().map(|(key, _)| key).collect()
+    }
 }
 
 /// A `MESSAGE` item.
@@ -94,24 +169,36 @@ pub struct StoredMessage {
     pub state: MessageState,
     pub written: u64,
     pub created: u64,
-    /// When a waiting message runs out, and when an ended one is forgotten.
+    /// When an open message runs out, and when an ended one is forgotten.
     pub expires: u64,
     /// The account's generation when it was created.
     pub generation: u64,
     /// The SHA-256 of the deposit's signed bytes, absent for a message that
     /// ended before it was deposited.
     pub digest: Option<Sha256>,
-    /// The bytes of its envelope, which count towards the mailbox while it
-    /// waits.
+    /// The bytes of its envelope and its parts, which count towards the
+    /// mailbox while it is open.
     pub size: u64,
     /// The sealed reason of a refused message.
     pub reason: Option<Bytes>,
     /// Whether it was asked back after it was taken.
     pub take_back: bool,
+    /// Its parts, until their objects are gone.
+    pub parts: Option<Parts>,
 }
 
 impl StoredMessage {
     pub fn from_item(item: &Item) -> Result<Self> {
+        let list = parts_from(item)?;
+        let parts = if list.is_empty() {
+            None
+        } else {
+            Some(Parts {
+                list,
+                upload: item.str("upload")?.to_owned(),
+                puts_until: item.num("puts_until")?,
+            })
+        };
         Ok(Self {
             id: store::sk_rest(item, MESSAGE_PREFIX)?
                 .parse()
@@ -119,6 +206,7 @@ impl StoredMessage {
             from: item.id("from")?,
             to: item.id("to")?,
             state: match item.str("state")? {
+                "arriving" => MessageState::Arriving,
                 "waiting" => MessageState::Waiting,
                 "taken" => MessageState::Taken,
                 "taken_back" => MessageState::TakenBack,
@@ -134,13 +222,38 @@ impl StoredMessage {
             size: item.num("size")?,
             reason: item.opt_bytes("reason")?.map(Bytes),
             take_back: item.flag("take_back")?,
+            parts,
         })
     }
 
-    /// The item, which the inbox worker visits at its end and, while the
-    /// message waits, every day until then. DynamoDB's own expiry follows
-    /// the end alone, so a worker that stands still loses no message.
-    fn to_item(&self, account: &Id, now: u64) -> Result<Item> {
+    /// Whether the message has not ended: it arrives, or it waits.
+    pub fn is_open(&self) -> bool {
+        matches!(self.state, MessageState::Arriving | MessageState::Waiting)
+    }
+
+    /// When the inbox worker visits the message next: at its end, while it is
+    /// open every day until then, and while its parts can arrive every
+    /// minute. One that has ended is visited at once for its parts.
+    fn due(&self, now: u64) -> u64 {
+        if self.is_open() {
+            let arrives = self.state == MessageState::Arriving
+                && self
+                    .parts
+                    .as_ref()
+                    .is_some_and(|parts| now < parts.puts_until);
+            let next = if arrives { ARRIVING_LOOK } else { DAY };
+            self.expires.min(now + next)
+        } else if self.parts.is_some() {
+            now
+        } else {
+            self.expires
+        }
+    }
+
+    /// The item, which the inbox worker visits at `due`. DynamoDB's own
+    /// expiry follows the end alone, so a worker that stands still loses no
+    /// message.
+    fn to_item(&self, account: &Id, due: u64) -> Result<Item> {
         let mut item = message_key(account, &self.id);
         item.insert("from".into(), store::s(self.from.to_string()));
         item.insert("to".into(), store::s(self.to.to_string()));
@@ -157,18 +270,17 @@ impl StoredMessage {
             item.insert("reason".into(), store::b(reason.0.clone()));
         }
         if self.take_back {
-            item.insert(
-                "take_back".into(),
-                aws_sdk_dynamodb::types::AttributeValue::Bool(true),
-            );
+            item.insert("take_back".into(), AttributeValue::Bool(true));
         }
-        let (due, end) = if self.state == MessageState::Waiting {
-            (
-                self.expires.min(now + DAY),
-                self.expires.saturating_add(MESSAGE_RECORD_SECONDS),
-            )
+        if let Some(parts) = &self.parts {
+            item.insert("parts".into(), parts_attr(&parts.list));
+            item.insert("upload".into(), store::s(&parts.upload));
+            item.insert("puts_until".into(), store::n(parts.puts_until));
+        }
+        let end = if self.is_open() {
+            self.expires.saturating_add(MESSAGE_RECORD_SECONDS)
         } else {
-            (self.expires, self.expires)
+            self.expires
         };
         item.insert("due_pk".into(), store::s(DUE));
         item.insert("due".into(), store::n(due));
@@ -176,7 +288,7 @@ impl StoredMessage {
         Ok(item)
     }
 
-    /// The message without its envelope.
+    /// The message without its envelope and what goes with that.
     pub fn to_wire(&self) -> Message {
         Message {
             id: self.id,
@@ -196,10 +308,10 @@ impl StoredMessage {
         }
     }
 
-    /// The message as it is at `now`: one still waiting when its time ran
-    /// out has expired, whether or not the worker has been to it.
+    /// The message as it is at `now`: one still open when its time ran out
+    /// has expired, whether or not the worker has been to it.
     pub fn at(mut self, now: u64) -> Self {
-        if self.state == MessageState::Waiting && now >= self.expires {
+        if self.is_open() && now >= self.expires {
             let ran_out = self.expires;
             self.end(MessageState::Expired, ran_out);
         }
@@ -218,11 +330,12 @@ impl StoredMessage {
     pub fn put(&self, table: &str, account: &Id, now: u64) -> Result<TransactWriteItem> {
         let mut expr = Expr::default();
         let condition = format!("attribute_not_exists({})", expr.name("pk"));
-        feed::put_in(table, self.to_item(account, now)?, Some(condition), expr)
+        let item = self.to_item(account, self.due(now))?;
+        feed::put_in(table, item, Some(condition), expr)
     }
 
     /// The put of this message in the place of `read`, on the condition that
-    /// the item is still in the state it was read in.
+    /// the item is still as it was read.
     pub fn replace(
         &self,
         table: &str,
@@ -230,9 +343,20 @@ impl StoredMessage {
         read: &Self,
         now: u64,
     ) -> Result<TransactWriteItem> {
+        self.replace_until(table, account, read, self.due(now))
+    }
+
+    /// The same, with the worker's next visit at `due`.
+    pub fn replace_until(
+        &self,
+        table: &str,
+        account: &Id,
+        read: &Self,
+        due: u64,
+    ) -> Result<TransactWriteItem> {
         let mut expr = Expr::default();
         let condition = read.is_same(&mut expr)?;
-        feed::put_in(table, self.to_item(account, now)?, Some(condition), expr)
+        feed::put_in(table, self.to_item(account, due)?, Some(condition), expr)
     }
 
     /// The delete of the message, on the same condition.
@@ -254,9 +378,29 @@ impl StoredMessage {
         let created = expr.name("created");
         let state_value = expr.value(store::s(state_name(self.state)?));
         let created_value = expr.value(store::n(self.created));
+        let take_back = expr.name("take_back");
+        let take_back = if self.take_back {
+            let yes = expr.value(AttributeValue::Bool(true));
+            format!("{take_back} = {yes}")
+        } else {
+            format!("attribute_not_exists({take_back})")
+        };
+        let puts_until = expr.name("puts_until");
+        let puts_until = match &self.parts {
+            Some(parts) => {
+                let read = expr.value(store::n(parts.puts_until));
+                format!("{puts_until} = {read}")
+            }
+            None => format!("attribute_not_exists({puts_until})"),
+        };
         Ok(format!(
-            "{state} = {state_value} AND {created} = {created_value}"
+            "{state} = {state_value} AND {created} = {created_value} AND {take_back} AND {puts_until}"
         ))
+    }
+
+    /// The key of what an arriving message holds for the computer.
+    pub fn arriving_key(&self, account: &Id) -> Item {
+        store::key(store::pk(account), format!("{ARRIVING_PREFIX}{}", self.id))
     }
 
     pub fn mail_key(&self, account: &Id) -> Item {
@@ -266,16 +410,17 @@ impl StoredMessage {
         )
     }
 
-    /// The put of what the computer collects: the envelope of a waiting
+    /// The put of what the computer collects: the envelope of an open
     /// message with its signature, or without one, that a message it took
-    /// was asked back.
+    /// was asked back. That of an arriving message is kept where the computer
+    /// does not look.
     pub fn put_mail(
         &self,
         table: &str,
         account: &Id,
         sealed: Option<(&Bytes, &HybridSignature)>,
     ) -> Result<TransactWriteItem> {
-        let mut item = self.mail_key(account);
+        let mut item = self.held_key(account);
         item.insert("from".into(), store::s(self.from.to_string()));
         item.insert("written".into(), store::n(self.written));
         item.insert("created".into(), store::n(self.created));
@@ -288,6 +433,9 @@ impl StoredMessage {
         if let Some((sealed, signature)) = sealed {
             item.insert("sealed".into(), store::b(sealed.0.clone()));
             item.extend(store::signature_attrs("signature", signature));
+            if let Some(parts) = &self.parts {
+                item.insert("parts".into(), parts_attr(&parts.list));
+            }
         }
         feed::put_in(table, item, None, Expr::default())
     }
@@ -295,10 +443,44 @@ impl StoredMessage {
     pub fn delete_mail(&self, table: &str, account: &Id) -> Result<TransactWriteItem> {
         let delete = Delete::builder()
             .table_name(table)
-            .set_key(Some(self.mail_key(account)))
+            .set_key(Some(self.held_key(account)))
             .build()?;
         Ok(TransactWriteItem::builder().delete(delete).build())
     }
+
+    fn held_key(&self, account: &Id) -> Item {
+        if self.state == MessageState::Arriving {
+            self.arriving_key(account)
+        } else {
+            self.mail_key(account)
+        }
+    }
+
+    /// The items that let the arriving message `self` wait, now that all of
+    /// its parts are there, and the message as it then is.
+    pub fn arrive(
+        &self,
+        table: &str,
+        account: &Id,
+        sealed: (&Bytes, &HybridSignature),
+        now: u64,
+    ) -> Result<(Self, Vec<TransactWriteItem>)> {
+        let waiting = Self {
+            state: MessageState::Waiting,
+            ..self.clone()
+        };
+        let items = vec![
+            waiting.replace(table, account, self, now)?,
+            waiting.put_mail(table, account, Some(sealed))?,
+            self.delete_mail(table, account)?,
+        ];
+        Ok((waiting, items))
+    }
+}
+
+/// The envelope and the signature in an `ARRIVING` item.
+pub fn sealed_from_item(item: &Item) -> Result<(Bytes, HybridSignature)> {
+    Ok((Bytes(item.bytes("sealed")?), item.signature("signature")?))
 }
 
 /// A `MAIL` item of `computer`'s as the computer reads it, with the
@@ -306,6 +488,7 @@ impl StoredMessage {
 pub fn mail_from_item(item: &Item, computer: &Id) -> Result<(Message, u64)> {
     let sealed = item.opt_bytes("sealed")?.map(Bytes);
     let waits = sealed.is_some();
+    let parts = parts_from(item)?;
     let message = Message {
         id: store::sk_rest(item, &mail_prefix(computer))?
             .parse()
@@ -323,8 +506,8 @@ pub fn mail_from_item(item: &Item, computer: &Id) -> Result<(Message, u64)> {
         take_back: !waits,
         signature: waits.then(|| item.signature("signature")).transpose()?,
         sealed,
-        parts: Vec::new(),
-        part_sizes: Vec::new(),
+        parts: parts.iter().map(|part| part.sha256).collect(),
+        part_sizes: parts.iter().map(|part| part.size).collect(),
         uploads: Vec::new(),
         reason: None,
     };
@@ -480,7 +663,7 @@ impl Tally {
     }
 }
 
-/// The items that end the waiting message `read` as `ended`: its state, what
+/// The items that end the open message `read` as `ended`: its state, what
 /// the computer had to collect and, when it is `counted`, its place in the
 /// count.
 pub fn end(
@@ -501,7 +684,7 @@ pub fn end(
     Ok(items)
 }
 
-/// The items that remove a waiting message the account no longer holds.
+/// The items that remove an open message the account no longer holds.
 pub fn drop_waiting(
     table: &str,
     account: &Id,
@@ -540,6 +723,7 @@ mod tests {
             size: 100,
             reason: None,
             take_back: false,
+            parts: None,
         }
     }
 
@@ -547,12 +731,14 @@ mod tests {
     fn a_message_reads_back() {
         let account = Id::from([1; 16]);
         let message = waiting();
-        let item = message.to_item(&account, NOW).unwrap();
+        let item = message.to_item(&account, message.due(NOW)).unwrap();
         assert_eq!(StoredMessage::from_item(&item).unwrap(), message);
         assert_eq!(item.num("due").unwrap(), NOW + DAY);
         assert_eq!(item.num("ttl").unwrap(), NOW + 33 * DAY + 3_600);
         // On its last day it is due when it runs out.
-        let item = message.to_item(&account, NOW + 2 * DAY + 5).unwrap();
+        let item = message
+            .to_item(&account, message.due(NOW + 2 * DAY + 5))
+            .unwrap();
         assert_eq!(item.num("due").unwrap(), NOW + 3 * DAY);
 
         let mut ended = StoredMessage {
@@ -562,10 +748,52 @@ mod tests {
             ..message
         };
         ended.end(MessageState::Refused, NOW + 60);
-        let item = ended.to_item(&account, NOW + 60).unwrap();
+        let item = ended.to_item(&account, ended.due(NOW + 60)).unwrap();
         assert_eq!(StoredMessage::from_item(&item).unwrap(), ended);
         assert_eq!(item.num("due").unwrap(), NOW + 60 + 30 * DAY);
         assert_eq!(item.num("ttl").unwrap(), NOW + 60 + 30 * DAY + 3_600);
+    }
+
+    #[test]
+    fn a_message_with_parts_reads_back() {
+        let account = Id::from([1; 16]);
+        let part = |n: u8, size| Part {
+            sha256: Sha256::from([n; 32]),
+            size,
+        };
+        let message = StoredMessage {
+            state: MessageState::Arriving,
+            parts: Some(Parts {
+                list: vec![part(1, 921_600), part(2, 45)],
+                upload: "the-upload".into(),
+                puts_until: NOW + 960,
+            }),
+            ..waiting()
+        };
+        let read_back = |message: &StoredMessage, now| {
+            let item = message.to_item(&account, message.due(now)).unwrap();
+            assert_eq!(&StoredMessage::from_item(&item).unwrap(), message);
+            item.num("due").unwrap()
+        };
+        // Its parts are looked for every minute while they can be put, and
+        // then as any open message is visited.
+        assert_eq!(read_back(&message, NOW), NOW + 60);
+        assert_eq!(read_back(&message, NOW + 960), NOW + 960 + DAY);
+        let late = NOW + MESSAGE_SECONDS - 30;
+        assert_eq!(read_back(&message, late), NOW + MESSAGE_SECONDS);
+        // Once it has ended its parts go at once.
+        let ended = message.clone().at(NOW + MESSAGE_SECONDS);
+        assert_eq!(ended.state, MessageState::Expired);
+        assert_eq!(read_back(&ended, late), late);
+
+        let mail = message.arriving_key(&account);
+        assert!(mail.str("sk").unwrap().starts_with("ARRIVING#"));
+        let keys = message.parts.as_ref().unwrap().keys(&account, &message.id);
+        let id = message.id;
+        assert_eq!(
+            keys,
+            [1, 2].map(|n| format!("m/{account}/{id}/{n}-the-upload"))
+        );
     }
 
     #[test]
@@ -607,7 +835,7 @@ mod tests {
         };
         let late = NOW + 4 * DAY;
         assert_eq!(message.clone().at(late), message);
-        let item = message.to_item(&account, late).unwrap();
+        let item = message.to_item(&account, message.due(late)).unwrap();
         assert_eq!(item.num("due").unwrap(), late + DAY);
         assert_eq!(item.num("ttl").unwrap(), NOW + 60 * DAY + 3_600);
         let expired = message.at(ends);

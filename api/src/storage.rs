@@ -1,4 +1,4 @@
-//! Where segments and assets are held: the bucket, or a map in memory that
+//! Where segments, assets and the parts of messages are held: the bucket, or a map in memory that
 //! stands in for it in tests.
 
 use std::collections::BTreeMap;
@@ -11,6 +11,7 @@ use aws_sdk_s3::types::{ChecksumMode, Delete, ObjectIdentifier};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chord_account_wire::{Download, Id, Upload};
+use tokio::task::JoinSet;
 
 use crate::error::{ApiError, Result};
 
@@ -26,6 +27,13 @@ pub struct Object {
     pub size: u64,
     /// Absent when the object was put without a SHA-256 checksum.
     pub sha256: Option<[u8; 32]>,
+}
+
+/// What asking for an object came to.
+enum Look {
+    Found(Object),
+    Missing,
+    Refused,
 }
 
 /// One page of the keys under a prefix, in order.
@@ -132,11 +140,48 @@ impl Storage {
         }
     }
 
-    /// The object's size and checksum, or `None` when there is none. Without
-    /// `s3:ListBucket` S3 answers a missing key with 403, so that is read as
-    /// missing too, and logged without the key, which names the account,
-    /// since a fault in the API's permissions answers the same.
+    /// The object's size and checksum, or `None` when there is none. A
+    /// refusal is logged without the key, which names the account.
     pub async fn head(&self, key: &str) -> Result<Option<Object>> {
+        Ok(match self.look(key).await? {
+            Look::Found(object) => Some(object),
+            Look::Missing => None,
+            Look::Refused => {
+                tracing::warn!("S3 refused to read an object, read as missing");
+                None
+            }
+        })
+    }
+
+    /// Which of `objects` are there with the size and checksum given beside
+    /// their keys, in their order. That some are not is what the asker wants
+    /// to know, so what S3 refused to say is logged once, as a number.
+    pub async fn hold(&self, objects: Vec<(String, Object)>) -> Result<Vec<bool>> {
+        let mut held = vec![false; objects.len()];
+        let mut refused = 0;
+        let mut looks = JoinSet::new();
+        for (at, (key, expected)) in objects.into_iter().enumerate() {
+            let storage = self.clone();
+            looks.spawn(async move { (at, expected, storage.look(&key).await) });
+        }
+        while let Some(look) = looks.join_next().await {
+            let (at, expected, look) = look.map_err(ApiError::internal)?;
+            match look? {
+                Look::Found(object) => held[at] = object == expected,
+                Look::Missing => {}
+                Look::Refused => refused += 1,
+            }
+        }
+        if refused > 0 {
+            let of = held.len();
+            tracing::info!(refused, of, "parts of a message that S3 does not show");
+        }
+        Ok(held)
+    }
+
+    /// Without `s3:ListBucket` S3 answers a missing key with 403, as it does
+    /// for a fault in the API's permissions.
+    async fn look(&self, key: &str) -> Result<Look> {
         match self {
             Self::S3 { client, bucket } => {
                 let answer = client
@@ -149,11 +194,10 @@ impl Storage {
                 let output = match answer {
                     Ok(output) => output,
                     Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == 404 => {
-                        return Ok(None);
+                        return Ok(Look::Missing);
                     }
                     Err(SdkError::ServiceError(error)) if error.raw().status().as_u16() == 403 => {
-                        tracing::warn!("S3 refused to read an object, read as missing");
-                        return Ok(None);
+                        return Ok(Look::Refused);
                     }
                     Err(error) => return Err(error.into()),
                 };
@@ -165,9 +209,12 @@ impl Storage {
                     .checksum_sha256()
                     .and_then(|value| STANDARD.decode(value).ok())
                     .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
-                Ok(Some(Object { size, sha256 }))
+                Ok(Look::Found(Object { size, sha256 }))
             }
-            Self::Memory(memory) => Ok(memory.objects().get(key).copied()),
+            Self::Memory(memory) => Ok(memory
+                .objects()
+                .get(key)
+                .map_or(Look::Missing, |object| Look::Found(*object))),
         }
     }
 
@@ -289,10 +336,15 @@ pub fn asset_key(account: &str, asset: &str, upload: &str) -> String {
     format!("a/{account}/{asset}-{upload}")
 }
 
+/// The key of the object of a message's part, numbered from 1.
+pub fn part_key(account: &Id, message: &Id, number: usize, upload: &str) -> String {
+    format!("m/{account}/{message}/{number}-{upload}")
+}
+
 /// The prefixes that hold an account's objects, in the order their keys
 /// sort.
-pub fn account_prefixes(account: &str) -> [String; 2] {
-    [format!("a/{account}/"), format!("t/{account}/")]
+pub fn account_prefixes(account: &str) -> [String; 3] {
+    ["a", "m", "t"].map(|kind| format!("{kind}/{account}/"))
 }
 
 /// What an object's key says of the items that can name it.
@@ -308,16 +360,25 @@ pub enum KeyOf {
         asset: Id,
         upload: String,
     },
+    Part {
+        message: Id,
+    },
 }
 
-/// Reads a key of the account's that [`segment_key`] or [`asset_key`] made,
-/// and `None` for any other.
+/// Reads a key of the account's that [`segment_key`], [`asset_key`] or
+/// [`part_key`] made, and `None` for any other.
 pub fn key_of(account: &str, key: &str) -> Option<KeyOf> {
     if let Some(rest) = key.strip_prefix(&format!("a/{account}/")) {
         let (asset, upload) = rest.split_at_checked(ID_CHARS)?;
         return Some(KeyOf::Asset {
             asset: asset.parse().ok()?,
             upload: upload.strip_prefix('-')?.to_owned(),
+        });
+    }
+    if let Some(rest) = key.strip_prefix(&format!("m/{account}/")) {
+        let (message, _) = rest.split_once('/')?;
+        return Some(KeyOf::Part {
+            message: message.parse().ok()?,
         });
     }
     let rest = key.strip_prefix(&format!("t/{account}/"))?;
@@ -423,6 +484,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parts_s3_does_not_show_are_logged_as_a_number() {
+        let refused = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n";
+        let (log, _guard) = Log::start();
+        let (account, message) = (Id::from([1; 16]), Id::from([2; 16]));
+        let part = Object {
+            size: 1,
+            sha256: Some([3; 32]),
+        };
+        let asked = vec![(part_key(&account, &message, 1, "the-upload"), part)];
+        let held = s3_answering(refused.to_owned()).hold(asked).await.unwrap();
+        assert_eq!(held, [false]);
+        let logged = log.text();
+        assert!(logged.contains("does not show"), "{logged}");
+        for part in [account.to_string(), message.to_string()] {
+            assert!(!logged.contains(&part), "{part} is in {logged}");
+        }
+        assert!(!logged.contains("the-upload"), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn parts_are_held_with_their_size_and_checksum_alone() {
+        let memory = Memory::default();
+        let object = |size, sha256| Object { size, sha256 };
+        memory.put("right", object(5, Some([1; 32])));
+        memory.put("longer", object(6, Some([1; 32])));
+        memory.put("other", object(5, Some([2; 32])));
+        memory.put("unsummed", object(5, None));
+        let asked = ["right", "longer", "other", "unsummed", "missing"]
+            .map(|key| (key.to_owned(), object(5, Some([1; 32]))));
+        let held = Storage::Memory(memory).hold(asked.to_vec()).await.unwrap();
+        assert_eq!(held, [true, false, false, false, false]);
+    }
+
+    #[tokio::test]
     async fn an_object_s3_does_not_delete_is_logged_by_the_code_alone() {
         let key = segment_key("the-account", "the-session", 1, 2, "the-upload");
         let body = format!(
@@ -492,7 +587,22 @@ mod tests {
             })
         );
         let key = asset_key(&account, &asset.to_string(), &upload);
-        assert_eq!(key_of(&account, &key), Some(KeyOf::Asset { asset, upload }));
+        assert_eq!(
+            key_of(&account, &key),
+            Some(KeyOf::Asset {
+                asset,
+                upload: upload.clone()
+            })
+        );
+        let key = part_key(&Id::from([1; 16]), &session, 12, &upload);
+        assert_eq!(key, format!("m/{account}/{session}/12-{upload}"));
+        assert_eq!(
+            key_of(&account, &key),
+            Some(KeyOf::Part { message: session })
+        );
+        assert_eq!(key_of(&account, &format!("m/{account}/x/1-orphan")), None);
+        let prefixes = account_prefixes(&account);
+        assert!(prefixes.is_sorted(), "{prefixes:?}");
         let other = Id::from([4; 16]).to_string();
         assert_eq!(key_of(&other, &key), None);
         assert_eq!(key_of(&account, &format!("t/{account}/x/1-orphan")), None);

@@ -9,9 +9,10 @@ use std::collections::HashSet;
 
 use aws_sdk_dynamodb::types::TransactWriteItem;
 use chord_account_wire::{
-    ClaimMessage, DepositMessage, ErrorCode, HybridSignature, Id, MESSAGE_ENVELOPE_BYTES,
-    MESSAGE_IDS, MESSAGE_PAGE_MESSAGES, MESSAGE_SECONDS, Message, MessagePage, MessageState,
-    REFUSAL_ENVELOPE_BYTES, RefuseMessage, Sha256, TakeBackMessage,
+    ClaimMessage, DepositMessage, ErrorCode, HybridSignature, Id, MESSAGE_BYTES,
+    MESSAGE_ENVELOPE_BYTES, MESSAGE_IDS, MESSAGE_PAGE_MESSAGES, MESSAGE_PART_BYTES, MESSAGE_PARTS,
+    MESSAGE_SECONDS, Message, MessagePage, MessageState, PartUpload, REFUSAL_ENVELOPE_BYTES,
+    RefuseMessage, Sha256, TakeBackMessage,
 };
 use sha2::Digest;
 
@@ -21,10 +22,11 @@ use crate::App;
 use crate::error::{ApiError, Result};
 use crate::feed;
 use crate::http::{Client, Request, Response};
-use crate::messages::{self as mailbox, Room, StoredMessage, Tally};
+use crate::messages::{self as mailbox, Part, Parts, Room, StoredMessage, Tally};
 use crate::notifications::commit;
 use crate::signing;
-use crate::store::{self, Attrs, Collected, DAY, Expr, META, Meta, Range, StoredDevice};
+use crate::storage::{self, URL_SECONDS};
+use crate::store::{self, Attrs, Collected, DAY, Expr, META, Meta, Range, StoredDevice, URL_DEAD};
 
 const ATTEMPTS: u32 = 8;
 /// The attempts that take the count to hold every waiting message. The two
@@ -39,7 +41,9 @@ const ENVELOPE_OVERHEAD: usize = 45;
 const AHEAD: u64 = DAY;
 
 /// Takes a message from the phone that signed it. A request sent again is
-/// answered with the message as it is now.
+/// answered with the message as it is now. One with parts arrives until all
+/// of them are there, and each answer until then has an address for every
+/// part that is missing.
 pub async fn deposit(app: &App, request: &Request) -> Result<Response> {
     let request: DepositMessage = request.json().map_err(|_| unreadable())?;
     let account = request.account_id;
@@ -57,10 +61,13 @@ pub async fn deposit(app: &App, request: &Request) -> Result<Response> {
             "The message is not an envelope of version {ENVELOPE_VERSION}."
         )));
     }
-    if !request.parts.is_empty() {
-        return Err(ApiError::bad_request(
-            "This service takes no message with parts.",
-        ));
+    let parts = parts_of(&request)?;
+    let size = parts.iter().map(|part| part.size).sum::<u64>()
+        + u64::try_from(sealed.len()).map_err(ApiError::internal)?;
+    if size > MESSAGE_BYTES {
+        return Err(ApiError::too_large(format!(
+            "The message is over {MESSAGE_BYTES} bytes with its parts."
+        )));
     }
     let signed = request.signing_bytes(&hash(sealed));
     let digest = hash(&signed);
@@ -79,16 +86,32 @@ pub async fn deposit(app: &App, request: &Request) -> Result<Response> {
             if message.digest.is_some_and(|held| held != digest) {
                 return Err(id_in_use());
             }
-            return Response::json(201, &message.to_wire());
+            if message.state != MessageState::Arriving {
+                return Response::json(201, &message.to_wire());
+            }
+            match resume(app, &account, &place, &message, &request).await? {
+                Some(answer) => return Response::json(201, &answer),
+                None => continue,
+            }
         }
         if let Some(expired) = place.too_old(&named)? {
             return Response::json(201, &expired.to_wire());
         }
-        let size = u64::try_from(sealed.len()).map_err(ApiError::internal)?;
+        let (state, parts) = if parts.is_empty() {
+            (MessageState::Waiting, None)
+        } else {
+            let parts = Parts {
+                list: parts.clone(),
+                upload: storage::upload_id()?,
+                puts_until: place.now + URL_DEAD,
+            };
+            (MessageState::Arriving, Some(parts))
+        };
         let message = StoredMessage {
             digest: Some(digest),
             size,
-            ..named.message(&place, MessageState::Waiting)
+            parts,
+            ..named.message(&place, state)
         };
         let table = mailbox::table(app)?;
         let mut items = place.begin(app, &account, &message, Some(size))?;
@@ -99,11 +122,156 @@ pub async fn deposit(app: &App, request: &Request) -> Result<Response> {
         )?);
         if commit(app, items).await? {
             tracing::info!("message deposited");
+            if message.state == MessageState::Arriving {
+                let answer = with_uploads(app, &account, &message, place.now, |_| true).await?;
+                return Response::json(201, &answer);
+            }
             place.hint(app, &account, &message.to).await;
             return Response::json(201, &message.to_wire());
         }
     }
     Err(contended())
+}
+
+/// The parts a deposit names, each with its size.
+fn parts_of(request: &DepositMessage) -> Result<Vec<Part>> {
+    let (hashes, sizes) = (&request.parts, &request.part_sizes);
+    if hashes.len() != sizes.len() {
+        return Err(ApiError::bad_request(
+            "The message does not give one size for each part.",
+        ));
+    }
+    if hashes.len() > MESSAGE_PARTS {
+        return Err(ApiError::too_large(format!(
+            "The message has over {MESSAGE_PARTS} parts."
+        )));
+    }
+    if sizes.iter().any(|size| *size > MESSAGE_PART_BYTES) {
+        return Err(ApiError::too_large(format!(
+            "A part is over {MESSAGE_PART_BYTES} bytes."
+        )));
+    }
+    if sizes.iter().any(|size| *size < ENVELOPE_OVERHEAD as u64) {
+        return Err(ApiError::bad_request(
+            "A part is too short for an envelope.",
+        ));
+    }
+    Ok(hashes
+        .iter()
+        .zip(sizes)
+        .map(|(sha256, size)| Part {
+            sha256: *sha256,
+            size: *size,
+        })
+        .collect())
+}
+
+/// Answers the deposit of an arriving message sent again: with addresses for
+/// what is missing, or with the message as it waits once nothing is. `None`
+/// when something the place was read with has changed.
+async fn resume(
+    app: &App,
+    account: &Id,
+    place: &Place,
+    message: &StoredMessage,
+    request: &DepositMessage,
+) -> Result<Option<Message>> {
+    let table = mailbox::table(app)?;
+    let parts = message
+        .parts
+        .as_ref()
+        .ok_or_else(|| store::malformed("parts"))?;
+    let held = app
+        .storage
+        .hold(parts.objects(account, &message.id))
+        .await?;
+    let mut items = place.devices_exist(app, account, &Named::of(message))?;
+    if held.iter().all(|held| *held) {
+        let sealed = (&request.sealed, &request.signature);
+        let (waiting, arrive) = message.arrive(table, account, sealed, place.now)?;
+        items.extend(arrive);
+        if !commit(app, items).await? {
+            return Ok(None);
+        }
+        tracing::info!("message arrived");
+        place.hint(app, account, &waiting.to).await;
+        return Ok(Some(waiting.to_wire()));
+    }
+    // The time the addresses work until is written before they are given, so
+    // the parts are deleted once more after it.
+    if place.now + URL_SECONDS > parts.puts_until {
+        let next = StoredMessage {
+            parts: Some(Parts {
+                puts_until: place.now + URL_DEAD,
+                ..parts.clone()
+            }),
+            ..message.clone()
+        };
+        items.push(next.replace(table, account, message, place.now)?);
+        if !commit(app, items).await? {
+            return Ok(None);
+        }
+    }
+    let missing = |at: usize| !held[at];
+    Ok(Some(
+        with_uploads(app, account, message, place.now, missing).await?,
+    ))
+}
+
+/// The arriving message with an address for each of its parts that is
+/// `missing`, by its place among them.
+async fn with_uploads(
+    app: &App,
+    account: &Id,
+    message: &StoredMessage,
+    now: u64,
+    missing: impl Fn(usize) -> bool,
+) -> Result<Message> {
+    let mut answer = message.to_wire();
+    let objects = message
+        .parts
+        .as_ref()
+        .map(|parts| parts.objects(account, &message.id));
+    for (at, (key, object)) in objects.into_iter().flatten().enumerate() {
+        if !missing(at) {
+            continue;
+        }
+        let sha256 = object.sha256.ok_or_else(|| store::malformed("parts"))?;
+        answer.uploads.push(PartUpload {
+            part: u32::try_from(at + 1).map_err(ApiError::internal)?,
+            upload: app
+                .storage
+                .presign_put(&key, object.size, &sha256, now)
+                .await?,
+        });
+    }
+    Ok(answer)
+}
+
+/// An address the computer a waiting message is for reads one of its parts
+/// from.
+pub async fn part(ctx: &Context<'_>, id: Id, number: &str) -> Result<Response> {
+    let (app, account, now) = (ctx.app, ctx.account(), ctx.now());
+    let number: usize = number.parse().map_err(|_| not_found())?;
+    let key = vec![mailbox::message_key(&account, &id)];
+    let items = store::batch_get_in(app, mailbox::table(app)?, key).await?;
+    let item = items.first().ok_or_else(not_found)?;
+    let message = StoredMessage::from_item(item)?.at(now);
+    let devices = store::load_device_ids(app, &account).await?;
+    if message.to != ctx.caller.device_id()
+        || message.state != MessageState::Waiting
+        || message.generation < ctx.caller.meta.generation
+        || !devices.contains(&message.from)
+    {
+        return Err(not_found());
+    }
+    let keys = message.parts.map(|parts| parts.keys(&account, &id));
+    let keys = keys.unwrap_or_default();
+    let key = number
+        .checked_sub(1)
+        .and_then(|at| keys.get(at))
+        .ok_or_else(not_found)?;
+    Response::ok(&app.storage.presign_get(key, now).await?)
 }
 
 /// Takes a message back for the phone that wrote it. One the service has not
@@ -136,7 +304,7 @@ pub async fn take_back(app: &App, request: &Request, id: Id) -> Result<Response>
         };
         let mut next = message.clone();
         let items = match message.state {
-            MessageState::Waiting => {
+            MessageState::Arriving | MessageState::Waiting => {
                 next.end(MessageState::TakenBack, place.now);
                 place.end(app, &account, &message, &next)?
             }
@@ -161,7 +329,8 @@ pub async fn take_back(app: &App, request: &Request, id: Id) -> Result<Response>
 
 /// Takes a message for the computer it is for. One the service has not been
 /// given is recorded as taken, so its deposit finds it so and it can't be
-/// taken back.
+/// taken back. The parts of one that has some are deleted once it is taken,
+/// so it stays as it is until the computer says that it has them.
 pub async fn claim(ctx: &Context<'_>, id: Id) -> Result<Response> {
     let request: ClaimMessage = ctx.request.json()?;
     let (app, account) = (ctx.app, ctx.account());
@@ -190,7 +359,7 @@ pub async fn claim(ctx: &Context<'_>, id: Id) -> Result<Response> {
                 None => continue,
             }
         };
-        if message.state != MessageState::Waiting {
+        if !message.is_open() {
             // The answer says that the message was asked back, so it leaves
             // the computer's listing.
             if message.take_back {
@@ -203,6 +372,9 @@ pub async fn claim(ctx: &Context<'_>, id: Id) -> Result<Response> {
             }
             return Response::ok(&message.to_wire());
         }
+        if message.parts.is_some() && !request.parts_read {
+            return Response::ok(&message.to_wire());
+        }
         let mut taken = message.clone();
         taken.end(MessageState::Taken, place.now);
         if commit(app, place.end(app, &account, &message, &taken)?).await? {
@@ -212,7 +384,7 @@ pub async fn claim(ctx: &Context<'_>, id: Id) -> Result<Response> {
     Err(contended())
 }
 
-/// Ends a waiting message its computer can't give to anyone.
+/// Ends an open message its computer can't give to anyone.
 pub async fn refuse(ctx: &Context<'_>, id: Id) -> Result<Response> {
     let request: RefuseMessage = ctx.request.json()?;
     if request.reason.0.len() != REFUSAL_ENVELOPE_BYTES
@@ -245,7 +417,7 @@ pub async fn refuse(ctx: &Context<'_>, id: Id) -> Result<Response> {
             .as_ref()
             .filter(|message| place.is_live(message))
             .ok_or_else(not_found)?;
-        if message.state != MessageState::Waiting {
+        if !message.is_open() {
             return Response::ok(&message.to_wire());
         }
         let mut refused = message.clone();
@@ -285,7 +457,8 @@ pub async fn list(ctx: &Context<'_>) -> Result<Response> {
 }
 
 /// Up to `max` of the messages the calling computer has to collect, from the
-/// one after `after` on.
+/// one after `after` on. Those with parts are left out for one that does not
+/// say it collects them.
 async fn collectable(
     ctx: &Context<'_>,
     after: Option<Id>,
@@ -297,6 +470,7 @@ async fn collectable(
     let account = ctx.account();
     let (generation, now) = (ctx.caller.meta.generation, ctx.now());
     let devices = store::load_device_ids(ctx.app, &account).await?;
+    let collects_parts = ctx.caller.device()?.collects_parts;
     store::collect_in(
         ctx.app,
         mailbox::table(ctx.app)?,
@@ -310,12 +484,17 @@ async fn collectable(
             if held_in < generation || now >= message.expires || !devices.contains(&message.from) {
                 return Ok(None);
             }
-            // A signature is about 4,500 characters.
+            if !message.parts.is_empty() && !collects_parts {
+                return Ok(None);
+            }
+            // A signature is about 4,500 characters, and a part's checksum
+            // and size at most 54.
             let weight = message
                 .sealed
                 .as_ref()
                 .map_or(0, |sealed| sealed.0.len().div_ceil(3) * 4 + 4_608);
-            Ok(Some((message, weight + 256)))
+            let weight = weight + message.parts.len() * 54 + 256;
+            Ok(Some((message, weight)))
         },
     )
     .await
@@ -434,6 +613,7 @@ impl Named {
             size: 0,
             reason: None,
             take_back: false,
+            parts: None,
         }
     }
 }
@@ -587,7 +767,7 @@ impl Place {
     }
 
     /// The items that put a new message and count it, with `size` its bytes
-    /// when it waits.
+    /// when it is open.
     fn begin(
         &self,
         app: &App,
@@ -620,7 +800,7 @@ impl Place {
         Ok(items)
     }
 
-    /// The items that end a waiting message as `ended`.
+    /// The items that end an open message as `ended`.
     fn end(
         &self,
         app: &App,

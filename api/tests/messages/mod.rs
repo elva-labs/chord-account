@@ -3,12 +3,14 @@
 //! and two phones, and a clock that moves only when the test moves it.
 
 use chord_account_wire::{
-    ClaimMessage, DepositMessage, MESSAGE_ENVELOPE_BYTES, MESSAGE_RECORD_SECONDS, MESSAGE_SECONDS,
-    Message, MessagePage, MessageState, MessagesState, REFUSAL_ENVELOPE_BYTES, RefuseMessage,
-    TakeBackMessage,
+    ClaimMessage, DepositMessage, MESSAGE_BYTES, MESSAGE_ENVELOPE_BYTES, MESSAGE_PART_BYTES,
+    MESSAGE_PARTS, MESSAGE_RECORD_SECONDS, MESSAGE_SECONDS, Message, MessagePage, MessageState,
+    MessagesState, REFUSAL_ENVELOPE_BYTES, RefuseMessage, TakeBackMessage,
 };
 
 use super::*;
+
+mod parts;
 
 const MINUTE: u64 = 60;
 const MESSAGES: &str = "/v1/messages";
@@ -395,6 +397,15 @@ async fn deposits_of_the_wrong_form_or_signature() {
             ..letter.clone()
         })
     };
+    let parts_of = |sizes: &[u64]| {
+        signed(DepositMessage {
+            parts: vec![Fixed::from([1; 32]); sizes.len()],
+            part_sizes: sizes.to_vec(),
+            ..letter.clone()
+        })
+    };
+    let mut over = vec![MESSAGE_PART_BYTES; 36];
+    over.push(MESSAGE_BYTES - 36 * MESSAGE_PART_BYTES - 100 + 1);
     let mut version = envelope(1, 100);
     version.0[0] = 2;
     for (message, status, code) in [
@@ -413,6 +424,15 @@ async fn deposits_of_the_wrong_form_or_signature() {
             400,
             ErrorCode::BadRequest,
         ),
+        (parts_of(&[44]), 400, ErrorCode::BadRequest),
+        (
+            parts_of(&[MESSAGE_PART_BYTES + 1]),
+            413,
+            ErrorCode::TooLarge,
+        ),
+        (parts_of(&[45; MESSAGE_PARTS + 1]), 413, ErrorCode::TooLarge),
+        // Within each limit but that of the message, by one byte.
+        (parts_of(&over), 413, ErrorCode::TooLarge),
         // A signature over something else, or by another device.
         (
             DepositMessage {
@@ -495,8 +515,12 @@ async fn deposits_of_the_wrong_form_or_signature() {
     assert!(!refused.body.to_string().contains("person"));
     refused.error(400, ErrorCode::BadRequest);
 
-    // The largest envelope is within the body's limit.
-    let largest = sealed(envelope(1, MESSAGE_ENVELOPE_BYTES));
+    // The largest envelope is within the body's limit, with the most parts.
+    let largest = signed(DepositMessage {
+        parts: vec![Fixed::from([0xff; 32]); MESSAGE_PARTS],
+        part_sizes: vec![500_000; MESSAGE_PARTS],
+        ..sealed(envelope(1, MESSAGE_ENVELOPE_BYTES))
+    });
     account.deposit(&largest).await.ok::<Message>(201);
 }
 
