@@ -271,26 +271,14 @@ pub async fn write<T>(
     mut build: impl AsyncFnMut(&Meta) -> Result<Write<T>>,
 ) -> Result<Committed<T>> {
     let mut meta = initial.clone();
+    let mut recount = crate::messages::Recount::new();
     let mut attempt = 0;
     loop {
         attempt += 1;
         let mut write = build(&meta).await?;
-        if !write.resets {
-            let removed: Vec<_> = write
-                .changes
-                .iter()
-                .filter_map(|change| match change {
-                    FeedChange::Device { id, removed: true } => Some(*id),
-                    _ => None,
-                })
-                .collect();
-            if !removed.is_empty()
-                && let Some(item) =
-                    crate::messages::release(app, account, meta.generation, &removed).await?
-            {
-                write.guard_stale(item);
-            }
-        }
+        let deferred = recount
+            .prepare(app, account, meta.generation, attempt, &mut write)
+            .await?;
         if write.items.is_empty() && write.changes.is_empty() && write.meta.is_empty() {
             return Ok(Committed {
                 value: write.value,
@@ -342,6 +330,10 @@ pub async fn write<T>(
                 Cancelled::Condition(index)
                     if attempt < ATTEMPTS && write.stale.contains(&(index - 1)) =>
                 {
+                    if deferred == Some(index - 1) {
+                        // Only the existence check on COUNT failed.
+                        recount = crate::messages::Recount::Absent;
+                    }
                     meta = reload(app, account, attempt).await?;
                 }
                 // The first of the transaction's items is `META`, so the

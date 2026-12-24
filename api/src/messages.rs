@@ -7,11 +7,15 @@
 //! `MAIL` item will. The items change in one transaction. No account, device or message id is
 //! logged or put in an error.
 
+use std::time::Duration;
+
 use aws_sdk_dynamodb::types::{AttributeValue, Delete, TransactWriteItem};
 use chord_account_wire::{
     Bytes, HybridSignature, Id, MESSAGE_PARTS, MESSAGE_RECORD_SECONDS, Message, MessageState,
     MessagesCapability, MessagesState, Sha256,
 };
+
+use tokio::time::{Instant, timeout_at};
 
 use crate::App;
 use crate::error::{ApiError, Result};
@@ -609,18 +613,79 @@ impl Room {
     }
 }
 
+/// A device can keep depositing while another device removes it. Bound
+/// the work spent on its mailbox across all attempts at the removal.
+pub enum Recount {
+    Until(Instant),
+    Deferred,
+    Absent,
+}
+
+impl Recount {
+    pub fn new() -> Self {
+        Self::Until(Instant::now() + Duration::from_secs(3))
+    }
+
+    /// Returns the index of the fallback update, whose only condition is
+    /// that COUNT exists. A failed condition lets the removal omit it.
+    pub async fn prepare<T>(
+        &mut self,
+        app: &App,
+        account: &Id,
+        generation: u64,
+        attempt: u32,
+        write: &mut feed::Write<T>,
+    ) -> Result<Option<usize>> {
+        let Some(table) = app.config.messages.table.as_deref() else {
+            return Ok(None);
+        };
+        if write.resets || matches!(self, Self::Absent) {
+            return Ok(None);
+        }
+        let removed: Vec<_> = write
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                feed::FeedChange::Device { id, removed: true } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if removed.is_empty() {
+            return Ok(None);
+        }
+        if let Self::Until(deadline) = *self
+            && attempt <= 3
+            && Instant::now() < deadline
+            && let Ok(Ok(item)) =
+                timeout_at(deadline, release(app, table, account, generation, &removed)).await
+        {
+            write.guard_stale(item);
+            return Ok(None);
+        }
+        *self = Self::Deferred;
+        let index = write.items.len();
+        let mut expr = Expr::default();
+        write.guard_stale(feed::update_in(
+            table,
+            count_key(account),
+            format!("REMOVE {}", expr.name("released")),
+            format!("attribute_exists({})", expr.name("pk")),
+            expr,
+        )?);
+        Ok(Some(index))
+    }
+}
+
 /// Counts only the open messages between devices that will remain. A deposit
 /// changes the rates, and a claim or expiry lowers the count. Either makes
 /// the removal retry, even when the first deposit creates COUNT.
-pub async fn release(
+async fn release(
     app: &App,
+    table: &str,
     account: &Id,
     generation: u64,
     removed: &[Id],
-) -> Result<Option<TransactWriteItem>> {
-    let Some(table) = app.config.messages.table.as_deref() else {
-        return Ok(None);
-    };
+) -> Result<TransactWriteItem> {
     let key = count_key(account);
     let items = store::batch_get_in(app, table, vec![key.clone()]).await?;
     let Some(item) = items.first() else {
@@ -631,7 +696,7 @@ pub async fn release(
             .set_key(Some(key))
             .condition_expression("attribute_not_exists(pk)")
             .build()?;
-        return Ok(Some(TransactWriteItem::builder().delete(check).build()));
+        return Ok(TransactWriteItem::builder().delete(check).build());
     };
     let tally = Tally::from_item(item)?;
     let mut kept = Vec::new();
@@ -655,7 +720,7 @@ pub async fn release(
         expr.name("released"),
         expr.value(AttributeValue::Bool(true))
     );
-    feed::update_in(table, key, update, condition, expr).map(Some)
+    feed::update_in(table, key, update, condition, expr)
 }
 
 /// Reads message headers only. A filtered page can be empty and still
@@ -668,7 +733,7 @@ async fn remaining(
     kept: &[Id],
 ) -> Result<(u64, u64)> {
     let mut waiting = 0;
-    let mut bytes = 0;
+    let mut bytes = 0_u64;
     let mut start = None;
     loop {
         let page = app
@@ -694,7 +759,9 @@ async fn remaining(
         for item in page.items() {
             if kept.contains(&item.id("from")?) && kept.contains(&item.id("to")?) {
                 waiting += 1;
-                bytes += item.num("size")?;
+                bytes = bytes
+                    .checked_add(item.num("size")?)
+                    .ok_or_else(|| malformed("size"))?;
             }
         }
         start = page.last_evaluated_key;
@@ -735,6 +802,12 @@ impl Tally {
     }
 
     fn unchanged(&self, expr: &mut Expr) -> String {
+        let released = expr.name("released");
+        let marker = if self.released {
+            format!("{released} = {}", expr.value(AttributeValue::Bool(true)))
+        } else {
+            format!("attribute_not_exists({released})")
+        };
         self.rate
             .fields()
             .into_iter()
@@ -744,6 +817,7 @@ impl Tally {
                 ("bytes", self.bytes),
             ])
             .map(|(name, value)| format!("{} = {}", expr.name(name), expr.value(store::n(value))))
+            .chain([marker])
             .collect::<Vec<_>>()
             .join(" AND ")
     }

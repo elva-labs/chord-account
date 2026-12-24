@@ -241,6 +241,15 @@ async fn visit_message(app: &App, table: &str, account: &Id, id: &Id, now: u64) 
         return notifications::commit(app, items).await;
     }
     let gone = !is_held(app, account, &message).await?;
+    // A removal can clear released between our reads of COUNT and the
+    // devices. Check again before deleting a message without lowering the count.
+    if gone && tally.is_some_and(|read| read.released && read.holds(&message)) {
+        tally = store::batch_get_in(app, table, vec![messages::count_key(account)])
+            .await?
+            .first()
+            .map(Tally::from_item)
+            .transpose()?;
+    }
     let lower_count = || {
         tally
             .as_ref()

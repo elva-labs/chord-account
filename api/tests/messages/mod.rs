@@ -1606,3 +1606,114 @@ async fn a_removal_between_the_workers_read_and_expiry() {
     assert!(account.mailbox_item(&stored(1)).await.is_none());
     assert_eq!(account.tally().await[1..], [1, 100]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_depositing_on_every_removal_attempt_is_still_removed() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    let phone = account.with_app(account.app.clone());
+    let mut n = 0;
+    let app = account.before_each(async move || {
+        n += 1;
+        phone.deposited(n).await;
+    });
+    account.with_app(app).remove(PHONE).await;
+    account
+        .deposit(&account.letter(10))
+        .await
+        .error(401, ErrorCode::DeviceRevoked);
+    let [begun, waiting, bytes] = account.tally().await;
+    assert!((1..=4).contains(&begun));
+    assert_eq!([waiting, bytes], [begun, begun * 100]);
+    assert!(
+        !account
+            .mailbox_item("COUNT")
+            .await
+            .unwrap()
+            .contains_key("released")
+    );
+    account.app.clock.advance(DAY);
+    account.work().await;
+    if account.mailbox_item("COUNT").await.is_some() {
+        assert_eq!(account.tally().await[1..], [0, 0]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_recount_does_not_prevent_removal_with_or_without_a_count() {
+    for disappears in [false, true] {
+        let Some(account) = mailbox(&[]).await else {
+            return;
+        };
+        account.deposited(1).await;
+        // A message whose sender cannot be read makes the recount fail.
+        let mut broken = account.mailbox_item(&stored(1)).await.unwrap();
+        broken.remove("from");
+        account
+            .app
+            .db
+            .put_item()
+            .table_name(account.mailbox_table())
+            .set_item(Some(broken))
+            .send()
+            .await
+            .unwrap();
+        if disappears {
+            let db = account.app.db.clone();
+            let table = account.mailbox_table().to_owned();
+            let pk = account.pk();
+            let app = account.between(async move || {
+                db.delete_item()
+                    .table_name(table)
+                    .key("pk", AttributeValue::S(pk))
+                    .key("sk", AttributeValue::S("COUNT".into()))
+                    .send()
+                    .await
+                    .unwrap();
+            });
+            account.with_app(app).remove(PHONE).await;
+            assert!(account.mailbox_item("COUNT").await.is_none());
+        } else {
+            account.remove(PHONE).await;
+            assert_eq!(account.tally().await, [1, 1, 100]);
+            assert!(
+                !account
+                    .mailbox_item("COUNT")
+                    .await
+                    .unwrap()
+                    .contains_key("released")
+            );
+        }
+        account
+            .deposit(&account.letter(2))
+            .await
+            .error(401, ErrorCode::DeviceRevoked);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_retries_when_only_released_changes() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    let letter = account.letter_of(1, NOW - MESSAGE_SECONDS + 120);
+    account.deposit(&letter).await.ok::<Message>(201);
+    account.app.clock.advance(120);
+    let mut count = account.mailbox_item("COUNT").await.unwrap();
+    assert!(count.remove("released").is_some());
+    let db = account.app.db.clone();
+    let table = account.mailbox_table().to_owned();
+    let app = account.between(async move || {
+        db.put_item()
+            .table_name(table)
+            .set_item(Some(count))
+            .send()
+            .await
+            .unwrap();
+    });
+    account.with_app(app).work().await;
+    assert_eq!(account.tally().await, [1, 1, 100]);
+    account.work().await;
+    assert_eq!(account.tally().await, [1, 0, 0]);
+}
