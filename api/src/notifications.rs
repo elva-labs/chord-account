@@ -358,11 +358,17 @@ pub struct Count {
 
 impl Count {
     pub fn from_item(item: &Item) -> Result<Self> {
+        Self::from_attrs(item, "")
+    }
+
+    /// The count in the attributes of `item` whose names begin with `prefix`.
+    pub fn from_attrs(item: &Item, prefix: &str) -> Result<Self> {
+        let num = |name| item.num(&format!("{prefix}{name}"));
         Ok(Self {
-            minute: item.num("minute")?,
-            minute_count: item.num("minute_count")?,
-            day: item.num("day")?,
-            day_count: item.num("day_count")?,
+            minute: num("minute")?,
+            minute_count: num("minute_count")?,
+            day: num("day")?,
+            day_count: num("day_count")?,
         })
     }
 

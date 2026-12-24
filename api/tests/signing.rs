@@ -30,6 +30,7 @@ const MESSAGE_VECTOR: &str = concat!(
     "/../wire/tests/message-vector.json"
 );
 const DEPOSIT_RND: [u8; 32] = [0x71; 32];
+const DEPOSIT_WITH_PARTS_RND: [u8; 32] = [0x73; 32];
 const TAKE_BACK_RND: [u8; 32] = [0x72; 32];
 
 const ACCOUNT: [u8; 16] = [0x0a; 16];
@@ -221,8 +222,9 @@ fn unhex(value: &Value) -> Vec<u8> {
         .collect()
 }
 
-/// The message vector's signed requests, made from its envelope.
-fn signed_message(vector: &Value) -> (DepositMessage, TakeBackMessage) {
+/// The message vector's signed requests, made from its envelopes: the
+/// deposit, the one with parts, and the take-back.
+fn signed_message(vector: &Value) -> (DepositMessage, DepositMessage, TakeBackMessage) {
     let phone = &DEVICES[1];
     let dsk = HybridKey::from_seeds(phone.dsk_ed25519, phone.dsk_ml_dsa);
     let id = |name: &str| Id::from(<[u8; 16]>::try_from(unhex(&vector[name])).expect("16 bytes"));
@@ -239,10 +241,25 @@ fn signed_message(vector: &Value) -> (DepositMessage, TakeBackMessage) {
         written,
         sealed: chord_account_wire::Bytes(unhex(&vector["message"]["envelope"])),
         parts: vec![],
+        part_sizes: vec![],
         signature: unsigned.clone(),
     };
-    let hash: [u8; 32] = sha2::Sha256::digest(&deposit.sealed.0).into();
-    deposit.signature = dsk.sign(&deposit.signing_bytes(&Fixed::from(hash)), DEPOSIT_RND);
+    let sha256 = |bytes: &[u8]| Fixed::from(<[u8; 32]>::from(sha2::Sha256::digest(bytes)));
+    let parts = ["part_1", "part_2"].map(|part| unhex(&vector[part]["envelope"]));
+    let mut with_parts = DepositMessage {
+        sealed: chord_account_wire::Bytes(unhex(&vector["message_images"]["envelope"])),
+        parts: parts.iter().map(|part| sha256(part)).collect(),
+        part_sizes: parts.iter().map(|part| part.len() as u64).collect(),
+        ..deposit.clone()
+    };
+    deposit.signature = dsk.sign(
+        &deposit.signing_bytes(&sha256(&deposit.sealed.0)),
+        DEPOSIT_RND,
+    );
+    with_parts.signature = dsk.sign(
+        &with_parts.signing_bytes(&sha256(&with_parts.sealed.0)),
+        DEPOSIT_WITH_PARTS_RND,
+    );
     let mut take_back = TakeBackMessage {
         account_id: deposit.account_id,
         from: deposit.from,
@@ -251,7 +268,7 @@ fn signed_message(vector: &Value) -> (DepositMessage, TakeBackMessage) {
         signature: unsigned,
     };
     take_back.signature = dsk.sign(&take_back.signing_bytes(&deposit.id), TAKE_BACK_RND);
-    (deposit, take_back)
+    (deposit, with_parts, take_back)
 }
 
 #[test]
@@ -261,7 +278,7 @@ fn the_vectors_are_right_for_a_message() {
         serde_json::from_str(&text).expect("the vector is JSON")
     };
     let mut generated = read();
-    let (deposit, take_back) = signed_message(&generated);
+    let (deposit, with_parts, take_back) = signed_message(&generated);
     let hash: [u8; 32] = sha2::Sha256::digest(&deposit.sealed.0).into();
     let hash = Fixed::from(hash);
     let phone = &DEVICES[1];
@@ -271,6 +288,13 @@ fn the_vectors_are_right_for_a_message() {
         "ml_dsa_rnd": hex(&DEPOSIT_RND),
         "signing_bytes": hex(&deposit.signing_bytes(&hash)),
         "request": deposit,
+    });
+    let parts_hash: [u8; 32] = sha2::Sha256::digest(&with_parts.sealed.0).into();
+    let sent_with_parts = with_parts.signing_bytes(&Fixed::from(parts_hash));
+    generated["deposit_with_parts"] = json!({
+        "ml_dsa_rnd": hex(&DEPOSIT_WITH_PARTS_RND),
+        "signing_bytes": hex(&sent_with_parts),
+        "request": with_parts,
     });
     generated["take_back"] = json!({
         "ml_dsa_rnd": hex(&TAKE_BACK_RND),
@@ -286,6 +310,7 @@ fn the_vectors_are_right_for_a_message() {
     let sent = deposit.signing_bytes(&hash);
     let taken_back = take_back.signing_bytes(&deposit.id);
     assert!(verifies(&dsk, &sent, &deposit.signature));
+    assert!(verifies(&dsk, &sent_with_parts, &with_parts.signature));
     assert!(verifies(&dsk, &taken_back, &take_back.signature));
     // Neither signature stands for the other request.
     assert!(!verifies(&dsk, &sent, &take_back.signature));

@@ -490,11 +490,15 @@ pub struct StoredDevice {
     pub added_by: Option<Id>,
     /// Whether the computer collects messages. Never set of a phone.
     pub collects_messages: bool,
+    /// Whether it also collects those with parts. Never set without
+    /// `collects_messages`.
+    pub collects_parts: bool,
 }
 
 impl StoredDevice {
     pub fn register(registration: &RegisterDevice, now: u64) -> Self {
         let certificate = &registration.certificate;
+        let collects = registration.collects_messages && !is_phone(registration.platform);
         Self {
             id: certificate.device_id,
             dsk: certificate.dsk.clone(),
@@ -508,7 +512,8 @@ impl StoredDevice {
             last_seen: now,
             sealed: None,
             added_by: None,
-            collects_messages: registration.collects_messages && !is_phone(registration.platform),
+            collects_messages: collects,
+            collects_parts: collects && registration.collects_parts,
         }
     }
 
@@ -537,6 +542,7 @@ impl StoredDevice {
             sealed,
             added_by: item.opt_fixed("added_by")?,
             collects_messages: item.flag("collects_messages")?,
+            collects_parts: item.flag("collects_parts")?,
         })
     }
 
@@ -559,6 +565,9 @@ impl StoredDevice {
         }
         if self.collects_messages {
             item.insert("collects_messages".into(), AttributeValue::Bool(true));
+        }
+        if self.collects_parts {
+            item.insert("collects_parts".into(), AttributeValue::Bool(true));
         }
         item
     }
@@ -586,6 +595,7 @@ impl StoredDevice {
             current,
             added_by: self.added_by,
             collects_messages: self.collects_messages,
+            collects_parts: self.collects_parts,
         }
     }
 }
@@ -1268,6 +1278,7 @@ fn registration_from(account: Id, map: &Item) -> Result<RegisterDevice> {
         chord_version: map.str("chord_version")?.to_owned(),
         label: Bytes(map.bytes("label")?),
         collects_messages: false,
+        collects_parts: false,
     })
 }
 
@@ -2080,6 +2091,7 @@ mod tests {
                     chord_version: "1.0.0".into(),
                     label: Bytes(vec![20]),
                     collects_messages: false,
+                    collects_parts: false,
                 },
             },
             epoch: 2,
@@ -2128,6 +2140,7 @@ mod tests {
             }),
             added_by: Some(Id::from([5; 16])),
             collects_messages: true,
+            collects_parts: true,
         };
         let item = device.to_item(&Id::from([1; 16]));
         assert_eq!(item.str("platform").unwrap(), "linux");

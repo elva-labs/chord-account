@@ -530,10 +530,10 @@ internal sealed class MainStack : Stack
             new[] { storage.MessagesTable.TableArn },
             AccountPartitions());
         // A presigned URL can do what its signer can, so the API can read and write objects but not delete
-        // them: the sweep deletes them.
+        // them: the sweep deletes them, and the inbox worker the parts of messages.
         api.Allow(
             new[] { "s3:GetObject", "s3:PutObject" },
-            new[] { storage.Bucket.ArnForObjects("a/*"), storage.Bucket.ArnForObjects("t/*") });
+            AccountObjects(storage));
 
         return api;
     }
@@ -565,14 +565,19 @@ internal sealed class MainStack : Stack
             AccountPartitions());
         sweeper.Allow(
             new[] { "s3:DeleteObject" },
-            new[] { storage.Bucket.ArnForObjects("a/*"), storage.Bucket.ArnForObjects("t/*") });
+            AccountObjects(storage));
+        // Finds which parts of messages a message still names.
+        sweeper.Allow(
+            new[] { "dynamodb:BatchGetItem" },
+            new[] { storage.MessagesTable.TableArn },
+            AccountPartitions());
         // Finds the objects no item names any more.
         sweeper.Allow(
             new[] { "s3:ListBucket" },
             new[] { storage.Bucket.BucketArn },
             new Dictionary<string, object>
             {
-                ["StringLike"] = new Dictionary<string, object> { ["s3:prefix"] = new[] { "a/*", "t/*" } },
+                ["StringLike"] = new Dictionary<string, object> { ["s3:prefix"] = new[] { "a/*", "m/*", "t/*" } },
             });
 
         return sweeper;
@@ -581,8 +586,9 @@ internal sealed class MainStack : Stack
     /// <summary>
     /// The API's program run every minute: it deletes notification events that have expired and counts whose day has
     /// ended, and queues the messages of the intents to wake phones that no request has handled. It expires the
-    /// messages for computers whose time ran out and deletes those the account no longer holds. The schedule is the
-    /// only caller, and it is given the tables' names and the queue's and nothing else.
+    /// messages for computers whose time ran out and deletes those the account no longer holds. It finds when the parts
+    /// of a message have arrived, and deletes them once the message has ended. The schedule is the only caller, and it
+    /// is given the names of the tables, the bucket and the queue and nothing else.
     /// </summary>
     private ServiceFunction InboxWorker(Settings settings, Storage storage, Notifications notifications)
     {
@@ -591,6 +597,7 @@ internal sealed class MainStack : Stack
             ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
             ["CHORD_NOTIFICATIONS_TABLE"] = storage.NotificationsTable.TableName,
             ["CHORD_MESSAGES_TABLE"] = storage.MessagesTable.TableName,
+            ["CHORD_BUCKET"] = storage.Bucket.BucketName,
             // What each run did is logged at info, in counts alone.
             ["RUST_LOG"] = "warn,chord_account_api=info",
         };
@@ -620,6 +627,10 @@ internal sealed class MainStack : Stack
             new[] { storage.MessagesTable.TableArn },
             AccountPartitions());
         inbox.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.MessagesTable.TableArn}/index/due" });
+        // Reads the size and checksum of a message's parts, and deletes them.
+        inbox.Allow(
+            new[] { "s3:GetObject", "s3:DeleteObject" },
+            new[] { storage.Bucket.ArnForObjects("m/*") });
         // Finds whether an account still holds a message, by its generation and the keys of the two devices alone.
         inbox.Allow(
             new[] { "dynamodb:BatchGetItem" },
@@ -658,6 +669,10 @@ internal sealed class MainStack : Stack
 
         return inbox;
     }
+
+    /// <summary>The objects accounts hold: assets, the parts of messages, and the segments of transcripts.</summary>
+    private static string[] AccountObjects(Storage storage) =>
+        new[] { "a/*", "m/*", "t/*" }.Select(keys => storage.Bucket.ArnForObjects(keys)).ToArray();
 
     /// <summary>The condition that a request names keys of the accounts' partitions and no others.</summary>
     private static Dictionary<string, object> AccountPartitions() => new()

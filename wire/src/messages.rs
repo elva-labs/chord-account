@@ -3,7 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::signing::Signed;
-use crate::{Bytes, HybridSignature, Id, Sha256};
+use crate::{Bytes, HybridSignature, Id, Sha256, Upload};
 
 /// How long after it was written a message can be collected, in seconds,
 /// whether or not the API holds it. One whose `written` is ahead of the
@@ -19,6 +19,20 @@ const _: () = assert!(MESSAGE_RECORD_SECONDS >= MESSAGE_SECONDS);
 /// The most bytes of a message's envelope.
 pub const MESSAGE_ENVELOPE_BYTES: usize = 64 * 1024;
 
+/// The most parts of a message.
+pub const MESSAGE_PARTS: usize = 24;
+
+/// The most bytes of one sealed part.
+pub const MESSAGE_PART_BYTES: u64 = 900 * 1024;
+
+/// The most bytes of an image in one part. Its padded length is 917,504
+/// bytes, the longest Padmé length whose envelope is within
+/// [`MESSAGE_PART_BYTES`].
+pub const MESSAGE_PART_CONTENT_BYTES: usize = 917_503;
+
+/// The most bytes of a message's envelope and its sealed parts together.
+pub const MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// The bytes of every refusal's envelope, no more and no fewer.
 pub const REFUSAL_ENVELOPE_BYTES: usize = 512;
 
@@ -32,15 +46,24 @@ pub const MESSAGE_PAGE_MESSAGES: usize = 200;
 /// The most ids a phone names in one `GET /v1/messages?ids=`.
 pub const MESSAGE_IDS: usize = 100;
 
-/// The [`MessageContent::version`] and [`RefusalContent::version`] this
-/// crate describes.
+/// The [`MessageContent::version`] of a message without images, and the
+/// [`RefusalContent::version`].
 pub const MESSAGE_CONTENT_VERSION: u32 = 1;
+
+/// The [`MessageContent::version`] of a message with images. A reader that
+/// knows only [`MESSAGE_CONTENT_VERSION`] refuses it, where it would
+/// otherwise give the words to the agent without them.
+pub const MESSAGE_IMAGES_VERSION: u32 = 2;
 
 /// What the service has of messages, in [`crate::Account`]. A service
 /// without a mailbox sends none, and a phone then deposits nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessagesCapability {
     pub state: MessagesState,
+    /// Whether the service takes messages with parts. A phone deposits none
+    /// with a service that does not say so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parts: bool,
 }
 
 /// Whether the service takes messages. A Chord reads a state it does not
@@ -63,6 +86,11 @@ pub enum MessagesState {
 /// message. The signature is the permission, so the request can be made
 /// ready when the message is written and sent at any time in its life. A
 /// phone without an answer sends the same bytes again.
+///
+/// The answer to a message with parts is [`MessageState::Arriving`] with an
+/// address for each part the service does not have, in [`Message::uploads`].
+/// The same bytes sent again are answered with new addresses for what is
+/// still missing, and with [`MessageState::Waiting`] once nothing is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DepositMessage {
     pub account_id: Id,
@@ -76,9 +104,14 @@ pub struct DepositMessage {
     /// A padded [`MessageContent`] as an envelope under the epoch key, at
     /// most [`MESSAGE_ENVELOPE_BYTES`].
     pub sealed: Bytes,
-    /// The SHA-256 of each sealed part that belongs to the message.
+    /// The SHA-256 of each sealed part that belongs to the message, at most
+    /// [`MESSAGE_PARTS`]. The first is part 1.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<Sha256>,
+    /// The bytes of each sealed part, in the order of `parts` and as many,
+    /// each at most [`MESSAGE_PART_BYTES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub part_sizes: Vec<u64>,
     /// By both halves of the phone's signing key, over
     /// [`DepositMessage::signing_bytes`].
     pub signature: HybridSignature,
@@ -95,10 +128,15 @@ impl DepositMessage {
             self.written,
             envelope,
             &self.parts,
+            &self.part_sizes,
         )
     }
 }
 
+/// The bytes a phone signs of a message. A reader that knows only the first
+/// form, of a message without the sizes of its parts, finds the signature of
+/// the second to be of something else.
+#[allow(clippy::too_many_arguments)]
 fn sent_bytes(
     account_id: &Id,
     id: &Id,
@@ -107,22 +145,29 @@ fn sent_bytes(
     written: u64,
     envelope: &Sha256,
     parts: &[Sha256],
+    part_sizes: &[u64],
 ) -> Vec<u8> {
     let count = u32::try_from(parts.len()).expect("a message has under 4 billion parts");
-    parts
+    let label: &[u8] = if part_sizes.is_empty() {
+        b"chord message sent v1"
+    } else {
+        b"chord message sent v2"
+    };
+    let signed = Signed::default()
+        .lp(label)
+        .lp(account_id.as_bytes())
+        .lp(id.as_bytes())
+        .lp(from.as_bytes())
+        .lp(to.as_bytes())
+        .u64(written)
+        .raw(envelope.as_bytes())
+        .u32(count);
+    let signed = parts
         .iter()
-        .fold(
-            Signed::default()
-                .lp(b"chord message sent v1")
-                .lp(account_id.as_bytes())
-                .lp(id.as_bytes())
-                .lp(from.as_bytes())
-                .lp(to.as_bytes())
-                .u64(written)
-                .raw(envelope.as_bytes())
-                .u32(count),
-            |signed, part| signed.raw(part.as_bytes()),
-        )
+        .fold(signed, |signed, part| signed.raw(part.as_bytes()));
+    part_sizes
+        .iter()
+        .fold(signed, |signed, size| signed.u64(*size))
         .finish()
 }
 
@@ -161,11 +206,19 @@ impl TakeBackMessage {
 ///
 /// A message that reached the computer directly can be claimed before its
 /// deposit, and the deposit then finds it taken.
+///
+/// A claim takes a message with parts only when it says that the computer
+/// has them. The parts are deleted with the claim, so a computer reads them
+/// all and writes them to its own disk first. Without `parts_read` the
+/// message stays as it is, which the answer's state says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimMessage {
     pub from: Id,
     /// The message's own `written`.
     pub written: u64,
+    /// Whether the computer has every part of the message on its own disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parts_read: bool,
 }
 
 /// `POST /v1/messages/<id>/refuse`, made by the computer the message is for
@@ -199,8 +252,16 @@ pub struct Message {
     pub sealed: Option<Bytes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<HybridSignature>,
+    /// The SHA-256 and the bytes of each part, as the phone signed them, there
+    /// with the envelope.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<Sha256>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub part_sizes: Vec<u64>,
+    /// Where the phone puts the parts the API does not have, in the answer to
+    /// the deposit of an arriving message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uploads: Vec<PartUpload>,
     /// The [`RefuseMessage::reason`] of a refused message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<Bytes>,
@@ -218,8 +279,18 @@ impl Message {
             self.written,
             envelope,
             &self.parts,
+            &self.part_sizes,
         )
     }
+}
+
+/// The address one part of a message is put to. Whoever has it can put those
+/// very bytes and nothing else, without a token or a key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartUpload {
+    /// The part's number, from 1.
+    pub part: u32,
+    pub upload: Upload,
 }
 
 /// Where a message stands. It starts as arriving or waiting, and each of
@@ -248,6 +319,9 @@ pub enum MessageState {
 /// their ids as text, and the next with `?after=<message id>`. A phone names
 /// its messages with `?ids=<id>,<id>`, at most [`MESSAGE_IDS`], and gets
 /// those the API holds.
+///
+/// `GET /v1/messages/<id>/parts/<n>` answers the computer that a waiting
+/// message is for with a [`crate::Download`] of its part `n`, from 1.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessagePage {
     #[serde(default)]
@@ -270,12 +344,14 @@ pub struct MessageContentVersion {
 ///
 /// Reading fails where `kind`, `text` and `answer` do not belong together:
 /// an answer without its body or with words in `text`, and anything else
-/// with an answer's body.
+/// with an answer's body. It fails too for images in anything but a message
+/// of [`MESSAGE_IMAGES_VERSION`] or later, and for an image without a part.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ReadMessage")]
 pub struct MessageContent {
-    /// [`MESSAGE_CONTENT_VERSION`]. It goes up only when a reader of the
-    /// version before would misread the content.
+    /// [`MESSAGE_CONTENT_VERSION`], or [`MESSAGE_IMAGES_VERSION`] with
+    /// images. It goes up only when a reader of the version before would
+    /// misread the content.
     pub version: u32,
     pub kind: MessageKind,
     /// The id of the session it is written to.
@@ -293,6 +369,11 @@ pub struct MessageContent {
     /// no other kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<MessageAnswer>,
+    /// The images, in the order the person put them. The first has the
+    /// message's first parts, the next those that follow, and together they
+    /// have every part.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<MessageImage>,
 }
 
 /// A [`MessageContent`] as it is written, before its body is held to its
@@ -308,6 +389,8 @@ struct ReadMessage {
     after: Option<Id>,
     #[serde(default)]
     answer: Option<MessageAnswer>,
+    #[serde(default)]
+    images: Vec<MessageImage>,
 }
 
 impl TryFrom<ReadMessage> for MessageContent {
@@ -324,6 +407,14 @@ impl TryFrom<ReadMessage> for MessageContent {
             }
             _ => {}
         }
+        if !read.images.is_empty()
+            && (read.kind != MessageKind::Message || read.version < MESSAGE_IMAGES_VERSION)
+        {
+            return Err("images in a message that can have none");
+        }
+        if read.images.iter().any(|image| image.parts == 0) {
+            return Err("an image without a part");
+        }
         Ok(Self {
             version: read.version,
             kind: read.kind,
@@ -332,6 +423,7 @@ impl TryFrom<ReadMessage> for MessageContent {
             at: read.at,
             after: read.after,
             answer: read.answer,
+            images: read.images,
         })
     }
 }
@@ -343,6 +435,26 @@ impl fmt::Debug for MessageContent {
         f.debug_struct("MessageContent")
             .field("version", &self.version)
             .finish_non_exhaustive()
+    }
+}
+
+/// An image of a message. Its bytes are in its parts, cut at
+/// [`MESSAGE_PART_CONTENT_BYTES`] at the most, each padded and sealed as an
+/// envelope of its own.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageImage {
+    /// Its media type, such as `image/png`.
+    pub media_type: String,
+    /// Its bytes, which its parts hold together once opened and unpadded.
+    pub size: u64,
+    /// How many parts it has.
+    pub parts: u32,
+}
+
+/// Nothing of the image is printed, as of [`MessageContent`].
+impl fmt::Debug for MessageImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageImage").finish_non_exhaustive()
     }
 }
 

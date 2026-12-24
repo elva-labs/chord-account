@@ -1012,7 +1012,7 @@ async fn a_deleted_accounts_events() {
 
     // The sweep deletes both tables' items, some a visit, and the PURGE item
     // once nothing is left in either.
-    account.app.clock.advance(URL_DEAD);
+    account.app.clock.advance(URL_DEAD + PUT_SECONDS);
     let purge_pk = format!("PURGE#{}", account.id);
     let mut visits = 0;
     while account.item(&purge_pk, "PURGE").await.is_some() {

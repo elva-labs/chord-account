@@ -152,13 +152,13 @@ pub async fn register(ctx: &Context<'_>) -> Result<Response> {
 }
 
 /// Writes the label of any of the account's devices, or the Chord version of
-/// the caller's own and whether it collects messages. A label is a change
+/// the caller's own and whether it collects messages and their parts. A label is a change
 /// other devices show, so it moves the devices version and the feed. Whether
 /// a computer collects messages decides what a phone leaves for it, so a
 /// change of it moves the feed. A Chord version alone changes nothing they
 /// act on and moves neither.
 pub async fn update(ctx: &Context<'_>, device: Id) -> Result<Response> {
-    let mut update: UpdateDevice = ctx.request.json()?;
+    let update: UpdateDevice = ctx.request.json()?;
     let own = device == ctx.caller.device_id();
     if let Some(version) = &update.chord_version {
         check_size("The Chord version", version.len(), VERSION_BYTES)?;
@@ -166,33 +166,68 @@ pub async fn update(ctx: &Context<'_>, device: Id) -> Result<Response> {
     if let Some(label) = &update.label {
         check_size("The label", label.0.len(), LABEL_BYTES)?;
     }
-    let more_than_label = update.chord_version.is_some() || update.collects_messages.is_some();
+    let more_than_label = update.chord_version.is_some()
+        || update.collects_messages.is_some()
+        || update.collects_parts.is_some();
     if !own && (more_than_label || update.label.is_none()) {
         return Err(ApiError::bad_request(
             "The label is all that can be changed of another device.",
         ));
     }
-    let mut collecting_changes = false;
-    if more_than_label {
+    let marks = more_than_label.then(|| Marks::said_by(&update));
+    let mut updated = None;
+    if update.label.is_none()
+        && let (Some(version), Some(marks)) = (&update.chord_version, marks)
+    {
         let caller = ctx.caller.device()?;
-        // A Chord that reports its version and nothing of messages does not
-        // collect them, and a phone never does.
-        let collects = update.collects_messages == Some(true) && !store::is_phone(caller.platform);
-        collecting_changes = collects != caller.collects_messages;
-        update.collects_messages = collecting_changes.then_some(collects);
+        let marks = marks.of(caller);
+        if marks == Marks::held_by(caller) {
+            updated = report_version(ctx, version, marks).await?;
+        }
     }
-    let updated = if update.label.is_some() || collecting_changes {
-        write_shown(ctx, &device, &update).await?
-    } else if update.chord_version.is_some() {
-        report_version(ctx, &update).await?
-    } else {
-        ctx.caller.device()?.clone()
+    let updated = match updated {
+        Some(updated) => updated,
+        None => write_shown(ctx, &device, &update, marks).await?,
     };
     Response::ok(&updated.to_wire(ctx.account(), own))
 }
 
-/// The update expression that writes the fields `update` carries.
-fn set_fields(update: &UpdateDevice) -> (String, Expr) {
+/// What a computer collects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Marks {
+    messages: bool,
+    parts: bool,
+}
+
+impl Marks {
+    /// What a device says of itself. A Chord that reports its version and
+    /// nothing of messages does not collect them, and one that does not
+    /// collect messages collects no parts.
+    fn said_by(update: &UpdateDevice) -> Self {
+        let messages = update.collects_messages == Some(true);
+        let parts = messages && update.collects_parts == Some(true);
+        Self { messages, parts }
+    }
+
+    fn held_by(device: &StoredDevice) -> Self {
+        Self {
+            messages: device.collects_messages,
+            parts: device.collects_parts,
+        }
+    }
+
+    /// The marks as `device` may have them: a phone never has any.
+    fn of(self, device: &StoredDevice) -> Self {
+        let computer = !store::is_phone(device.platform);
+        Self {
+            messages: self.messages && computer,
+            parts: self.parts && computer,
+        }
+    }
+}
+
+/// The update expression that writes the fields given.
+fn set_fields(update: &UpdateDevice, marks: Option<Marks>) -> (String, Expr) {
     let mut expr = Expr::default();
     let mut sets = Vec::new();
     if let Some(version) = &update.chord_version {
@@ -205,10 +240,12 @@ fn set_fields(update: &UpdateDevice) -> (String, Expr) {
         let value = expr.value(store::b(label.0.clone()));
         sets.push(format!("{name} = {value}"));
     }
-    if let Some(collects) = update.collects_messages {
-        let name = expr.name("collects_messages");
-        let value = expr.value(AttributeValue::Bool(collects));
-        sets.push(format!("{name} = {value}"));
+    if let Some(Marks { messages, parts }) = marks {
+        for (name, mark) in [("collects_messages", messages), ("collects_parts", parts)] {
+            let name = expr.name(name);
+            let value = expr.value(AttributeValue::Bool(mark));
+            sets.push(format!("{name} = {value}"));
+        }
     }
     (format!("SET {}", sets.join(", ")), expr)
 }
@@ -227,12 +264,15 @@ fn count_label<T>(ctx: &Context<'_>, write: &mut Write<T>) -> Result<()> {
 
 /// Writes an update that the other devices show or act on, within the hourly
 /// limit unless all it does is clear the mark of a computer that collects
-/// messages. The device is looked up in the caller's account, so one of another
-/// account is not found.
+/// messages or their parts. What changes is told from the device as each
+/// attempt reads it, since a write between the two moves the feed when it
+/// changes a mark. The device is looked up in the caller's account, so one of
+/// another account is not found.
 async fn write_shown(
     ctx: &Context<'_>,
     device: &Id,
     update: &UpdateDevice,
+    marks: Option<Marks>,
 ) -> Result<StoredDevice> {
     let account = ctx.account();
     let caller = ctx.caller.device_id();
@@ -247,18 +287,27 @@ async fn write_shown(
         let key = store::key(store::pk(&account), store::device_sk(device));
         let item = store::get(ctx.app, key.clone()).await?.ok_or_else(gone)?;
         let mut updated = StoredDevice::from_item(&item)?;
-        let counts = update.label.is_some() || update.collects_messages == Some(true);
-        // Requests that clear the mark at once each find it set as they come
-        // in, and only the one that clears it has something to show.
-        let shown = counts || updated.collects_messages;
+        let held = Marks::held_by(&updated);
+        let marks = marks
+            .map(|marks| marks.of(&updated))
+            .filter(|marks| *marks != held);
+        let begins = marks.is_some_and(|marks| {
+            (marks.messages && !held.messages) || (marks.parts && !held.parts)
+        });
+        let counts = update.label.is_some() || begins;
+        let shown = counts || marks.is_some();
+        if !shown && update.chord_version.is_none() {
+            return Ok(Write::new(updated));
+        }
         if let Some(version) = &update.chord_version {
             updated.chord_version.clone_from(version);
         }
         if let Some(label) = &update.label {
             updated.label.clone_from(label);
         }
-        if let Some(collects) = update.collects_messages {
-            updated.collects_messages = collects;
+        if let Some(marks) = marks {
+            updated.collects_messages = marks.messages;
+            updated.collects_parts = marks.parts;
         }
         let mut write = Write::new(updated);
         if *device != caller {
@@ -269,7 +318,7 @@ async fn write_shown(
         if counts {
             count_label(ctx, &mut write)?;
         }
-        let (expression, expr) = set_fields(update);
+        let (expression, expr) = set_fields(update, marks);
         write.guard(
             feed::update_existing(ctx.app, key, expression, expr)?,
             gone(),
@@ -290,10 +339,29 @@ async fn write_shown(
     Ok(committed.value)
 }
 
-/// Writes the Chord version the caller's device runs.
-async fn report_version(ctx: &Context<'_>, update: &UpdateDevice) -> Result<StoredDevice> {
-    let (expression, mut expr) = set_fields(update);
-    let pk = expr.name("pk");
+/// Writes the Chord version the caller's device runs, while the device has
+/// the `marks` said with it. `None` when it is gone or has others by now.
+async fn report_version(
+    ctx: &Context<'_>,
+    version: &str,
+    marks: Marks,
+) -> Result<Option<StoredDevice>> {
+    let mut expr = Expr::default();
+    let name = expr.name("chord_version");
+    let expression = format!("SET {name} = {}", expr.value(store::s(version)));
+    let mut conditions = vec![format!("attribute_exists({})", expr.name("pk"))];
+    let yes = expr.value(AttributeValue::Bool(true));
+    for (name, mark) in [
+        ("collects_messages", marks.messages),
+        ("collects_parts", marks.parts),
+    ] {
+        let name = expr.name(name);
+        conditions.push(if mark {
+            format!("{name} = {yes}")
+        } else {
+            format!("(attribute_not_exists({name}) OR {name} <> {yes})")
+        });
+    }
     let result = ctx
         .app
         .db
@@ -304,7 +372,7 @@ async fn report_version(ctx: &Context<'_>, update: &UpdateDevice) -> Result<Stor
             store::device_sk(&ctx.caller.device_id()),
         )))
         .update_expression(expression)
-        .condition_expression(format!("attribute_exists({pk})"))
+        .condition_expression(conditions.join(" AND "))
         .set_expression_attribute_names(expr.names())
         .set_expression_attribute_values(expr.values())
         .return_values(ReturnValue::AllNew)
@@ -315,7 +383,7 @@ async fn report_version(ctx: &Context<'_>, update: &UpdateDevice) -> Result<Stor
             let item = output
                 .attributes
                 .ok_or_else(|| ApiError::internal("the update returned no device"))?;
-            StoredDevice::from_item(&item)
+            StoredDevice::from_item(&item).map(Some)
         }
         Err(error)
             if matches!(
@@ -323,7 +391,7 @@ async fn report_version(ctx: &Context<'_>, update: &UpdateDevice) -> Result<Stor
                 Some(UpdateItemError::ConditionalCheckFailedException(_))
             ) =>
         {
-            Err(feed::device_removed())
+            Ok(None)
         }
         Err(error) => Err(error.into()),
     }

@@ -44,7 +44,7 @@ pub async fn get(ctx: &Context<'_>, id: Id) -> Result<Response> {
     Response::ok(
         &ctx.app
             .storage
-            .presign_get(&asset.object, ctx.now())
+            .presign_get(&asset.object, ctx.now(), storage::URL_SECONDS)
             .await?,
     )
 }

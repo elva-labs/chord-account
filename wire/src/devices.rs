@@ -56,6 +56,9 @@ pub struct RegisterDevice {
     /// Whether the computer collects the messages phones leave for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collects_messages: bool,
+    /// Whether it also collects those with parts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collects_parts: bool,
 }
 
 /// `PATCH /v1/devices/me` and `PATCH /v1/devices/<id>`. Absent fields stay
@@ -73,6 +76,10 @@ pub struct UpdateDevice {
     /// nothing of messages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collects_messages: Option<bool>,
+    /// Whether it also collects those with parts. Absent beside a
+    /// `chord_version` or a `collects_messages`, it does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collects_parts: Option<bool>,
 }
 
 /// A registered device.
@@ -95,6 +102,10 @@ pub struct Device {
     /// phone leaves none for a device without this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collects_messages: bool,
+    /// Whether it also collects those with parts. A phone leaves none with
+    /// parts for a device without this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collects_parts: bool,
 }
 
 /// `GET /v1/devices`.

@@ -99,6 +99,7 @@ pub async fn answer(ctx: &Context<'_>, id: Id) -> Result<Response> {
     let mut request: AnswerPhonePairing = ctx.request.json()?;
     // A phone collects no messages, whatever is said of it.
     request.device.collects_messages = false;
+    request.device.collects_parts = false;
     let device = &request.device;
     check_size(
         "The sealed answer",

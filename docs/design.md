@@ -120,6 +120,7 @@ Content keys are derived from the epoch key with HKDF-SHA256, salt the account i
 | an asset | `chord asset v1` |
 | a notification | `chord notification v1` |
 | a message | `chord message v1` |
+| a part of a message | `chord message part v1` |
 | the reason a message was refused | `chord message refused v1` |
 
 The associated data binds the envelope to where it is stored, so the server cannot move one into another place. It is the envelope's version byte, `0x01`, followed by:
@@ -133,11 +134,12 @@ The associated data binds the envelope to where it is stored, so the server cann
 | asset | `lp("chord asset v1") || lp(account id) || lp(asset id) || epoch (u32)` |
 | notification | `lp("chord notification v1") || lp(account id) || lp(event id) || lp(host's device id) || epoch (u32)` |
 | message | `lp("chord message v1") || lp(account id) || lp(message id) || lp(phone's device id) || lp(computer's device id) || epoch (u32)` |
+| part of a message | `lp("chord message part v1") || lp(account id) || lp(message id) || lp(phone's device id) || lp(computer's device id) || number of the part (u32) || epoch (u32)` |
 | reason of a refusal | `lp("chord message refused v1") || lp(account id) || lp(message id) || lp(computer's device id) || epoch (u32)` |
 
 A record's version is the one the server will give it. The server sets a written record's version to the version it replaces plus one, and the writer names the version it replaces, so the writer knows the new version before it encrypts.
 
-Record, tombstone and message plaintexts are UTF-8 JSON padded before encryption, so that sizes say less: a byte `0x80` is appended and then zero bytes up to the Padmé length of the result (Nikitin et al., 2019). Write `bits(n)` for the number of binary digits of a whole number `n`, with `bits(0)` being 0. For a length `L` of 2 or more, with `E = bits(L) - 1` and `S = bits(E)`, the Padmé length is `L` rounded up to a multiple of 2 to the power of `E - S`. A length below 2 is its own Padmé length, as is every length up to 8; 9 becomes 10 and 1,000 becomes 1,024. Reading strips trailing zeros and the `0x80`. Records are not compressed.
+Record, tombstone and message plaintexts are UTF-8 JSON padded before encryption, so that sizes say less: a byte `0x80` is appended and then zero bytes up to the Padmé length of the result (Nikitin et al., 2019). Write `bits(n)` for the number of binary digits of a whole number `n`, with `bits(0)` being 0. For a length `L` of 2 or more, with `E = bits(L) - 1` and `S = bits(E)`, the Padmé length is `L` rounded up to a multiple of 2 to the power of `E - S`. A length below 2 is its own Padmé length, as is every length up to 8; 9 becomes 10 and 1,000 becomes 1,024. Reading strips trailing zeros and the `0x80`. Records are not compressed. A part of a message holds bytes of an image and no JSON, and is padded in the same way.
 
 A device label is padded to a fixed size instead: the name in UTF-8, cut at a character boundary to at most 63 bytes, a byte `0x80`, and zero bytes up to 64. A notification and the reason of a refusal are padded to fixed sizes in the same way, as [The sealed event](#the-sealed-event) and [Requests about a message](#requests-about-a-message) describe. Transcript segments are compressed with zstd at level 3 before encryption and are not padded. Assets are not padded.
 
@@ -1448,7 +1450,7 @@ Google can also know whose phone it is. The address is made through Google's own
 
 The inbox worker is a function made from the API's program, as the sweep is, which runs every minute. It reads the `due` index of the notifications table, and then that of the messages table, for what is due. For an `OUTBOX` item it queues the messages as the API would have and deletes the item, or deletes it alone when the event is no longer `waiting` or is more than 15 minutes old. To find the phones it reads the keys of the account's `DEVICE` items that hold a registration, and nothing else of them. It deletes an event past its expiry, and a count whose day has ended, on the condition that the item is still due.
 
-A message that waits is due once a day and when its time runs out. The worker deletes one the account no longer holds, because of a reset or because its phone or computer was removed. It moves one whose time ran out to `expired` and deletes its envelope. In both cases it gives the message's room back, in the same transaction. An ended message it deletes when it is due, and the count of an account's messages once its day has ended and no message waits.
+A message that waits is due once a day and when its time runs out. The worker deletes one the account no longer holds, because of a reset or because its phone or computer was removed. It moves one whose time ran out to `expired` and deletes its envelope. In both cases it gives the message's room back, in the same transaction. It also lets a message wait whose parts have all arrived, and deletes the parts of one that ended, as [The parts of a message](#the-parts-of-a-message) describes. Of a message the account no longer holds it deletes the parts first, and keeps the item until no upload of them can still end. An ended message it deletes when it is due, and the count of an account's messages once its day has ended and no message waits.
 
 A run handles at most 2,000 items, starts none after 45 seconds and leaves the rest due. An alarm is raised when two of three runs in a row find something that has been due for more than 15 minutes, cannot read the index, or fail to queue an item's messages; another when the worker fails or times out in two minutes of three; and another when it has not run for five minutes. The worker's role reaches the accounts' partitions of the notifications table and the messages table and their indexes, may put messages on the queue, and of the account table may read only the keys of the accounts' items, whether they hold `push`, and the account's `generation`.
 
@@ -1475,7 +1477,7 @@ The service is deployed with notifications before a Chord that uses them is rele
 
 A phone can leave a message for one of the account's computers while that computer is asleep, off or out of reach. The phone seals the message, signs it and deposits it with the API. The computer collects it when it is back. Until the computer has taken it, the phone can take it back.
 
-A computer says that it collects messages with `collects_messages`, when it registers and beside the Chord version it reports. A version reported without it says that the computer does not, so a computer that goes back to a Chord without messages loses the mark, and a phone never has it. The device list shows the mark, and a phone leaves messages only for a computer that has it. The API does not check it at a deposit, since a message for a computer that has just lost it waits as any other does.
+A computer says that it collects messages with `collects_messages`, when it registers and beside the Chord version it reports. A version reported without it says that the computer does not, so a computer that goes back to a Chord without messages loses the mark, and a phone never has it. In the same way it says with `collects_parts` that it also collects messages with images, which a computer that collects no messages cannot say. The device list shows both marks, and a phone leaves messages only for a computer that has the first, and messages with images only for one that has both. The API does not check it at a deposit, since a message for a computer that has just lost it waits as any other does.
 
 The service stores and counts messages. It cannot read one, make one that a computer accepts, or put one under another id or computer.
 
@@ -1485,13 +1487,14 @@ A message is one envelope under the newest epoch key the phone holds, with the c
 
 | Field | Holds |
 |---|---|
-| `version` | 1 |
+| `version` | 1, or 2 for a message with images |
 | `kind` | `message`, words for the session's agent, or `answer`, an answer to one of its questions or requests. A computer refuses a kind it does not know |
 | `session` | the id of the session it is written to |
 | `text` | the words, empty in an answer |
 | `at` | the phone's local time when it was written, in RFC 3339 with its offset |
 | `after` | the id of the message before it from the same phone to the same session, absent for the first |
 | `answer` | what is answered and how, in an answer and in no other kind |
+| `images` | the images that go with the words, in the order the person put them, left out when there are none. Each has its `media_type`, its `size` in bytes and its number of `parts` |
 
 `answer` names the request and holds what the person gave it:
 
@@ -1509,13 +1512,21 @@ An answer holds either `choice` or `answers`. A content with both or neither, wi
 
 The computer uses an answer only while the very request it names is open, by all of `request`, `run`, `instance` and `asked`. It refuses any other with `request_over`.
 
+The bytes of an image are not in the envelope. They are cut into pieces of at most 917,503 bytes, and each piece is padded and sealed as an envelope of its own: a part. A piece of that size makes a part of 917,549 bytes. The parts of a message are numbered from 1 through all its images, so the first image has the first parts and the next those that follow. A part's number is in its associated data, so the service cannot swap two of them. A message has at most 24 parts of at most 900 KiB each, and is at most 16 MiB with its envelope.
+
+A reader that knows only version 1 would give the agent the words and drop the images, so a message with images has version 2, which it refuses as unreadable. Images in a message of version 1 or of another kind, and an image without a part, make a message unreadable. So do images whose numbers of parts do not add up to the parts the phone signed, or whose pieces do not add up to their `size`.
+
 Every device of the account holds the epoch keys, so the envelope alone does not say who wrote it. The phone therefore signs the message with both halves of its DSK, over:
 
 ```
 lp("chord message sent v1") || lp(account id) || lp(message id) || lp(phone's device id) || lp(computer's device id) || written (u64) || SHA-256(envelope) || number of parts (u32) || SHA-256 of each part
 ```
 
-`written` is when the message was written, by the phone's clock. A part is sealed content that belongs to a message and is stored beside it. The API takes no message with parts, so their number is 0.
+`written` is when the message was written, by the phone's clock. The hashes are of the sealed parts, in the order of their numbers. Of a message without parts, their number is 0. A phone that signs a message with parts signs their sizes too, under a label of its own:
+
+```
+lp("chord message sent v2") || the same fields || size of each part (u64)
+```
 
 The API checks the signature against the DSK it holds for the phone. The computer checks it again, against the phone's certificate and the removals it knows, before it opens the envelope. A message whose signature does not verify is given to no one.
 
@@ -1523,7 +1534,7 @@ The API checks the signature against the DSK it holds for the phone. The compute
 
 | State | Means |
 |---|---|
-| `arriving` | the API has the message and not all of its parts. No message is in this state while the API takes none with parts |
+| `arriving` | the API has the message, and has not seen that all of its parts are there. The computer is not told of it |
 | `waiting` | the API has the message, and the computer has not collected it |
 | `taken` | the computer has it |
 | `taken_back` | the phone took it back before the computer had it |
@@ -1532,7 +1543,29 @@ The API checks the signature against the DSK it holds for the phone. The compute
 
 A message begins as `waiting`, or as `arriving` when it has parts, and each of the last four is an end it never leaves. The write that ends a message is conditioned on the state the message was read in, so of a claim, a take-back, a refusal and an expiry that meet, exactly one wins. Each of the others reads the message again and is answered with it as it is then.
 
-The envelope and the signature are deleted in the write that ends the message.
+Whoever reads a message from `expires` on is told that it expired. A write begun just before could still commit after that, so in the last 75 seconds a message is given no other end and does not begin to wait. A claim, a take-back, a refusal or a deposit that comes then ends the message as `expired` and is answered so, also for an id the API does not hold. The 75 seconds are more than a request may take, which is 29, and more than a run of the inbox worker may, which is 60.
+
+The envelope and the signature are deleted in the write that ends the message, and its parts [after it](#the-parts-of-a-message).
+
+### The parts of a message
+
+The phone puts each part straight to S3 by a presigned URL, as Chord does a [transcript segment](#transcripts), so no part passes through the API. The deposit carries the SHA-256 and the size of every part. The API records the message as `arriving` and answers with a URL and its headers for each part. The URL signs the length and the SHA-256, so it can put those very bytes and nothing else.
+
+A URL lives 15 minutes and needs no token, so a phone can hand it to its operating system to upload while the app is not running. The phone gets new URLs by sending the same deposit again, which it can do at any time in the message's 3 days and without a token. The API then reads the size and the checksum of the object of each part it has not found before, and answers with URLs for the parts that are missing alone, so an upload goes on part by part. It keeps which parts it found. A deposit sent again for a message that arrives counts towards [a limit](#limits) of its own. When none is missing the same write makes the message `waiting`, and the API hints to the computer.
+
+The phone's app may not run again after the last part is put. The inbox worker therefore looks for the parts of an arriving message that were not found before, and makes the message `waiting` when all are there. It looks a minute after the deposit, after new URLs were given and after a part was found, and from then on waits as long as nothing new has arrived, up to a day. It sends no hint, and the computer learns of the message from the `mail` of its next read of the feed.
+
+A message that is still `arriving` when its 3 days have passed becomes `expired`, as any other does.
+
+The computer the message is for reads each part by a presigned URL of its own, which `GET /v1/messages/<id>/parts/<n>` gives while the message is `waiting`. It checks each part against the SHA-256 and the size in the signature before it opens it. Such a URL lives 2 minutes, in which a download has to begin; S3 lets one that has begun finish.
+
+A URL given before the message was taken back, its phone was removed or its time ran out goes on working for what is left of its 2 minutes, unless the part is deleted before. For that long the computer that asked for it can still read the sealed part. Its claim no longer takes the message, so it gives it to no one.
+
+A claim ends the message, and its parts go with that. A computer therefore reads all of them and writes them to its own disk before it claims, and says so with `parts_read` in the claim. A claim without it changes nothing and is answered with the message as it stands. A computer that stops at any point before its claim finds the message waiting with its parts, and one that stops after it has them on its disk.
+
+The parts of a message that has ended in any way are deleted by the inbox worker at its next run. A URL to put one may still work then, and S3 checks a URL when a PUT begins, so one that began in time can end later. The worker therefore deletes the parts again an hour after the last URL is dead, 76 minutes after it was given, and the message names them until that is done. In an hour the largest part arrives at 256 bytes a second. The time is written before a URL is given, and a URL is signed as of the time it is reckoned from. The parts of a message the account no longer holds are deleted in the same way, from the worker's next visit to it, which is within a day.
+
+A message that never ends its upload has the parts that did arrive in S3 until it expires, so for up to 3 days. [The sweep](#the-sweep) deletes any part no message names. Behind both is a lifecycle rule for parts older than 7 days, which S3 applies about once a day and not at an exact hour. The API itself cannot delete an object.
 
 ### Requests about a message
 
@@ -1542,14 +1575,15 @@ The envelope and the signature are deleted in the write that ends the message.
 | `POST /v1/messages/<id>/take-back` | the phone that wrote it, by its signature | takes it back |
 | `GET /v1/messages?after=<message id>` | a computer | lists what it has to collect |
 | `GET /v1/messages?ids=<id>,<id>` | a phone | says how the messages it names stand |
+| `GET /v1/messages/<id>/parts/<n>` | the computer the message is for | a URL to read part `n` of a waiting message, from 1 |
 | `POST /v1/messages/<id>/claim` | the computer the message is for | takes it |
 | `POST /v1/messages/<id>/refuse` | the computer the message is for | ends it, with a sealed reason |
 
-Every answer about one message is the message as it is now, without its envelope. A request about a message that has already ended is no error: its answer says how it ended.
+Every answer about one message is the message as it is now, without its envelope and the hashes and sizes of its parts. A request about a message that has already ended is no error: its answer says how it ended.
 
-**Depositing.** The request takes no token, since an access token lives 15 minutes and a message written without a network has to be able to leave hours later. The signature is the permission. The phone makes the whole request ready when the message is written, and sends the same bytes until it is answered. A deposit with the id and the signed bytes of a message the API holds creates nothing and is answered with that message. Other content, another phone, computer or `written` under an id in use is refused with `400 bad_request`. Someone who copies the request can only deposit the same message again.
+**Depositing.** The request takes no token, since an access token lives 15 minutes and a message written without a network has to be able to leave hours later. The signature is the permission. The phone makes the whole request ready when the message is written, and sends the same bytes until it is answered. A deposit with the id and the signed bytes of a message the API holds creates nothing and is answered with that message. Other content, another phone, computer or `written` under an id in use is refused with `400 bad_request`. Someone who copies the request can only deposit the same message again, or put the parts it names.
 
-The API checks that the envelope is of version `0x01` and within its size, and can check nothing else of it.
+The API checks that the envelope is of version `0x01` and within its size, and that there is a size for each part within [the limits](#what-a-message-holds). It can check nothing else of what they hold.
 
 **Taking back.** This takes no token either. The phone signs with both halves of its DSK, over:
 
@@ -1557,9 +1591,9 @@ The API checks that the envelope is of version `0x01` and within its size, and c
 lp("chord message taken back v1") || lp(account id) || lp(message id) || lp(phone's device id) || lp(computer's device id) || written (u64)
 ```
 
-A waiting message becomes `taken_back`. For an id the API does not hold it records the message as `taken_back`, so a deposit still on its way finds it ended. A message the computer has taken stays `taken`. The API then marks it as asked back, shows it so in the computer's listing, and hints to the computer.
+A message that arrives or waits becomes `taken_back`. For an id the API does not hold it records the message as `taken_back`, so a deposit still on its way finds it ended. A message the computer has taken stays `taken`. The API then marks it as asked back, shows it so in the computer's listing, and hints to the computer.
 
-**Claiming.** A computer writes a message to its own disk, claims it, and gives it to the agent only when the answer is `taken`. The answer is the same when the computer claims it again, so a lost answer costs nothing. A message can also reach the computer directly over the relay, before its deposit has reached the API. The claim names the phone and `written`, and for an id the API does not hold it records the message as `taken`. The deposit that comes later is answered with the message as `taken`, and it can no longer be taken back. Claiming a message that was asked back after it was taken removes it from the listing.
+**Claiming.** A computer writes a message to its own disk, claims it, and gives it to the agent only when the answer is `taken`. The answer is the same when the computer claims it again, so a lost answer costs nothing. A message can also reach the computer directly over the relay, before its deposit has reached the API. The claim names the phone and `written`, and for an id the API does not hold it records the message as `taken`. The deposit that comes later is answered with the message as `taken`, and it can no longer be taken back. Claiming a message that was asked back after it was taken removes it from the listing. A message with parts is claimed [with `parts_read`](#the-parts-of-a-message), also when it reached the computer directly and still arrives at the API.
 
 **Refusing.** A computer refuses a waiting message it can give to no one, such as one for a session it no longer has. The reason is an envelope of exactly 512 bytes: the JSON of `version`, which is 1, `reason`, which is `session_gone`, `session_moved`, `request_over` or `unreadable`, and an optional `moved_to`, then a byte `0x80`, and zero bytes up to 467. Every refusal is therefore the same size, which does not tell the service the reason. A phone shows a reason it does not know as a message that was refused.
 
@@ -1567,35 +1601,38 @@ A waiting message becomes `taken_back`. For an id the API does not hold it recor
 
 `request_over` says that the request an [answer](#what-a-message-holds) names is no longer open, since it was answered elsewhere or is gone.
 
-**Listing.** A computer gets the messages to it that wait, each with its envelope and signature, and the ones it took that were asked back. They come in the order of their ids as text, at most 200 and 4 MiB a page. `next` is there when there may be more, and is passed back as `after`. A page can hold fewer messages or none and still carry `next`. A phone names at most 100 of its own messages, and one the API does not hold is left out of the answer.
+**Listing.** A computer gets the messages to it that wait, each with its envelope, its signature and the hashes and sizes of its parts, and the ones it took that were asked back. A message with parts is left out for a computer without `collects_parts`, and waits until that computer has it or its time runs out. They come in the order of their ids as text, at most 200 and 4 MiB a page. `next` is there when there may be more, and is passed back as `after`. A page can hold fewer messages or none and still carry `next`. A phone names at most 100 of its own messages, and one the API does not hold is left out of the answer.
 
 **The answers**, beside those any request can get:
 
 | Request | Case | Answer |
 |---|---|---|
-| deposit | taken, or sent again | 201 with the message as it is now |
+| deposit | taken, or sent again | 201 with the message as it is now, and while it arrives with URLs for the missing parts |
 | deposit, take-back, claim | written 3 days ago or longer, and not held | 201 for a deposit and 200 for the others, with the message as `expired`. Nothing is stored |
 | deposit, take-back, claim | written more than a day ahead of the API's time, and not held | `400 clock_skew` |
 | deposit, take-back, claim | the id is in use with another phone, computer or `written`, or was used before a reset | `400 bad_request` |
-| deposit | the id is held with other content; the message has parts; the envelope is of another version | `400 bad_request` |
-| deposit | the envelope is over 64 KiB, or the request over 96 KiB | `413 too_large` |
+| deposit | the id is held with other content; the envelope is of another version; the parts and their sizes differ in number; a part is under 45 bytes, the least an envelope has | `400 bad_request` |
+| deposit | the envelope is over 64 KiB, or the request over 96 KiB; there are over 24 parts, one is over 900 KiB, or the message is over 16 MiB with them | `413 too_large` |
+| part | the message is for another computer, does not wait or has no such part, or its phone is no longer one of the account's | `404 not_found` |
 | deposit, take-back, claim | a new message past a [limit](#limits) | `429 rate_limited` |
+| deposit | sent again for a message that arrives, past [its limit](#limits) | `429 rate_limited` |
 | deposit, take-back | the signature does not verify | `401 unauthorized` |
 | deposit, take-back | the phone is not one of the account's, was removed, or the account is gone | `401 device_revoked` |
 | deposit, take-back | the computer is not one of the account's | `404 recipient_gone` |
 | claim, refuse | the phone is no longer one of the account's | `404 not_found` |
 | refuse | the message is for another computer, or is not held | `404 not_found` |
-| claim, refuse | made by a phone | `403 client_not_allowed` |
+| claim, refuse, part | made by a phone | `403 client_not_allowed` |
 
 ### Telling the computer
 
-After a deposit, and after a message was asked back, the API publishes a `mail` frame to the computer's own topic on the relay, `chord/v1/<account>/<computer>/server`, when the relay is on for the account and the account is not blocked from it. The frame is the header alone and names no message. It is a hint: it is not signed, the phone's answer waits at most a second for it, and one that fails is logged by its kind and its code, without an id, and not sent again. The computer does nothing on it but list its messages. It lists them also each time it connects to the relay, and when a read of [the change feed](#the-change-feed) carries `mail`, so a lost hint delays a message and loses none.
+After a deposit that makes a message wait, and after a message was asked back, the API publishes a `mail` frame to the computer's own topic on the relay, `chord/v1/<account>/<computer>/server`, when the relay is on for the account and the account is not blocked from it. The frame is the header alone and names no message. It is a hint: it is not signed, the phone's answer waits at most a second for it, and one that fails is logged by its kind and its code, without an id, and not sent again. The computer does nothing on it but list its messages. It lists them also each time it connects to the relay, and when a read of [the change feed](#the-change-feed) carries `mail`, so a lost hint delays a message and loses none.
 
 ### How long a message is kept
 
 | What | Kept |
 |---|---|
 | an envelope and its signature | until the message ends, and at most 3 days from when the message was written |
+| its parts, also of a message whose upload was never finished | until the message ends, and so at most 3 days from when it was written, and then until the inbox worker's next run. One whose upload was still under way then goes when the worker deletes them again, [76 minutes](#the-parts-of-a-message) after the last URL to put one was given |
 | the rest of a message, also of one that was claimed or taken back before its deposit | until 30 days after it ended, or after it was written when that is later by the API's clock |
 | the count of an account's messages | until the UTC day it counts has ended and none waits |
 
@@ -1603,29 +1640,31 @@ A message can be collected for 3 days from when it was written, however late it 
 
 | When | What happens |
 |---|---|
-| a phone is removed, or signs out | its messages are absent to the computer at once, and are never delivered. The inbox worker deletes the waiting ones within a day |
+| a phone is removed, or signs out | its messages are absent to the computer at once, and are never delivered. The inbox worker deletes the waiting ones within a day, and [their parts](#the-parts-of-a-message) with them |
 | a computer is removed, or signs in again | the messages to it can't be collected, since its device id is gone. The phone is told `recipient_gone`, or finds the message absent |
 | a reset | every message is absent, since its generation is below the account's |
-| the account is deleted | every request is refused, and the sweep deletes the messages with the account's other items |
+| the account is deleted | every request is refused, and the sweep deletes the messages and their parts with the account's other items, from 16 minutes after the deletion. It looks once more when every upload begun before the deletion has ended, 76 minutes after it |
 | a new account key | nothing is sealed again. The keyring opens the messages that wait |
 
 Messages are not among the changes of the feed, which would keep their times for 90 days.
 
 ### What the service sees of a message
 
-**It stores** the random id, which phone wrote to which computer, when the message was written, deposited and ended and how it ended, whether it was asked back, a checksum of what the phone signed, the padded size of the envelope and, while it waits, the envelope and the signature. Of the envelope the version, the epoch and the nonce are in clear. For an account it stores how many messages it began in its latest minute and in that UTC day, and how many wait with their size.
+**It stores** the random id, which phone wrote to which computer, when the message was written, deposited and ended and how it ended, whether it was asked back, a checksum of what the phone signed, the padded size of the envelope with its parts and, until it ends, the envelope, the signature and the parts, with the number, the padded sizes and the checksums of those. Of the envelope and of each part the version, the epoch and the nonce are in clear. For an account it stores how many messages it began in its latest minute and in that UTC day, and how many wait with their size.
 
-**It does not get** the words, the session, the project, whether it was a message or an answer, or why a computer refused it. A refused message followed by one from the same phone to another computer can still suggest that the session moved, and a [notification](#notifications) that is resolved just after a message was taken can suggest that the message was an answer.
+From the parts it learns that a message has images and about how large they are together, and S3 sees the network address a part is put or read from. No log is kept of that.
+
+**It does not get** the words, the images, how many images there are or of what type, the session, the project, whether it was a message or an answer, or why a computer refused it. A refused message followed by one from the same phone to another computer can still suggest that the session moved, and a [notification](#notifications) that is resolved just after a message was taken can suggest that the message was an answer.
 
 Which phone wrote to which computer, and when, is something the service learns from nothing else it stores. A message can be there for 3 days from when it was written, and what is left of it for 30 more, so the link is kept for up to 33 days. From the time of a message and what the computer syncs just after it, the service can often tell which session the message was for, as [The privacy contract](#the-privacy-contract) says of an event.
 
 **Whoever runs the service** can withhold a message, delay it, delete it, or say that it was taken, taken back or expired when it was not. They can send the computer a message again, and the computer has to drop one whose id it has taken before. They cannot change a message, its `written` included, since the signature fails, and cannot make one, since that takes a phone's DSK.
 
-**Logged of messages:** that one was deposited, that one was refused by a limit, the inbox worker's counts, and errors of the service's own. **Never logged:** an account, device or message id, an envelope, a signature, or a request's path or body.
+**Logged of messages:** that one was deposited, that all parts of one arrived, how many parts of one S3 did not show, that one was refused by a limit, the inbox worker's counts, and errors of the service's own. **Never logged:** an account, device or message id, an envelope, a signature, or a request's path or body.
 
 ### Which accounts have messages
 
-`GET /v1/account` says whether the service takes messages, in `messages`. Its `state` is `on`, `paused` or `off`, an enum with an unknown value that Chord reads as `off`. `on` means that the mailbox is on for the account, `off` that it is not, and `paused` that a phone keeps its messages and tries again. The API answers `on` or `off`. A service without the messages table leaves the field out.
+`GET /v1/account` says whether the service takes messages, in `messages`. Its `state` is `on`, `paused` or `off`, an enum with an unknown value that Chord reads as `off`. `on` means that the mailbox is on for the account, `off` that it is not, and `paused` that a phone keeps its messages and tries again. The API answers `on` or `off`. `parts` beside it says that the service takes messages with parts, and a phone deposits none with a service that does not say so. A service without the messages table leaves the field out.
 
 While the state is `off`, a deposit is answered `404 not_found`, and so is a claim or a take-back of a message the API does not hold. What the API holds can still be listed, claimed, refused and taken back.
 
@@ -1689,7 +1728,7 @@ The API keeps a list of clients and what each is refused, with `403 client_not_a
 |---|---|
 | `chord-desktop` | `PUT` and `DELETE /v1/push/registration`, `GET /v1/notifications`, `GET /v1/notifications/<id>` |
 | `chord-remote` | `POST /v1/account/reset`, `DELETE /v1/account`, `PUT /v1/account/keys`, and what `chord-desktop` is refused |
-| `chord-phone` | `POST /v1/account/reset`, `DELETE /v1/account`, `PUT /v1/account/keys`, `POST /v1/account/keys/rotate`, `POST /v1/devices`, `POST /v1/phone-pairings`, `POST /v1/notifications`, `POST /v1/notifications/<id>/resolve`, `POST /v1/messages/<id>/claim`, `POST /v1/messages/<id>/refuse` |
+| `chord-phone` | `POST /v1/account/reset`, `DELETE /v1/account`, `PUT /v1/account/keys`, `POST /v1/account/keys/rotate`, `POST /v1/devices`, `POST /v1/phone-pairings`, `POST /v1/notifications`, `POST /v1/notifications/<id>/resolve`, `POST /v1/messages/<id>/claim`, `POST /v1/messages/<id>/refuse`, `GET /v1/messages/<id>/parts/<n>` |
 
 `POST /v1/phone-pairings` is also refused to `chord-remote`: only `chord-desktop` adds a phone. A phone that held the account key could otherwise play both sides of a pairing, adding a second device of its own without the Touch ID or password that Add asks for, which would outlive its own removal. A machine without a screen has no one to compare the digits at it. Every other call of the desktop's side is made by the device that opened the pairing, so these are refused it too. `POST /v1/devices` and `PUT /v1/account/keys` refuse the platforms `android` and `ios` with `400 bad_request` from any client, so a phone is a device only through a phone pairing, and only a phone gets device tickets.
 
@@ -1709,8 +1748,8 @@ For `chord-remote`, `PUT /v1/account/keys` is there because making the keys regi
 | Request | Body | Answer | Needs a device |
 |---|---|---|---|
 | `GET /v1/devices` | | `DeviceList`: the devices, the devices version, and the head of the removal log as `removals`, its `seq` and `hash` | yes |
-| `POST /v1/devices` | `RegisterDevice`: certificate, platform, Chord version, label, whether it collects messages | `Device`, 201 | no |
-| `PATCH /v1/devices/me` | `UpdateDevice`: label, Chord version, whether it collects messages | `Device` | yes |
+| `POST /v1/devices` | `RegisterDevice`: certificate, platform, Chord version, label, whether it collects messages and their parts | `Device`, 201 | no |
+| `PATCH /v1/devices/me` | `UpdateDevice`: label, Chord version, whether it collects messages and their parts | `Device` | yes |
 | `PATCH /v1/devices/<id>` | `UpdateDevice`, the label alone | `Device` | yes |
 | `DELETE /v1/devices/me` | `RemoveDevice`, optional: the removal statement | 204 | yes |
 | `DELETE /v1/devices/<id>` | `RemoveDevice`, optional | 204 | yes |
@@ -1800,11 +1839,12 @@ The calls are those of [A phone](#a-phone) and [A phone's tokens](#a-phones-toke
 
 | Request | Body | Answer | Caller |
 |---|---|---|---|
-| `POST /v1/messages` | `DepositMessage`: account, id, phone, computer, written, envelope, signature | `Message` without its envelope, 201 | no token |
+| `POST /v1/messages` | `DepositMessage`: account, id, phone, computer, written, envelope, the hash and size of each part, signature | `Message` without its envelope, and while it arrives a URL for each missing part, 201 | no token |
 | `POST /v1/messages/<id>/take-back` | `TakeBackMessage`: account, phone, computer, written, signature | `Message` | no token |
-| `GET /v1/messages?after=<message id>` | | `MessagePage`: the messages to collect, with their envelopes and signatures, and the `after` of the next page | a computer |
+| `GET /v1/messages?after=<message id>` | | `MessagePage`: the messages to collect, with their envelopes, signatures and the hashes and sizes of their parts, and the `after` of the next page | a computer |
 | `GET /v1/messages?ids=<id>,<id>` | | `MessagePage`: the messages named, without their envelopes | a phone |
-| `POST /v1/messages/<id>/claim` | `ClaimMessage`: phone, written | `Message` | a computer |
+| `GET /v1/messages/<id>/parts/<n>` | | `Download`: a URL to read the part | a computer |
+| `POST /v1/messages/<id>/claim` | `ClaimMessage`: phone, written, whether it has read the parts | `Message` | a computer |
 | `POST /v1/messages/<id>/refuse` | `RefuseMessage`: the sealed reason | `Message` | a computer |
 
 **Transcripts and assets**
@@ -1856,6 +1896,7 @@ Chord reads the feed at launch, when its window gains focus (at most every five 
 - Wire 0.9.0 adds the reason `session_moved` and the optional `moved_to` to the sealed content of a [refusal](#requests-about-a-message). The service sees neither, so the minimum Chord version does not move. A phone built with an older wire crate reads the reason as unknown, ignores `moved_to`, and shows a message that was refused.
 - Wire 0.10.0 adds `answer` to the sealed content of [a message](#what-a-message-holds) and the reason `request_over` to that of a refusal. The service sees neither, so the minimum Chord version does not move. The content's `version` stays 1, since a reader built with 0.9.0 misreads neither: it finds a message of kind `answer` without words, and a reason it reads as unknown and shows as a message that was refused. A higher version would make every message and refusal unreadable to it.
 - Wire 0.11.0 sets the time a message can be collected to 3 days from when it was written, and gives the 30 days its ending is kept a constant of its own. No serialized form changes, so the minimum Chord version does not move. A phone built with an older wire crate gets the time a message runs out in the answer's `expires`, and a message it deposits 3 days or more after writing it is answered as `expired`.
+- Wire 0.12.0 adds images to [a message](#what-a-message-holds): `part_sizes` beside the `parts` of a deposit and of a message, the addresses the parts are put to, `parts_read` of a claim, `collects_parts` of a device, `parts` in the account's `messages`, and `images` in the sealed content, whose `version` is then 2. Each is optional or a new type, and a message without images is the same bytes as before, so the minimum Chord version does not move. A phone built with an older wire crate sends no parts. A computer built with one never says that it collects them, so no phone leaves it a message with images, and the API does not list one to it. Were it given one, it would find the signature to be of something else, and its claim, which does not say that it has the parts, would take nothing. A service from before 0.12.0 does not say that it takes parts, so a phone deposits none with it.
 - A Chord ignores kinds it does not know and never deletes them. A feed change of a type it does not know is skipped.
 - Schemas are described in [Schemas](#schemas).
 
@@ -1885,12 +1926,14 @@ Per account:
 | notification events created | 10 a minute, 500 a UTC day |
 | changes of a phone's push registration, per phone | 10 an hour |
 | messages begun | 30 a minute, 2,000 a UTC day |
-| messages waiting | 500, 256 MiB of envelopes together |
+| deposits sent again for messages that arrive | 30 a minute, 2,000 a UTC day |
+| messages arriving or waiting | 500, 256 MiB of envelopes and parts together |
+| a message | an envelope of 64 KiB and 24 parts of 900 KiB, 16 MiB together |
 | a request body | 1 MiB |
 
 The records limit is set where notes and the session list never meet it. Each session is two records, its own and its notes. Fifty sessions a day for ten years is 182,500 sessions and 365,000 records, and at a few KiB a record that is under 2 GiB. A deleted record counts until the sweep removes it, 90 days after its deletion. At the limit, a write that creates a record is refused with `413 quota_exceeded`, while writes to records that exist and deletes go on, so nothing already synced stops syncing. Chord keeps what it could not send on the machine, says that the account is full and what holds the most, and sends it once there is room.
 
-The API counts writes, uploads begun, pairings, phone pairings opened, device labels written, rotations, resets and removal statements for devices that are not registered in hourly counters on the account and answers `429 rate_limited` past them. Rotations, labels and those removal statements are counted in the write that makes them, so one that is refused uses none of the limit, and a rotation refused because a device changed meanwhile can be made again at once. The others are counted when they are asked for. A push registration is counted in the write that makes it, in an hourly counter of the phone's own, and removing one is never refused. Events are counted in the write that creates them, in one item per account that holds the latest minute and day alone (see [The notifications table](#the-notifications-table)). An ended event put for a resolve of an id the API does not hold is counted as well. Past either limit the API answers `429 rate_limited`, with `retry_after` the seconds until the minute ends, or until the day does when that limit is reached as well; the host drops the event, and the session shows in the list as waiting all the same. The two figures are starting values, kept as configuration. A message is counted in the write that makes its item, as events are, whether by a deposit or by a claim or take-back that came before it. Past a rate the API answers `429 rate_limited` with `retry_after` as for events. While the account has as many messages waiting as it may, or as many bytes, a deposit is answered `429 rate_limited` with `retry_after` 300, since room comes when a computer collects. The messages for a removed computer, and those of a removed phone, count until the inbox worker visits them, within a day. They can fill the mailbox for that long, which takes 500 messages that no computer collected, holds up the messages of that account alone and loses none of them. The phone keeps the message and tries again. A claim, refusal or take-back of a message the API holds is never refused by a limit. Account deletions are counted under the `GITHUB#<hash>` partition instead, since each deletion lets the next sign-in create a new account, and a count on the account would go with it. The counters of records, bytes and assets say what the account holds now; what a reset left is counted nowhere until the sweep removes it, and the limit on resets bounds how much of it there can be.
+The API counts writes, uploads begun, pairings, phone pairings opened, device labels written, rotations, resets and removal statements for devices that are not registered in hourly counters on the account and answers `429 rate_limited` past them. Rotations, labels and those removal statements are counted in the write that makes them, so one that is refused uses none of the limit, and a rotation refused because a device changed meanwhile can be made again at once. The others are counted when they are asked for. A push registration is counted in the write that makes it, in an hourly counter of the phone's own, and removing one is never refused. Events are counted in the write that creates them, in one item per account that holds the latest minute and day alone (see [The notifications table](#the-notifications-table)). An ended event put for a resolve of an id the API does not hold is counted as well. Past either limit the API answers `429 rate_limited`, with `retry_after` the seconds until the minute ends, or until the day does when that limit is reached as well; the host drops the event, and the session shows in the list as waiting all the same. The two figures are starting values, kept as configuration. A message is counted in the write that makes its item, as events are, whether by a deposit or by a claim or take-back that came before it. Past a rate the API answers `429 rate_limited` with `retry_after` as for events. A deposit sent again for a message that arrives makes the API ask S3 for its parts, so it is counted before that, in the same item but apart from new messages, and refused in the same way. While the account has as many messages waiting as it may, or as many bytes, a deposit is answered `429 rate_limited` with `retry_after` 300, since room comes when a computer collects. The messages for a removed computer, and those of a removed phone, count until the inbox worker visits them, within a day. They can fill the mailbox for that long, which takes 500 messages that no computer collected, holds up the messages of that account alone and loses none of them. The phone keeps the message and tries again. A claim, refusal or take-back of a message the API holds is never refused by a limit. Account deletions are counted under the `GITHUB#<hash>` partition instead, since each deletion lets the next sign-in create a new account, and a count on the account would go with it. The counters of records, bytes and assets say what the account holds now; what a reset left is counted nowhere until the sweep removes it, and the limit on resets bounds how much of it there can be.
 
 Some fields have limits of their own, in bytes: a device's label 1,024, a Chord version 64, a SPAKE2 message 64, an address at a push service 1,024, a notification's envelope exactly 4,096, a message's envelope 65,536, the envelope of a refusal's reason exactly 512, a phone's sealed join 4,096, the sealed answer to a phone 2,048, and the sealed reveal exactly 200. A request to a route that takes no token is at most 16 KiB, and the deposit of a message at most 96 KiB. Every key, signature, X-Wing ciphertext and sealed account key has its exact length and no other: an Ed25519 key 32 and signature 64, an ML-DSA-65 key 1,952 and signature 3,309, an X-Wing public key 1,216 and ciphertext 1,120, the account key sealed in a pairing 56, and the ciphertext of an account key sealed in a rotation 32. A certificate is about 8.8 KiB in JSON, a rotation statement about 7.2 KiB and a removal statement about 4.6 KiB, so a rotation that keeps 24 devices is about 260 KiB and a sign-out everywhere with 24 statements about 110 KiB, within the limit on a request body. The listing of every statement, `GET /v1/account/keys` without `after_epoch`, grows by one statement with each rotation, and the limit on rotations holds that growth to about 860 KiB a day. Only the account's own devices rotate, so a listing too large for a response, about 820 statements, harms only that account, and a reset, which removes its statements, clears it. The limit on registered devices can be set no higher than 24, because a sign-out everywhere with a statement for each device removes them all in one transaction, and a DynamoDB transaction holds 100 items.
 
@@ -1988,6 +2031,7 @@ The four items both functions read are fixed attribute by attribute, since each 
 | `registered`, `last_seen` | N | |
 | `added_by` | B | for a phone, the device id of the desktop that added it |
 | `collects_messages` | BOOL | true for a computer that collects messages, and false or absent otherwise |
+| `collects_parts` | BOOL | true for one that also collects messages with images, and false or absent otherwise |
 | `ticket_time` | N | the time of the last device ticket request the API took from the device, absent until the first |
 | `push` | M | for a phone with notifications on, its registration: `provider`, `environment` and `address` S, `address_version`, `registered` and `refreshed` N. Absent otherwise. Written by the API, and removed by the API and the notification sender |
 | `sealed` | M | after a rotation that kept the device: `epoch` N, and `enc` B and `key` B, the HPKE encapsulated key (1,120 bytes) and the account key sealed with it (32 bytes) |
@@ -2009,7 +2053,7 @@ A removal that carries statements puts their `REMOVAL` items in the transaction 
 
 A reset is one transaction: every `DEVICE` item is deleted and a `REVOKED` item put for each but the caller's; `KEYS` is deleted; in `META` the counters of records, transcripts and assets and `schemas` are emptied, `devices` and `removals` go to 0 and `removals_head` is removed, `devices_version` and `generation` go up by one, and `feed_floor` becomes the position of the reset's own change, the one feed item it puts; and a `RESET#<generation>` item is put for the sweep, with the new generation as `gen` and a `sweep_due` 16 minutes on, when every URL issued before the reset is dead. The account is consistent from the moment the transaction commits, and the request deletes nothing else.
 
-A deletion of the account is one transaction as well: `META`, `KEYS` and `LINK` are deleted and the `PURGE` item is put, due 16 minutes on, when every URL issued before the deletion is dead. With `META` gone every token of the account is refused, and the sweep removes what is left.
+A deletion of the account is one transaction as well: `META`, `KEYS` and `LINK` are deleted and the `PURGE` item is put, due 16 minutes on, when every URL issued before the deletion is dead, with `until` an hour later, when every PUT begun through one has ended. With `META` gone every token of the account is refused, and the sweep removes what is left.
 
 ### The notifications table
 
@@ -2032,21 +2076,22 @@ Messages are in a DynamoDB table of their own, with the keys, the `ttl` and the 
 
 | `pk` | `sk` | Holds | Due |
 |---|---|---|---|
-| `ACCOUNT#<id>` | `MESSAGE#<message>` | the phone's device id as `from`, the computer's as `to`, state, written, created, expires, the account's `gen` when it was created, the size of the envelope, `digest`, the SHA-256 of the bytes the phone signed, `reason`, the sealed reason of a refused message, and `take_back` when it was asked back after it was taken | while it waits, a day after it was created or last visited and at `expires`; once ended, at `expires` |
-| `ACCOUNT#<id>` | `MAIL#<computer>#<message>` | what the computer has to collect: `from`, written, created, expires, `gen`, and for a waiting message the envelope as `sealed` and the signature. Without an envelope it says that a message the computer took was asked back | |
-| `ACCOUNT#<id>` | `COUNT` | the latest minute and UTC day in which the account began a message and how many it began in each, as for events, `gen`, and as `waiting` and `bytes` how many messages of that generation wait and the bytes of their envelopes | when that day ends, and then once a day while a message waits |
+| `ACCOUNT#<id>` | `MESSAGE#<message>` | the phone's device id as `from`, the computer's as `to`, state, written, created, expires, the account's `gen` when it was created, the size of the envelope with its parts, `digest`, the SHA-256 of the bytes the phone signed, `reason`, the sealed reason of a refused message, `take_back` when it was asked back after it was taken, and until its parts are deleted `parts`, the SHA-256 and the size of each, `upload`, the id that ends their keys in S3, `puts_until`, when the last URL to put one is dead, `found`, which of them were seen in S3, and `moved`, when the message was deposited, URLs were last given or a part was last found | while it waits, a day after it was created or last visited and at `expires`; while it arrives, after as long as has passed since `moved`, from a minute to a day, and at `expires`; once ended, at once while it has `parts`, then an hour after `puts_until`, and then at `expires` |
+| `ACCOUNT#<id>` | `MAIL#<computer>#<message>` | what the computer has to collect: `from`, written, created, expires, `gen`, and for a waiting message the envelope as `sealed`, the signature and `parts`. Without an envelope it says that a message the computer took was asked back | |
+| `ACCOUNT#<id>` | `ARRIVING#<message>` | what the `MAIL` item of an arriving message will hold | |
+| `ACCOUNT#<id>` | `COUNT` | the latest minute and UTC day in which the account began a message and how many it began in each, as for events, the same under names that begin with `again_` for the deposits of arriving messages sent again, `gen`, and as `waiting` and `bytes` how many messages of that generation arrive or wait and the bytes of their envelopes and parts | when that day ends, and then once a day while a message waits |
 
-The envelope is in an item of its own so that a computer's listing reads what waits for it and none of what has ended. The listing reads the table and not an index, so it holds every message whose deposit was answered before the listing began. `expires` is when a waiting message runs out, and once a message has ended, when it is deleted. `ttl` follows the end alone and not the daily visit, so a worker that stands still loses no message. A `MAIL` item has no `due`: it goes in the write that ends its message, or with the ended message when it says that it was asked back.
+The envelope is in an item of its own so that a computer's listing reads what waits for it and none of what has ended. The listing reads the table and not an index, so it holds every message whose deposit was answered before the listing began. `expires` is when a waiting message runs out, and once a message has ended, when it is deleted. `ttl` follows the end alone and not the daily visit, so a worker that stands still loses no message. An arriving message's envelope is under a key the listing does not read, so the computer finds nothing of it. A `MAIL` or `ARRIVING` item has no `due`: it goes in the write that ends its message, or with the ended message when it says that it was asked back.
 
 A message whose `gen` is below the account's `generation`, or whose phone or computer has no `DEVICE` item, is absent to every read.
 
-Beginning a message is one transaction: checks that `META` is there with the generation read and that both `DEVICE` items are there, a put of the message on the condition that no item has its id, the `COUNT` on the condition that its rates are as they were read and that there is room, and for a deposit the `MAIL` item. Ending a waiting message is one transaction too: the two device checks, a put of the ended message on the condition that the item is still in the state it was read in, the deletion of its `MAIL` item, and the `COUNT` lowered. A transaction that fails on a condition is tried again from new reads, up to eight times.
+Beginning a message is one transaction: checks that `META` is there with the generation read and that both `DEVICE` items are there, a put of the message on the condition that no item has its id, the `COUNT` on the condition that its rates are as they were read and that there is room, and for a deposit the `MAIL` item, or the `ARRIVING` item of a message with parts. When its parts are there, one transaction puts the message as `waiting`, puts the `MAIL` item and deletes the `ARRIVING` item. Ending a message is one transaction too: the two device checks, a put of the ended message on the condition that the item is still in the state it was read in, the deletion of its `MAIL` or `ARRIVING` item, and the `COUNT` lowered. A transaction that fails on a condition is tried again from new reads, up to eight times.
 
 ### The sweep
 
-The sweep is a function of its own, made from the API's program, which runs every hour on a schedule. It reads the `sweep` index for items due and, for each account: raises the feed floor to the first feed item younger than 89 days, removes transcripts past the account's retention, searches the next part of the account's objects for ones no item names, and sets the next visit a day later once no transcript past the retention is left. The daily search lists the account's keys in order from `orphans_after` in `META`, reads the items each key could be named by in one batch per page, and deletes the keys none of them names, as the `RESET` item's search does. It handles what the visit's bound leaves after the retention, sets `orphans_after` to the last key it listed, and removes it on the visit whose listing reaches the end, so the next search starts from the first key again. For each deleted record that is due it deletes the item and lowers `records` by one, in one transaction on the conditions that the item is still a deleted record, that its `gen` is the account's `generation`, and that `META` still has that generation; a deleted record of an earlier generation is left to the `RESET` item. For each `RESET` item that is due it deletes the account's `REC`, `HIST`, `FEED`, `ROTATION`, `REMOVAL`, `PAIRING`, `TRANSCRIPT`, `SEG` and `ASSET` items whose `gen` is below the `RESET` item's, each on the condition that its `gen` is still below it, then each object that no item left names, then the `RESET` item. It finds those objects by listing the account's keys in order from where the `RESET` item says the last visit stopped, reading the items each key could be named by in one batch per page, and deleting the keys none of them names; it deletes the `RESET` item on the visit whose listing reaches the end. It changes no counter in doing so, since the reset emptied them, and touches no `META`, `KEYS`, `DEVICE`, `REVOKED` or `RATE` item. For each due `TRIM` item it deletes the segments of the transcript's earlier lives and those before its first, with their objects, reading only those, since they sort below every segment the transcript holds; once none are left it deletes the `TRIM` item on the condition that it is still due when it was read, so a removal or base since puts it again for later. `UPLOAD` and `TRIM` items carry no `gen` and outlive a reset, since each is what leads to objects. An `UPLOAD` item is written over freely, and the sweep conditions its deletion on the upload it names and on `sweep_due`, never on a generation; a `TRIM` item whose transcript is of an earlier generation is deleted with nothing else, as the `RESET` item removes those segments. For each due `UPLOAD` item it deletes the item alone when what it was begun for was committed with it; otherwise it deletes the segment or asset item, in a transaction on the conditions that it is still begun with that upload and the `UPLOAD` item is still due when it was read, then the object, then the `UPLOAD` item. For each `PURGE` item it deletes the account's remaining objects and items, those in the notifications table and the messages table included, and deletes the `PURGE` item once a visit finds nothing left.
+The sweep is a function of its own, made from the API's program, which runs every hour on a schedule. It reads the `sweep` index for items due and, for each account: raises the feed floor to the first feed item younger than 89 days, removes transcripts past the account's retention, searches the next part of the account's objects for ones no item names, and sets the next visit a day later once no transcript past the retention is left. The daily search lists the account's keys in order from `orphans_after` in `META`, reads the items each key could be named by in one batch per page, and deletes the keys none of them names, as the `RESET` item's search does. It handles what the visit's bound leaves after the retention, sets `orphans_after` to the last key it listed, and removes it on the visit whose listing reaches the end, so the next search starts from the first key again. For each deleted record that is due it deletes the item and lowers `records` by one, in one transaction on the conditions that the item is still a deleted record, that its `gen` is the account's `generation`, and that `META` still has that generation; a deleted record of an earlier generation is left to the `RESET` item. For each `RESET` item that is due it deletes the account's `REC`, `HIST`, `FEED`, `ROTATION`, `REMOVAL`, `PAIRING`, `TRANSCRIPT`, `SEG` and `ASSET` items whose `gen` is below the `RESET` item's, each on the condition that its `gen` is still below it, then each object that no item left names, then the `RESET` item. It finds those objects by listing the account's keys in order from where the `RESET` item says the last visit stopped, reading the items each key could be named by in one batch per page, and deleting the keys none of them names; it deletes the `RESET` item on the visit whose listing reaches the end. It changes no counter in doing so, since the reset emptied them, and touches no `META`, `KEYS`, `DEVICE`, `REVOKED` or `RATE` item. For each due `TRIM` item it deletes the segments of the transcript's earlier lives and those before its first, with their objects, reading only those, since they sort below every segment the transcript holds; once none are left it deletes the `TRIM` item on the condition that it is still due when it was read, so a removal or base since puts it again for later. `UPLOAD` and `TRIM` items carry no `gen` and outlive a reset, since each is what leads to objects. An `UPLOAD` item is written over freely, and the sweep conditions its deletion on the upload it names and on `sweep_due`, never on a generation; a `TRIM` item whose transcript is of an earlier generation is deleted with nothing else, as the `RESET` item removes those segments. For each due `UPLOAD` item it deletes the item alone when what it was begun for was committed with it; otherwise it deletes the segment or asset item, in a transaction on the conditions that it is still begun with that upload and the `UPLOAD` item is still due when it was read, then the object, then the `UPLOAD` item. For each `PURGE` item it deletes the account's remaining objects and items, those in the notifications table and the messages table included, and deletes the `PURGE` item once a visit finds nothing left and `until` has passed; a visit that finds nothing before then makes the item due at `until`.
 
-Nothing that leads the sweep to an object comes due while a URL to put that object may still be used: an `UPLOAD` item, a `TRIM` item, a `RESET` item and a `PURGE` item are each due no sooner than 16 minutes after the last URL issued for what they cover. A PUT that S3 accepted before its URL expired can still end later, after the item that named its object is gone; the daily search finds such an object within the days its listing of the account takes, and deletes it. Every object is put after the item that names it is written, and an item goes only after its object, so the search can run while URLs are in use and an object it finds unnamed is always one left over. The sweep deletes an object before the item that names it, and every deletion is conditioned on what was read. The one exception is a deleted account's items, which the `PURGE` duty deletes without a condition: with `META` gone no request writes to the partition. A run stopped at any point therefore leaves items that are still due and an object at most already gone, and the next run goes on from there. A visit handles at most 2,000 items or objects and leaves the rest due, and a run makes at most 5,000 visits and starts none after 240 seconds. An item a run could not finish is logged by its kind, such as `TRIM`, and never by its key, which names an account. The API never deletes an object; the sweep's role is the only one that may.
+Nothing that leads the sweep to an object comes due while a URL to put that object may still be used: an `UPLOAD` item, a `TRIM` item, a `RESET` item and a `PURGE` item are each due no sooner than 16 minutes after the last URL issued for what they cover. A PUT that S3 accepted before its URL expired can still end later, after the item that named its object is gone; the daily search finds such an object within the days its listing of the account takes, and deletes it. A deleted account has no daily search, and its `PURGE` item stays for the hour such a PUT may take. A message keeps naming its parts for as long. Every object is put after the item that names it is written, and an item goes only after its object, so the search can run while URLs are in use and an object it finds unnamed is always one left over. The sweep deletes an object before the item that names it, and every deletion is conditioned on what was read. The one exception is a deleted account's items, which the `PURGE` duty deletes without a condition: with `META` gone no request writes to the partition. A run stopped at any point therefore leaves items that are still due and an object at most already gone, and the next run goes on from there. A visit handles at most 2,000 items or objects and leaves the rest due, and a run makes at most 5,000 visits and starts none after 240 seconds. An item a run could not finish is logged by its kind, such as `TRIM`, and never by its key, which names an account. The API never deletes an object. The sweep's role may, and the inbox worker's may delete the parts of messages.
 
 ### Other tables
 
@@ -2055,16 +2100,17 @@ Nothing that leads the sweep to an object comes due while a URL to put that obje
 
 ### S3
 
-One private bucket holds transcripts and assets:
+One private bucket holds transcripts, assets and the parts of messages:
 
 ```
 t/<account id>/<session id>/<transcript's life, 10 digits>-<segment number, 10 digits>-<upload id>
 a/<account id>/<asset id>-<upload id>
+m/<account id>/<message id>/<number of the part>-<upload id>
 ```
 
-The upload id is 16 random bytes in base64url, chosen by the API when the upload is begun and kept on the segment's or asset's item, which is the only way to the object. A key holds everything in the keys of the items that can name its object: the `SEG` or `ASSET` item and the `UPLOAD` item.
+The upload id is 16 random bytes in base64url, chosen by the API when the upload is begun and kept on the segment's, asset's or message's item, which is the only way to the object. The parts of a message share one. A key holds everything in the keys of the items that can name its object: the `SEG` or `ASSET` item and the `UPLOAD` item, or the `MESSAGE` item, which is in the messages table.
 
-Public access is blocked, encryption is SSE-S3, requests without TLS are refused, and a lifecycle rule moves objects larger than 128 KiB to Standard-IA after 30 days. Objects are put and got only by presigned URL. The API holds no `s3:ListBucket`, so S3 answers its read of a missing object with 403 rather than 404; the API reads either as missing and logs the 403 without the key, since a fault in its own permissions answers the same. The static pages are in a second bucket that only CloudFront can read.
+Public access is blocked, encryption is SSE-S3, requests without TLS are refused, and a lifecycle rule moves objects larger than 128 KiB to Standard-IA after 30 days. Another deletes the parts of messages after 7 days, as a backstop that S3 runs about once a day. Objects are put and got only by presigned URL. The API holds no `s3:ListBucket`, so S3 answers its read of a missing object with 403 rather than 404; the API reads either as missing and logs the 403 without the key, since a fault in its own permissions answers the same. For the parts of a message, which are often missing when they are read, it logs only how many were refused. The static pages are in a second bucket that only CloudFront can read.
 
 ## Deployment
 

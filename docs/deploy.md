@@ -280,7 +280,7 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_ACCOUNT_TABLE` | The account table's name. Its `sweep` index projects the keys only. |
 | `CHORD_NOTIFICATIONS_TABLE` | The notifications table's name. Unset, the service has no notifications and `GET /v1/account` does not mention them. |
 | `CHORD_MESSAGES_TABLE` | The messages table's name. Unset, the service has no mailbox and `GET /v1/account` does not mention it. |
-| `CHORD_BUCKET` | The bucket for transcripts and assets. |
+| `CHORD_BUCKET` | The bucket for transcripts, assets and the parts of messages. |
 | `CHORD_MIN_VERSION` | The oldest Chord version that may sync. |
 | `CHORD_LIMIT_RECORDS` | Records an account may hold: 1000000. |
 | `CHORD_LIMIT_RECORD_BYTES` | A record's body, in bytes: 262144. |
@@ -302,10 +302,10 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_LIMIT_NOTIFICATIONS_PER_MINUTE` | Notification events created a minute: 10. |
 | `CHORD_LIMIT_NOTIFICATIONS_PER_DAY` | Notification events created a UTC day: 500. |
 | `CHORD_LIMIT_PUSH_REGISTRATIONS_PER_HOUR` | Changes of one phone's push registration an hour: 10. |
-| `CHORD_LIMIT_MESSAGES_PER_MINUTE` | Messages begun a minute: 30. |
-| `CHORD_LIMIT_MESSAGES_PER_DAY` | Messages begun a UTC day: 2000. |
-| `CHORD_LIMIT_MESSAGES_WAITING` | Messages that wait for their computers at once: 500. |
-| `CHORD_LIMIT_MESSAGE_BYTES_WAITING` | The envelopes of those messages, in bytes: 268435456. |
+| `CHORD_LIMIT_MESSAGES_PER_MINUTE` | Messages begun a minute, and apart from those deposits sent again for messages that arrive: 30. |
+| `CHORD_LIMIT_MESSAGES_PER_DAY` | The same two, a UTC day: 2000. |
+| `CHORD_LIMIT_MESSAGES_WAITING` | Messages that arrive or wait for their computers at once: 500. |
+| `CHORD_LIMIT_MESSAGE_BYTES_WAITING` | The envelopes and parts of those messages, in bytes: 268435456. |
 | `CHORD_MESSAGES_ACCOUNTS` | The accounts the mailbox is on for, written as `CHORD_RELAY_ACCOUNTS` is. The CDK app sets it from `messageAccounts`; unset, it is `off` for every account. |
 | `CHORD_NOTIFICATIONS_ACCOUNTS` | The accounts notifications are on for, written as `CHORD_RELAY_ACCOUNTS` is. The CDK app sets it from `notificationAccounts`; unset, they are `off` for every account. |
 | `CHORD_NOTIFICATIONS_ENVIRONMENT` | The Firebase project phones register for, `dev` or `production`. Unset, or with another value, no Android phone can register. The CDK app sets it on a stage with a Firebase project. |
@@ -327,7 +327,7 @@ The sync API's role allows:
 | `dynamodb:BatchGetItem`, `DeleteItem`, `PutItem`, `Query`, `UpdateItem` | The messages table, in the partitions whose `pk` begins `ACCOUNT#`. |
 | `sqs:SendMessage` | The notifications' queue, on a stage with a sender. |
 | `secretsmanager:DescribeSecret` | Only the configured APNs secrets, to check for a current version. |
-| `s3:GetObject`, `PutObject` | Objects under `t/` and `a/`. |
+| `s3:GetObject`, `PutObject` | Objects under `t/`, `a/` and `m/`. |
 | `iot:DeleteConnection` | Any client of the AWS account's IoT in its region. |
 | `iot:Publish` | The topics `chord/v1/*/*/server`, which carry the service's own frames. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
@@ -343,15 +343,16 @@ The sweep's role allows:
 | `dynamodb:BatchGetItem`, `BatchWriteItem`, `ConditionCheckItem`, `DeleteItem`, `GetItem`, `PutItem`, `Query`, `UpdateItem` | The account table. |
 | `dynamodb:Query` | The `sweep` index. |
 | `dynamodb:BatchWriteItem`, `Query` | The notifications table and the messages table, in the partitions whose `pk` begins `ACCOUNT#`: it deletes the events and messages of a deleted account. |
-| `s3:DeleteObject` | Objects under `t/` and `a/`. |
-| `s3:ListBucket` | The bucket, for the prefixes `t/` and `a/`. |
+| `dynamodb:BatchGetItem` | The messages table, in the same partitions: it finds which parts a message names. |
+| `s3:DeleteObject` | Objects under `t/`, `a/` and `m/`. |
+| `s3:ListBucket` | The bucket, for the prefixes `t/`, `a/` and `m/`. |
 | `logs:CreateLogStream`, `PutLogEvents` | Its log group. |
 
 It has 512 MB, a 5 minute timeout and, when `RESERVE_CONCURRENCY` is on, a reserved concurrency of 1, which keeps its runs from overlapping. It has no HTTP API. Once an hour EventBridge invokes it with `{"source":"chord.sweep"}`, which is how the program tells a sweep from a request.
 
 ### The inbox worker
 
-The API's program, run as a function of its own, serves no request. Once a minute EventBridge invokes it with `{"source":"chord.inbox"}`, and it does what [the design](design.md#the-inbox-worker) describes. It is given `CHORD_ACCOUNT_TABLE`, `CHORD_NOTIFICATIONS_TABLE`, `CHORD_MESSAGES_TABLE`, `RUST_LOG` and, on a stage with a sender, `CHORD_NOTIFICATIONS_QUEUE`. Its role allows `dynamodb:BatchGetItem` and `DeleteItem` on the notifications table, in the partitions whose `pk` begins `ACCOUNT#`, `BatchGetItem`, `DeleteItem`, `PutItem` and `UpdateItem` on the messages table in the same partitions, `dynamodb:Query` on the two tables' `due` indexes, and on the account table, in the partitions whose `pk` begins `ACCOUNT#`, `dynamodb:Query` for the attributes `pk`, `sk` and `push` alone and `BatchGetItem` for `pk`, `sk` and `generation` alone, `sqs:SendMessage` on the queue where there is one, and its own log group. It has 256 MB and a one minute timeout, and reserves no concurrency: the schedule is its only caller, and it changes only what is still as it read it, so two runs that overlap do no harm.
+The API's program, run as a function of its own, serves no request. Once a minute EventBridge invokes it with `{"source":"chord.inbox"}`, and it does what [the design](design.md#the-inbox-worker) describes. It is given `CHORD_ACCOUNT_TABLE`, `CHORD_NOTIFICATIONS_TABLE`, `CHORD_MESSAGES_TABLE`, `CHORD_BUCKET`, `RUST_LOG` and, on a stage with a sender, `CHORD_NOTIFICATIONS_QUEUE`. Its role allows `dynamodb:BatchGetItem` and `DeleteItem` on the notifications table, in the partitions whose `pk` begins `ACCOUNT#`, `BatchGetItem`, `DeleteItem`, `PutItem` and `UpdateItem` on the messages table in the same partitions, `dynamodb:Query` on the two tables' `due` indexes, `s3:GetObject` and `DeleteObject` on the objects under `m/`, which hold the parts of messages, and on the account table, in the partitions whose `pk` begins `ACCOUNT#`, `dynamodb:Query` for the attributes `pk`, `sk` and `push` alone and `BatchGetItem` for `pk`, `sk` and `generation` alone, `sqs:SendMessage` on the queue where there is one, and its own log group. It has 256 MB and a one minute timeout, and reserves no concurrency: the schedule is its only caller, and it changes only what is still as it read it, so two runs that overlap do no harm.
 
 Each run logs how many items it visited, deleted, left and failed on. A metric filter on its log counts the lines `chord_inbox_long_due`, from a run that found an item due for more than 15 minutes, `chord_inbox_unreadable`, from a run that could not read the index, and `chord_inbox_failed`, from a run that failed on an item, such as one whose messages it could not queue. An alarm notifies the `NotificationAlarms` topic, which `ALARM_EMAIL` subscribes to, when two of three minutes have such a line. Two more notify it when the function fails or times out in two minutes of three, and when it has not been invoked for five minutes.
 

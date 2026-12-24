@@ -375,6 +375,7 @@ impl Account {
             chord_version: VERSION.into(),
             label: Bytes::from(b"a sealed label".to_vec()),
             collects_messages: false,
+            collects_parts: false,
         }
     }
 
@@ -2576,6 +2577,7 @@ async fn a_device_and_its_sizes() {
         chord_version: Some("1.5.0".into()),
         label: Some(Bytes::from(b"another label".to_vec())),
         collects_messages: None,
+        collects_parts: None,
     };
     let updated: chord_account_wire::Device = account
         .send(a, "PATCH", "/v1/devices/me", update)
@@ -2588,6 +2590,7 @@ async fn a_device_and_its_sizes() {
         chord_version: None,
         label: Some(Bytes::from(vec![1; 1025])),
         collects_messages: None,
+        collects_parts: None,
     };
     account
         .send(a, "PATCH", "/v1/devices/me", large)
@@ -2640,6 +2643,7 @@ fn named(label: &[u8]) -> UpdateDevice {
         chord_version: None,
         label: Some(Bytes::from(label.to_vec())),
         collects_messages: None,
+        collects_parts: None,
     }
 }
 
@@ -2751,6 +2755,7 @@ async fn a_device_renames_itself() {
         chord_version: Some("1.5.0".into()),
         label: None,
         collects_messages: None,
+        collects_parts: None,
     };
     let updated: chord_account_wire::Device = account
         .send(a, "PATCH", "/v1/devices/me", report.clone())
@@ -2806,6 +2811,7 @@ async fn a_mark_cleared_many_times_at_once() {
         chord_version: Some(version.into()),
         label: None,
         collects_messages: Some(collects),
+        collects_parts: None,
     };
     let set = report("1.5.0", true);
     let set = account.send(a, "PATCH", "/v1/devices/me", set).await;
@@ -2823,6 +2829,47 @@ async fn a_mark_cleared_many_times_at_once() {
     let after: u64 = account.position().await.1.parse().unwrap();
     assert_eq!(after, before + 1);
     assert_eq!(account.counted("labels").await, 1);
+}
+
+#[tokio::test]
+async fn marks_said_differently_at_once() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let report = |version: &str, messages, parts| UpdateDevice {
+        chord_version: Some(version.into()),
+        label: None,
+        collects_messages: messages,
+        collects_parts: parts,
+    };
+    let send = async |update| {
+        account
+            .send(a, "PATCH", "/v1/devices/me", update)
+            .await
+            .ok::<chord_account_wire::Device>(200)
+    };
+    // Each is read against a computer that collects messages alone. The one
+    // that commits last says all of what it is, whatever the other wrote.
+    for _ in 0..10 {
+        send(report("1.5.0", Some(true), None)).await;
+        tokio::join!(
+            send(report("1.4.0", None, None)),
+            send(report("1.6.0", Some(true), Some(true))),
+            send(report("1.5.0", Some(true), None)),
+        );
+        let list: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+        let device = &list.devices[0];
+        let marks = (device.collects_messages, device.collects_parts);
+        let said = match device.chord_version.as_str() {
+            "1.4.0" => (false, false),
+            "1.5.0" => (true, false),
+            _ => (true, true),
+        };
+        assert_eq!(marks, said, "{}", device.chord_version);
+        account.app.clock.advance(3600);
+    }
 }
 
 #[tokio::test]
@@ -2853,6 +2900,7 @@ async fn a_computer_that_collects_messages() {
         chord_version: chord_version.map(str::to_owned),
         label: None,
         collects_messages,
+        collects_parts: None,
     };
     let send = async |device: Id, update| -> chord_account_wire::Device {
         account
@@ -2897,6 +2945,7 @@ async fn a_computer_that_collects_messages() {
     let path = format!("/v1/devices/{b}");
     let both = UpdateDevice {
         collects_messages: Some(false),
+        collects_parts: None,
         ..named(b"another")
     };
     for update in [report(None, Some(false)), both] {
@@ -2937,6 +2986,7 @@ async fn a_computer_that_collects_messages() {
     // A label counts, whatever is reported with it.
     let both = UpdateDevice {
         collects_messages: Some(false),
+        collects_parts: None,
         ..named(b"another")
     };
     send(b, both).await;
@@ -2944,6 +2994,83 @@ async fn a_computer_that_collects_messages() {
     send(b, report(None, Some(true))).await;
     account.register(b).await;
     assert_eq!(marked().await, []);
+}
+
+#[tokio::test]
+async fn a_computer_that_collects_parts() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let (a, b, phone) = (device(1), device(2), device(3));
+    account.first_machine(a).await;
+    account.pair_phone(a, device(100), phone).await;
+    let registration = RegisterDevice {
+        collects_messages: true,
+        collects_parts: true,
+        ..account.registration(b)
+    };
+    let registered: chord_account_wire::Device = account
+        .send(b, "POST", "/v1/devices", registration.clone())
+        .await
+        .ok(201);
+    assert!(registered.collects_messages && registered.collects_parts);
+    let marks = async |of: Id| {
+        let list: DeviceList = account.get(phone, "/v1/devices").await.ok(200);
+        let device = list.devices.iter().find(|one| one.id == of).unwrap();
+        (device.collects_messages, device.collects_parts)
+    };
+    assert_eq!(marks(b).await, (true, true));
+
+    let report = |messages, parts| UpdateDevice {
+        chord_version: Some("1.6.0".into()),
+        label: None,
+        collects_messages: messages,
+        collects_parts: parts,
+    };
+    let send = async |device: Id, update| {
+        account
+            .send(device, "PATCH", "/v1/devices/me", update)
+            .await
+            .ok::<chord_account_wire::Device>(200)
+    };
+    // The same said again moves nothing.
+    let position = account.position().await;
+    send(b, report(Some(true), Some(true))).await;
+    assert_eq!(account.position().await, position);
+    // A Chord from before parts loses this mark alone, and the phone hears
+    // of it.
+    send(b, report(Some(true), None)).await;
+    assert_eq!(marks(b).await, (true, false));
+    assert_ne!(account.position().await.1, position.1);
+    assert_eq!(account.counted("labels").await, 0);
+    send(b, report(Some(true), Some(true))).await;
+    assert_eq!(marks(b).await, (true, true));
+    assert_eq!(account.counted("labels").await, 1);
+    // One from before messages loses both.
+    send(b, report(None, None)).await;
+    assert_eq!(marks(b).await, (false, false));
+
+    // Without messages there are no parts to collect.
+    send(b, report(None, Some(true))).await;
+    assert_eq!(marks(b).await, (false, false));
+    let parts_alone = RegisterDevice {
+        collects_messages: false,
+        ..registration
+    };
+    let again = account.send(b, "POST", "/v1/devices", parts_alone).await;
+    assert!(!again.ok::<chord_account_wire::Device>(201).collects_parts);
+    // A phone collects none, and no device says it of another.
+    send(phone, report(Some(true), Some(true))).await;
+    assert_eq!(marks(phone).await, (false, false));
+    let path = format!("/v1/devices/{b}");
+    let of_another = UpdateDevice {
+        collects_parts: Some(true),
+        ..named(b"another")
+    };
+    account
+        .send(a, "PATCH", &path, of_another)
+        .await
+        .error(400, ErrorCode::BadRequest);
 }
 
 #[tokio::test]
@@ -3080,6 +3207,7 @@ async fn labels_are_counted_by_the_hour() {
         chord_version: Some("1.5.0".into()),
         label: None,
         collects_messages: None,
+        collects_parts: None,
     };
     account
         .send(a, "PATCH", "/v1/devices/me", report)
@@ -3280,6 +3408,8 @@ async fn a_registration_needs_both_halves_of_its_signature() {
 const DAY: u64 = 86_400;
 /// How long after its URL was issued an object may still arrive.
 const URL_DEAD: u64 = chord_account_api::storage::URL_SECONDS + 60;
+/// How long a PUT begun before that may still take.
+const PUT_SECONDS: u64 = chord_account_api::storage::PUT_SECONDS;
 
 impl Account {
     async fn begin_segment(&self, device: Id, session: Id, segment: BeginSegment) -> Answer {
@@ -4454,6 +4584,17 @@ async fn a_deleted_account_swept() {
     let purge_pk = format!("PURGE#{}", account.id);
     assert!(account.item(&purge_pk, "PURGE").await.is_some());
 
+    // Nor before a PUT that began just before the deletion has ended.
+    let swept = account.sweep().await;
+    assert_eq!(swept["done"], 1, "{swept}");
+    account.app.clock.advance(PUT_SECONDS - 1);
+    let swept = account.sweep().await;
+    assert_eq!(swept["visited"], 0, "{swept}");
+    account.upload(&begun, 10, Some(digest(1)));
+    account.app.clock.advance(1);
+    let swept = account.sweep().await;
+    assert_eq!(swept["left"], 1, "{swept}");
+    assert!(account.bucket.keys().is_empty());
     let swept = account.sweep().await;
     assert_eq!(swept["done"], 1, "{swept}");
     assert!(account.item(&purge_pk, "PURGE").await.is_none());
@@ -4503,6 +4644,7 @@ async fn a_purge_over_more_than_a_visit() {
         left = now;
     }
     assert!(account.item(&purge_pk, "PURGE").await.is_some());
+    account.app.clock.advance(PUT_SECONDS);
     let swept = account.sweep_items(2).await;
     assert_eq!(swept["done"], 1, "{swept}");
     assert!(account.item(&purge_pk, "PURGE").await.is_none());
@@ -6706,6 +6848,7 @@ async fn the_times_a_device_ticket_takes() {
         chord_version: None,
         label: Some(Bytes::from(b"renamed".to_vec())),
         collects_messages: None,
+        collects_parts: None,
     };
     account
         .send(phone, "PATCH", "/v1/devices/me", rename)

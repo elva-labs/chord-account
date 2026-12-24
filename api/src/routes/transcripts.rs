@@ -118,7 +118,7 @@ pub async fn get_segment(ctx: &Context<'_>, session: Id, n: u32) -> Result<Respo
     Response::ok(
         &ctx.app
             .storage
-            .presign_get(&segment.object, ctx.now())
+            .presign_get(&segment.object, ctx.now(), storage::URL_SECONDS)
             .await?,
     )
 }
