@@ -2832,6 +2832,47 @@ async fn a_mark_cleared_many_times_at_once() {
 }
 
 #[tokio::test]
+async fn marks_said_differently_at_once() {
+    let Some(account) = account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let report = |version: &str, messages, parts| UpdateDevice {
+        chord_version: Some(version.into()),
+        label: None,
+        collects_messages: messages,
+        collects_parts: parts,
+    };
+    let send = async |update| {
+        account
+            .send(a, "PATCH", "/v1/devices/me", update)
+            .await
+            .ok::<chord_account_wire::Device>(200)
+    };
+    // Each is read against a computer that collects messages alone. The one
+    // that commits last says all of what it is, whatever the other wrote.
+    for _ in 0..10 {
+        send(report("1.5.0", Some(true), None)).await;
+        tokio::join!(
+            send(report("1.4.0", None, None)),
+            send(report("1.6.0", Some(true), Some(true))),
+            send(report("1.5.0", Some(true), None)),
+        );
+        let list: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+        let device = &list.devices[0];
+        let marks = (device.collects_messages, device.collects_parts);
+        let said = match device.chord_version.as_str() {
+            "1.4.0" => (false, false),
+            "1.5.0" => (true, false),
+            _ => (true, true),
+        };
+        assert_eq!(marks, said, "{}", device.chord_version);
+        account.app.clock.advance(3600);
+    }
+}
+
+#[tokio::test]
 async fn a_computer_that_collects_messages() {
     let Some(account) = account(&[("CHORD_LIMIT_LABELS_PER_HOUR", "4")]).await else {
         return;
