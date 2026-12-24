@@ -302,8 +302,8 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_LIMIT_NOTIFICATIONS_PER_MINUTE` | Notification events created a minute: 10. |
 | `CHORD_LIMIT_NOTIFICATIONS_PER_DAY` | Notification events created a UTC day: 500. |
 | `CHORD_LIMIT_PUSH_REGISTRATIONS_PER_HOUR` | Changes of one phone's push registration an hour: 10. |
-| `CHORD_LIMIT_MESSAGES_PER_MINUTE` | Messages begun a minute: 30. |
-| `CHORD_LIMIT_MESSAGES_PER_DAY` | Messages begun a UTC day: 2000. |
+| `CHORD_LIMIT_MESSAGES_PER_MINUTE` | Messages begun a minute, and apart from those deposits sent again for messages that arrive: 30. |
+| `CHORD_LIMIT_MESSAGES_PER_DAY` | The same two, a UTC day: 2000. |
 | `CHORD_LIMIT_MESSAGES_WAITING` | Messages that arrive or wait for their computers at once: 500. |
 | `CHORD_LIMIT_MESSAGE_BYTES_WAITING` | The envelopes and parts of those messages, in bytes: 268435456. |
 | `CHORD_MESSAGES_ACCOUNTS` | The accounts the mailbox is on for, written as `CHORD_RELAY_ACCOUNTS` is. The CDK app sets it from `messageAccounts`; unset, it is `off` for every account. |

@@ -109,7 +109,8 @@ async fn work(app: &App, table: &str, now: u64, started: Instant, max: usize, ru
                 return;
             }
             run.visited += 1;
-            match visit(app, table, item, now).await {
+            // A run takes most of a minute, so each visit reads the time.
+            match visit(app, table, item, app.clock.now()).await {
                 Ok(true) => run.deleted += 1,
                 Ok(false) => run.left += 1,
                 Err(error) => {
@@ -244,8 +245,8 @@ async fn visit_message(app: &App, table: &str, account: &Id, id: &Id, now: u64) 
     let items = if gone {
         if let Some(parts) = &message.parts {
             app.storage.delete_many(&parts.keys(account, id)).await?;
-            if now < parts.puts_until {
-                let until = parts.puts_until;
+            let until = parts.settled();
+            if now < until {
                 let again = message.replace_until(table, account, &message, until)?;
                 notifications::commit(app, vec![again]).await?;
                 return Ok(false);
@@ -255,10 +256,7 @@ async fn visit_message(app: &App, table: &str, account: &Id, id: &Id, now: u64) 
     } else {
         let next = message.clone().at(now);
         if next.is_open() {
-            match arrived(app, table, account, &message, now).await? {
-                Some(items) => items,
-                None => vec![next.replace(table, account, &message, now)?],
-            }
+            arriving(app, table, account, &message, now).await?
         } else {
             messages::end(table, account, &message, &next, counted, now)?
         }
@@ -267,40 +265,44 @@ async fn visit_message(app: &App, table: &str, account: &Id, id: &Id, now: u64) 
     Ok(notifications::commit(app, items).await? && gone)
 }
 
-/// The items that let an arriving message wait, when all of its parts are
-/// there. The phone's app may never have run since it put the last of them.
-async fn arrived(
+/// The items a visit to an open message writes: those that let an arriving
+/// one wait when all of its parts are there, since the phone's app may never
+/// have run after it put the last of them, and otherwise the message with
+/// the parts found and its next visit.
+async fn arriving(
     app: &App,
     table: &str,
     account: &Id,
     message: &StoredMessage,
     now: u64,
-) -> Result<Option<Vec<TransactWriteItem>>> {
-    let Some(parts) = &message.parts else {
-        return Ok(None);
-    };
-    if message.state != MessageState::Arriving {
-        return Ok(None);
+) -> Result<Vec<TransactWriteItem>> {
+    let mut next = message.clone();
+    if message.state == MessageState::Arriving
+        && !message.is_closing(now)
+        && let Some(parts) = &message.parts
+    {
+        let parts = parts.look(app, account, &message.id, now).await?;
+        let all_found = parts.all_found();
+        next.parts = Some(parts);
+        if all_found {
+            let key = vec![message.arriving_key(account)];
+            let items = store::batch_get_in(app, table, key).await?;
+            // Without the item it ended or began to wait since it was read.
+            if let Some(item) = items.first() {
+                let (sealed, signature) = messages::sealed_from_item(item)?;
+                let (_, items) =
+                    next.arrive(table, account, message, (&sealed, &signature), now)?;
+                return Ok(items);
+            }
+        }
     }
-    let objects = parts.objects(account, &message.id);
-    if !app.storage.hold(objects).await?.iter().all(|held| *held) {
-        return Ok(None);
-    }
-    let key = vec![message.arriving_key(account)];
-    let items = store::batch_get_in(app, table, key).await?;
-    // It ended or began to wait since it was read.
-    let Some(item) = items.first() else {
-        return Ok(None);
-    };
-    let (sealed, signature) = messages::sealed_from_item(item)?;
-    let (_, items) = message.arrive(table, account, (&sealed, &signature), now)?;
-    Ok(Some(items))
+    Ok(vec![next.replace(table, account, message, now)?])
 }
 
 /// Deletes the parts of a message that has ended, and says whether that is
-/// all there is to do now. While a phone's address may still put one, they
-/// are deleted again once it can't, and only then does the message no longer
-/// name them.
+/// all there is to do now. While a PUT begun through a phone's address may
+/// still end, they are deleted again once none can, and only then does the
+/// message no longer name them.
 async fn delete_parts(
     app: &App,
     table: &str,
@@ -314,8 +316,8 @@ async fn delete_parts(
     let keys = parts.keys(account, &message.id);
     app.storage.delete_many(&keys).await?;
     let mut next = message.clone();
-    let due = if now < parts.puts_until {
-        parts.puts_until
+    let due = if now < parts.settled() {
+        parts.settled()
     } else {
         next.parts = None;
         next.expires

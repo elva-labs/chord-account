@@ -156,7 +156,7 @@ async fn visit(app: &App, key: &Item, now: u64, max: usize) -> Result<Visit> {
     let pk = key.str("pk")?;
     let sk = key.str("sk")?;
     if let Some(account) = pk.strip_prefix("PURGE#") {
-        return purge(app, pk, &parse_account(account)?, max).await;
+        return purge(app, pk, &parse_account(account)?, now, max).await;
     }
     let account = parse_account(pk.strip_prefix("ACCOUNT#").unwrap_or(pk))?;
     // The index is read eventually consistent, so the item is read again.
@@ -583,9 +583,10 @@ async fn list_from(
 
 /// A deleted account: up to `max` of its objects and items, its notification
 /// events and messages included, then the `PURGE` item once a visit finds
-/// nothing left. The items go without a condition, since with `META` gone
+/// nothing left and every PUT begun before the deletion has ended. The items
+/// go without a condition, since with `META` gone
 /// nothing writes to the partition.
-async fn purge(app: &App, purge_pk: &str, account: &Id, max: usize) -> Result<Visit> {
+async fn purge(app: &App, purge_pk: &str, account: &Id, now: u64, max: usize) -> Result<Visit> {
     let mut found = 0;
     for prefix in storage::account_prefixes(&account.to_string()) {
         let mut after = None;
@@ -628,6 +629,15 @@ async fn purge(app: &App, purge_pk: &str, account: &Id, max: usize) -> Result<Vi
     }
     let key = store::key(purge_pk, PURGE);
     if found == 0 {
+        let item = store::get(app, key.clone()).await?;
+        let until = item.map(|item| item.opt_num("until")).transpose()?;
+        if let Some(until) = until.flatten().filter(|until| now < *until) {
+            let mut expr = Expr::default();
+            let (pk, due) = (expr.name("pk"), expr.name("sweep_due"));
+            let set = format!("SET {due} = {}", expr.value(store::n(until)));
+            update(app, key, set, format!("attribute_exists({pk})"), expr).await?;
+            return Ok(Visit::Done);
+        }
         let delete = Delete::builder()
             .table_name(&app.config.table)
             .set_key(Some(key))

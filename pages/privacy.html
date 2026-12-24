@@ -64,7 +64,7 @@
       <ul>
         <li>For each message: a random id, which phone wrote it and to which computer, when it was written, sent and collected, whether it waits, was collected, taken back, refused or ran out of time, whether you asked for it back after it was collected, its size and a checksum. If the computer refused it, the reason too, encrypted.</li>
         <li>While the message waits: the message itself, encrypted, and the phone's signature on it. Both are deleted when the computer collects or refuses the message, when you take it back and when its time runs out.</li>
-        <li>For the images in a message: the images themselves, encrypted and cut into parts, with the number of parts and the size and checksum of each. They are deleted within minutes of when the message is.</li>
+        <li>For the images in a message: the images themselves, encrypted and cut into parts, with the number of parts and the size and checksum of each. They are there from when your phone sends them, also while some are still missing. They are deleted after the message is, usually within minutes. One that was still being sent when the message ended is deleted within a few hours. Behind that, the storage itself clears away what is older than 7 days, at no exact hour.</li>
         <li>How many messages your account sent in its latest minute and that day, and how many wait and their size.</li>
       </ul>
       <p>What you wrote, your images and which session they are for are encrypted, and only your devices can open them. The server can tell that a message has images and about how large they are together. The server sees that a phone of yours wrote to a computer of yours and when, and from what that computer syncs just after it can often tell which session the message was for.</p>
@@ -105,12 +105,12 @@
         <li>An upload that was never finished: about a day.</li>
         <li>Request counts: two hours.</li>
         <li>A notification event: until it expires, and 24 hours at most. A message to a phone, with your account id, the event's id and the phone's id: 15 minutes, or a day if it could not be sent.</li>
-        <li>A message from your phone to a computer, with its images: until the computer collects or refuses it or you take it back, and at most 3 days from when you wrote it. That it was sent, by which phone, to which computer and when, without its contents: 30 days more.</li>
+        <li>A message from your phone to a computer: until the computer collects or refuses it or you take it back, and at most 3 days from when you wrote it. Its images: until the message is deleted and any sending of them that had begun has ended, usually minutes and at most a few hours later. If not all of the images arrived, those that did are kept for the 3 days, unless you take the message back. Messages and images from a phone or to a computer that was removed: up to a day after the removal, and a few hours more for an image still being sent. That it was sent, by which phone, to which computer and when, without its contents: 30 days more.</li>
       </ul>
       <p>Removal after these periods can take up to a few days longer. <mark class="todo">[database and file backups, and log retention, if any]</mark></p>
 
       <h2>Deleting your account</h2>
-      <p>You delete the account from Chord, after signing in again. The link to your GitHub account, the account and its keys are removed at once. Everything else it synced is removed within the hour. There is no grace period. Records of sign-in tokens are left to expire; they name only the random account id and cannot be used once the account is gone. Signing in later with the same GitHub account makes a new, empty account.</p>
+      <p>You delete the account from Chord, after signing in again. The link to your GitHub account, the account and its keys are removed at once. Everything else it synced is normally removed within two hours. An image or a part of a transcript that was still being sent when you deleted the account is removed when that sending has ended, within a few hours. There is no grace period. Records of sign-in tokens are left to expire; they name only the random account id and cannot be used once the account is gone. Signing in later with the same GitHub account makes a new, empty account.</p>
       <p>Your machines and phones keep their own local copies, which deleting the account does not touch.</p>
 
       <h2>Exporting your data</h2>

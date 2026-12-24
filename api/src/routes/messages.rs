@@ -43,7 +43,8 @@ const AHEAD: u64 = DAY;
 /// Takes a message from the phone that signed it. A request sent again is
 /// answered with the message as it is now. One with parts arrives until all
 /// of them are there, and each answer until then has an address for every
-/// part that is missing.
+/// part that is missing. Sent again while it arrives, it has S3 asked for
+/// parts, so it counts towards a limit.
 pub async fn deposit(app: &App, request: &Request) -> Result<Response> {
     let request: DepositMessage = request.json().map_err(|_| unreadable())?;
     let account = request.account_id;
@@ -77,6 +78,7 @@ pub async fn deposit(app: &App, request: &Request) -> Result<Response> {
         to: request.to,
         written: request.written,
     };
+    let mut counted = false;
     for attempt in 1..=ATTEMPTS {
         let place = Place::read(app, &account, &named, attempt).await?;
         place.signed_by_phone(&signed, &request.signature)?;
@@ -89,6 +91,19 @@ pub async fn deposit(app: &App, request: &Request) -> Result<Response> {
             if message.state != MessageState::Arriving {
                 return Response::json(201, &message.to_wire());
             }
+            if message.is_closing(place.now) {
+                let expired = message.ended(MessageState::Expired, place.now);
+                if commit(app, place.end(app, &account, &message, &expired)?).await? {
+                    return Response::json(201, &expired.to_wire());
+                }
+                continue;
+            }
+            if !counted {
+                counted = place.count_repeat(app, &account).await?;
+                if !counted {
+                    continue;
+                }
+            }
             match resume(app, &account, &place, &message, &request).await? {
                 Some(answer) => return Response::json(201, &answer),
                 None => continue,
@@ -97,6 +112,18 @@ pub async fn deposit(app: &App, request: &Request) -> Result<Response> {
         if let Some(expired) = place.too_old(&named)? {
             return Response::json(201, &expired.to_wire());
         }
+        if named
+            .message(&place, MessageState::Waiting)
+            .is_closing(place.now)
+        {
+            match place
+                .record(app, &account, &named, MessageState::Expired)
+                .await?
+            {
+                Some(message) => return Response::json(201, &message.to_wire()),
+                None => continue,
+            }
+        }
         let (state, parts) = if parts.is_empty() {
             (MessageState::Waiting, None)
         } else {
@@ -104,6 +131,8 @@ pub async fn deposit(app: &App, request: &Request) -> Result<Response> {
                 list: parts.clone(),
                 upload: storage::upload_id()?,
                 puts_until: place.now + URL_DEAD,
+                found: 0,
+                moved: place.now,
             };
             (MessageState::Arriving, Some(parts))
         };
@@ -123,7 +152,7 @@ pub async fn deposit(app: &App, request: &Request) -> Result<Response> {
         if commit(app, items).await? {
             tracing::info!("message deposited");
             if message.state == MessageState::Arriving {
-                let answer = with_uploads(app, &account, &message, place.now, |_| true).await?;
+                let answer = with_uploads(app, &account, &message, place.now).await?;
                 return Response::json(201, &answer);
             }
             place.hint(app, &account, &message.to).await;
@@ -181,14 +210,15 @@ async fn resume(
         .parts
         .as_ref()
         .ok_or_else(|| store::malformed("parts"))?;
-    let held = app
-        .storage
-        .hold(parts.objects(account, &message.id))
-        .await?;
+    let mut found = parts.look(app, account, &message.id, place.now).await?;
     let mut items = place.devices_exist(app, account, &Named::of(message))?;
-    if held.iter().all(|held| *held) {
+    if found.all_found() {
+        let next = StoredMessage {
+            parts: Some(found),
+            ..message.clone()
+        };
         let sealed = (&request.sealed, &request.signature);
-        let (waiting, arrive) = message.arrive(table, account, sealed, place.now)?;
+        let (waiting, arrive) = next.arrive(table, account, message, sealed, place.now)?;
         items.extend(arrive);
         if !commit(app, items).await? {
             return Ok(None);
@@ -200,40 +230,40 @@ async fn resume(
     // The time the addresses work until is written before they are given, so
     // the parts are deleted once more after it.
     if place.now + URL_SECONDS > parts.puts_until {
-        let next = StoredMessage {
-            parts: Some(Parts {
-                puts_until: place.now + URL_DEAD,
-                ..parts.clone()
-            }),
-            ..message.clone()
-        };
+        found.puts_until = place.now + URL_DEAD;
+        found.moved = place.now;
+    }
+    let changed = found != *parts;
+    let next = StoredMessage {
+        parts: Some(found),
+        ..message.clone()
+    };
+    if changed {
         items.push(next.replace(table, account, message, place.now)?);
         if !commit(app, items).await? {
             return Ok(None);
         }
     }
-    let missing = |at: usize| !held[at];
-    Ok(Some(
-        with_uploads(app, account, message, place.now, missing).await?,
-    ))
+    Ok(Some(with_uploads(app, account, &next, place.now).await?))
 }
 
-/// The arriving message with an address for each of its parts that is
-/// `missing`, by its place among them.
+/// The arriving message with an address for each of its parts that was not
+/// found. They are signed as of `now`, the time its `puts_until` is reckoned
+/// from.
 async fn with_uploads(
     app: &App,
     account: &Id,
     message: &StoredMessage,
     now: u64,
-    missing: impl Fn(usize) -> bool,
 ) -> Result<Message> {
     let mut answer = message.to_wire();
-    let objects = message
+    let parts = message
         .parts
         .as_ref()
-        .map(|parts| parts.objects(account, &message.id));
-    for (at, (key, object)) in objects.into_iter().flatten().enumerate() {
-        if !missing(at) {
+        .ok_or_else(|| store::malformed("parts"))?;
+    let objects = parts.objects(account, &message.id);
+    for (at, (key, object)) in objects.into_iter().enumerate() {
+        if parts.is_found(at) {
             continue;
         }
         let sha256 = object.sha256.ok_or_else(|| store::malformed("parts"))?;
@@ -271,7 +301,8 @@ pub async fn part(ctx: &Context<'_>, id: Id, number: &str) -> Result<Response> {
         .checked_sub(1)
         .and_then(|at| keys.get(at))
         .ok_or_else(not_found)?;
-    Response::ok(&app.storage.presign_get(key, now).await?)
+    let life = storage::PART_URL_SECONDS;
+    Response::ok(&app.storage.presign_get(key, now, life).await?)
 }
 
 /// Takes a message back for the phone that wrote it. One the service has not
@@ -305,7 +336,7 @@ pub async fn take_back(app: &App, request: &Request, id: Id) -> Result<Response>
         let mut next = message.clone();
         let items = match message.state {
             MessageState::Arriving | MessageState::Waiting => {
-                next.end(MessageState::TakenBack, place.now);
+                next = message.ended(MessageState::TakenBack, place.now);
                 place.end(app, &account, &message, &next)?
             }
             MessageState::Taken if !message.take_back => {
@@ -372,11 +403,10 @@ pub async fn claim(ctx: &Context<'_>, id: Id) -> Result<Response> {
             }
             return Response::ok(&message.to_wire());
         }
-        if message.parts.is_some() && !request.parts_read {
+        let taken = message.ended(MessageState::Taken, place.now);
+        if message.parts.is_some() && !request.parts_read && taken.state == MessageState::Taken {
             return Response::ok(&message.to_wire());
         }
-        let mut taken = message.clone();
-        taken.end(MessageState::Taken, place.now);
         if commit(app, place.end(app, &account, &message, &taken)?).await? {
             return Response::ok(&taken.to_wire());
         }
@@ -420,9 +450,10 @@ pub async fn refuse(ctx: &Context<'_>, id: Id) -> Result<Response> {
         if !message.is_open() {
             return Response::ok(&message.to_wire());
         }
-        let mut refused = message.clone();
-        refused.end(MessageState::Refused, place.now);
-        refused.reason = Some(request.reason.clone());
+        let mut refused = message.ended(MessageState::Refused, place.now);
+        if refused.state == MessageState::Refused {
+            refused.reason = Some(request.reason.clone());
+        }
         if commit(app, place.end(app, &account, message, &refused)?).await? {
             return Response::ok(&refused.to_wire());
         }
@@ -470,7 +501,8 @@ async fn collectable(
     let account = ctx.account();
     let (generation, now) = (ctx.caller.meta.generation, ctx.now());
     let devices = store::load_device_ids(ctx.app, &account).await?;
-    let collects_parts = ctx.caller.device()?.collects_parts;
+    let device = ctx.caller.device()?;
+    let collects_parts = device.collects_messages && device.collects_parts;
     store::collect_in(
         ctx.app,
         mailbox::table(ctx.app)?,
@@ -745,8 +777,9 @@ impl Place {
     }
 
     /// Records that a message the account does not hold has ended as
-    /// `state`, for a deposit that comes later. `None` when something the
-    /// place was read with has changed.
+    /// `state`, for a deposit that comes later, or as expired when its time
+    /// is about to run out. `None` when something the place was read with has
+    /// changed.
     async fn record(
         &self,
         app: &App,
@@ -760,10 +793,28 @@ impl Place {
         if let Some(expired) = self.too_old(named)? {
             return Ok(Some(expired));
         }
-        let mut message = named.message(self, state);
-        message.end(state, self.now);
+        let message = named
+            .message(self, MessageState::Waiting)
+            .ended(state, self.now);
         let items = self.begin(app, account, &message, None)?;
         Ok(commit(app, items).await?.then_some(message))
+    }
+
+    /// Counts the deposit of an arriving message sent again. False when the
+    /// count has changed since the place was read.
+    async fn count_repeat(&self, app: &App, account: &Id) -> Result<bool> {
+        let table = mailbox::table(app)?;
+        // The deposit made the count, and it stays while a message arrives.
+        let Some(tally) = &self.tally else {
+            return Ok(true);
+        };
+        let counted = Tally::add_repeat(table, account, tally, self.now, Room::of(app))
+            .inspect_err(|error| {
+                if error.body.error == ErrorCode::RateLimited {
+                    tracing::info!("message refused by a limit");
+                }
+            })?;
+        commit(app, vec![counted]).await
     }
 
     /// The items that put a new message and count it, with `size` its bytes

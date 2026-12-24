@@ -2,8 +2,9 @@
 //! stands in for it in tests.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::presigning::PresigningConfig;
@@ -15,8 +16,19 @@ use tokio::task::JoinSet;
 
 use crate::error::{ApiError, Result};
 
-/// How long a presigned URL lives.
+/// How long a presigned URL lives, but for one to read a part of a message.
 pub const URL_SECONDS: u64 = 15 * 60;
+
+/// How long a URL to read a part of a message lives. It works on after the
+/// message was taken back or its time ran out, so it lives only as long as a
+/// slow computer needs to begin the download. S3 lets one that has begun
+/// finish.
+pub const PART_URL_SECONDS: u64 = 2 * 60;
+
+/// How long after its URL expired a PUT may still end. S3 checks a URL when
+/// the PUT begins, and in an hour the largest part of a message arrives at
+/// 256 bytes a second.
+pub const PUT_SECONDS: u64 = 60 * 60;
 
 /// The most keys one `DeleteObjects` takes.
 pub const DELETE_KEYS: usize = 1_000;
@@ -60,7 +72,10 @@ pub enum Storage {
 /// `DeleteObjects`, and lists what it holds at once, so tests that use it do
 /// not cover those.
 #[derive(Debug, Clone, Default)]
-pub struct Memory(Arc<Mutex<BTreeMap<String, Object>>>);
+pub struct Memory {
+    objects: Arc<Mutex<BTreeMap<String, Object>>>,
+    looks: Arc<AtomicUsize>,
+}
 
 impl Memory {
     pub fn put(&self, key: &str, object: Object) {
@@ -71,14 +86,20 @@ impl Memory {
         self.objects().keys().cloned().collect()
     }
 
+    /// How many times it was asked for an object.
+    pub fn looks(&self) -> usize {
+        self.looks.load(Ordering::SeqCst)
+    }
+
     fn objects(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Object>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.objects.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Storage {
     /// A PUT that S3 accepts only with this length and SHA-256, and the
-    /// headers that go with it.
+    /// headers that go with it. It is signed as of `now`, so it expires
+    /// exactly [`URL_SECONDS`] later, however long the request has run.
     pub async fn presign_put(
         &self,
         key: &str,
@@ -96,7 +117,7 @@ impl Storage {
                     .key(key)
                     .content_length(i64::try_from(size).map_err(ApiError::internal)?)
                     .checksum_sha256(checksum)
-                    .presigned(presigning()?)
+                    .presigned(presigning(now, URL_SECONDS)?)
                     .await?;
                 Ok(Upload {
                     url: request.uri().to_owned(),
@@ -118,15 +139,16 @@ impl Storage {
         }
     }
 
-    pub async fn presign_get(&self, key: &str, now: u64) -> Result<Download> {
-        let expires = now + URL_SECONDS;
+    /// A GET signed as of `now` that S3 lets begin for `life` seconds.
+    pub async fn presign_get(&self, key: &str, now: u64, life: u64) -> Result<Download> {
+        let expires = now + life;
         match self {
             Self::S3 { client, bucket } => {
                 let request = client
                     .get_object()
                     .bucket(bucket)
                     .key(key)
-                    .presigned(presigning()?)
+                    .presigned(presigning(now, life)?)
                     .await?;
                 Ok(Download {
                     url: request.uri().to_owned(),
@@ -211,10 +233,13 @@ impl Storage {
                     .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
                 Ok(Look::Found(Object { size, sha256 }))
             }
-            Self::Memory(memory) => Ok(memory
-                .objects()
-                .get(key)
-                .map_or(Look::Missing, |object| Look::Found(*object))),
+            Self::Memory(memory) => {
+                memory.looks.fetch_add(1, Ordering::SeqCst);
+                Ok(memory
+                    .objects()
+                    .get(key)
+                    .map_or(Look::Missing, |object| Look::Found(*object)))
+            }
         }
     }
 
@@ -321,8 +346,12 @@ impl Storage {
     }
 }
 
-fn presigning() -> Result<PresigningConfig> {
-    PresigningConfig::expires_in(Duration::from_secs(URL_SECONDS)).map_err(ApiError::internal)
+fn presigning(now: u64, life: u64) -> Result<PresigningConfig> {
+    PresigningConfig::builder()
+        .start_time(UNIX_EPOCH + Duration::from_secs(now))
+        .expires_in(Duration::from_secs(life))
+        .build()
+        .map_err(ApiError::internal)
 }
 
 /// The key of a segment's object, in the `life` of its session's
@@ -460,6 +489,7 @@ mod tests {
             STANDARD.encode([1; 32])
         );
         assert!(upload.url.contains("X-Amz-Expires=900"));
+        assert!(upload.url.contains("X-Amz-Date=19700101T000140Z"));
         assert_eq!(upload.expires, 100 + URL_SECONDS);
         for name in signed {
             assert!(
@@ -467,6 +497,14 @@ mod tests {
                 "{name} is signed but not returned"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_get_begins_within_its_life_from_when_it_was_asked_for() {
+        let download = s3().presign_get("m/a/b/1-u", 100, 120).await.unwrap();
+        assert!(download.url.contains("X-Amz-Expires=120"));
+        assert!(download.url.contains("X-Amz-Date=19700101T000140Z"));
+        assert_eq!(download.expires, 220);
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@ use crate::messages;
 use crate::notifications;
 use crate::rate;
 use crate::removals;
+use crate::storage::PUT_SECONDS;
 use crate::store::{self, Expr, KEYS, LINK, META, PURGE, SWEEP, StoredDevice};
 
 /// A deletion needs a sign-in at most this old.
@@ -245,7 +246,9 @@ pub async fn delete(ctx: &Context<'_>) -> Result<Response> {
     }
     let mut purge = store::key(store::purge_pk(&account), PURGE);
     purge.insert("sweep_pk".into(), store::s(SWEEP));
-    purge.insert("sweep_due".into(), store::n(ctx.now() + store::URL_DEAD));
+    let dead = ctx.now() + store::URL_DEAD;
+    purge.insert("sweep_due".into(), store::n(dead));
+    purge.insert("until".into(), store::n(dead + PUT_SECONDS));
     items.push(
         TransactWriteItem::builder()
             .put(

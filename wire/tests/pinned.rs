@@ -2800,10 +2800,10 @@ fn messages() {
     reads("{}", &MessagePage::default());
     assert_eq!(MESSAGE_SECONDS, 259_200);
     assert_eq!(MESSAGE_RECORD_SECONDS, 2_592_000);
-    assert_eq!(MESSAGE_PARTS, 64);
+    assert_eq!(MESSAGE_PARTS, 24);
     assert_eq!(MESSAGE_PART_BYTES, 921_600);
     assert_eq!(MESSAGE_PART_CONTENT_BYTES, 917_503);
-    assert_eq!(MESSAGE_BYTES, 33_554_432);
+    assert_eq!(MESSAGE_BYTES, 16_777_216);
 }
 
 #[test]

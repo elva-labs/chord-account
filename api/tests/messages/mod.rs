@@ -13,6 +13,8 @@ use super::*;
 mod parts;
 
 const MINUTE: u64 = 60;
+/// How long before its time runs out a message can only expire.
+const CLOSING: u64 = 75;
 const MESSAGES: &str = "/v1/messages";
 const COMPUTER: u8 = 1;
 const OTHER_COMPUTER: u8 = 2;
@@ -82,6 +84,14 @@ impl Account {
             signature: unsigned(),
         };
         signed(message)
+    }
+
+    /// The same, written at `written`.
+    fn letter_of(&self, n: u8, written: u64) -> DepositMessage {
+        signed(DepositMessage {
+            written,
+            ..self.letter(n)
+        })
     }
 
     async fn deposit(&self, message: &DepositMessage) -> Answer {
@@ -404,8 +414,8 @@ async fn deposits_of_the_wrong_form_or_signature() {
             ..letter.clone()
         })
     };
-    let mut over = vec![MESSAGE_PART_BYTES; 36];
-    over.push(MESSAGE_BYTES - 36 * MESSAGE_PART_BYTES - 100 + 1);
+    let mut over = vec![MESSAGE_PART_BYTES; 18];
+    over.push(MESSAGE_BYTES - 18 * MESSAGE_PART_BYTES - 100 + 1);
     let mut version = envelope(1, 100);
     version.0[0] = 2;
     for (message, status, code) in [
@@ -951,6 +961,47 @@ async fn a_message_at_its_expiry() {
 }
 
 #[tokio::test]
+async fn a_message_about_to_expire() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    // Read just before its time runs out, a claim, a take-back or a refusal
+    // could commit after someone was told that the message expired. Each
+    // ends it as expired instead, held or not.
+    let letters = [1, 2, 3, 4, 5, 6].map(|n| account.letter(n));
+    for letter in &letters[..4] {
+        account.deposit(letter).await.ok::<Message>(201);
+    }
+    account.app.clock.advance(MESSAGE_SECONDS - CLOSING - 1);
+    let taken: Message = account.claim(&letters[0]).await.ok(200);
+    assert_eq!(taken.state, MessageState::Taken);
+    account.app.clock.advance(1);
+    assert_eq!(account.standing(2).await, Some(MessageState::Waiting));
+    assert_eq!(account.collected().await.len(), 3);
+    for answer in [
+        account.claim(&letters[1]).await.ok::<Message>(200),
+        account.take_back(&letters[2]).await.ok(200),
+        account.refuse_as(COMPUTER, &letters[3]).await.ok(200),
+        account.claim(&letters[4]).await.ok(200),
+        account.take_back(&letters[5]).await.ok(200),
+        account.deposit(&account.letter_of(7, NOW)).await.ok(201),
+    ] {
+        assert_eq!(answer.state, MessageState::Expired);
+        assert_eq!(answer.reason, None);
+    }
+    assert_eq!(account.collected().await, []);
+    assert_eq!(account.tally().await[1..], [0, 0]);
+    // Whoever asks from then on hears the same.
+    account.app.clock.advance(CLOSING);
+    for (n, letter) in (2..).zip(&letters[1..]) {
+        assert_eq!(account.standing(n).await, Some(MessageState::Expired));
+        let late: Message = account.deposit(letter).await.ok(201);
+        assert_eq!(late.state, MessageState::Expired);
+    }
+    assert_eq!(account.standing(1).await, Some(MessageState::Taken));
+}
+
+#[tokio::test]
 async fn messages_written_long_ago_or_ahead() {
     let Some(account) = mailbox(&[]).await else {
         return;
@@ -978,7 +1029,7 @@ async fn messages_written_long_ago_or_ahead() {
     // Just within both, it waits until its time from when it was written has
     // passed. Written ahead, it waits no longer than from the deposit.
     for (n, at, expires) in [
-        (1, NOW - MESSAGE_SECONDS + 1, NOW + 1),
+        (1, NOW - MESSAGE_SECONDS + CLOSING + 1, NOW + CLOSING + 1),
         (2, NOW + DAY, NOW + MESSAGE_SECONDS),
     ] {
         let message: Message = account.deposit(&written(n, at)).await.ok(201);
@@ -997,14 +1048,14 @@ async fn a_message_deposited_long_after_it_was_written() {
         return;
     };
     let letter = account.letter(1);
-    account.app.clock.advance(MESSAGE_SECONDS - MINUTE);
+    account.app.clock.advance(MESSAGE_SECONDS - 2 * MINUTE);
     let waiting: Message = account.deposit(&letter).await.ok(201);
     assert_eq!(waiting.expires, NOW + MESSAGE_SECONDS);
-    account.app.clock.advance(MINUTE - 1);
+    account.app.clock.advance(2 * MINUTE - 1);
     let collected = account.collected().await;
     assert_eq!(collected.len(), 1);
     assert_eq!(collected[0].expires, waiting.expires);
-    // A minute after its deposit it is too old to be given to anyone.
+    // Two minutes after its deposit it is too old to be given to anyone.
     account.app.clock.advance(1);
     assert_eq!(account.collected().await, []);
     let late: Message = account.claim(&letter).await.ok(200);
@@ -1248,7 +1299,7 @@ async fn a_deleted_accounts_messages() {
         .await
         .error(401, ErrorCode::DeviceRevoked);
 
-    account.app.clock.advance(URL_DEAD);
+    account.app.clock.advance(URL_DEAD + PUT_SECONDS);
     let purge_pk = format!("PURGE#{}", account.id);
     let mut visits = 0;
     while account.item(&purge_pk, "PURGE").await.is_some() {

@@ -9,8 +9,8 @@
 
 use aws_sdk_dynamodb::types::{AttributeValue, Delete, TransactWriteItem};
 use chord_account_wire::{
-    Bytes, HybridSignature, Id, MESSAGE_RECORD_SECONDS, Message, MessageState, MessagesCapability,
-    MessagesState, Sha256,
+    Bytes, HybridSignature, Id, MESSAGE_PARTS, MESSAGE_RECORD_SECONDS, Message, MessageState,
+    MessagesCapability, MessagesState, Sha256,
 };
 
 use crate::App;
@@ -23,11 +23,17 @@ use crate::store::{self, Attrs, DAY, Expr, Item, malformed};
 pub const MESSAGE_PREFIX: &str = "MESSAGE#";
 const ARRIVING_PREFIX: &str = "ARRIVING#";
 const COUNT: &str = "COUNT";
-/// The seconds between two looks for the parts of an arriving message, while
-/// the phone's addresses for them work.
+/// The least seconds between two looks for the parts of an arriving message.
 const ARRIVING_LOOK: u64 = 60;
+/// How long before an open message's time runs out nothing but its expiry is
+/// begun, so that no write begun before can commit after it. It is more than
+/// the 29 seconds a request may take and the 60 a run of the inbox worker
+/// may, with room for clocks that differ.
+const CLOSING: u64 = 75;
 /// DynamoDB's own expiry of an item comes this long after its end.
 const TTL_AFTER_END: u64 = 3600;
+/// Begins the names of the attributes that count deposits sent again.
+const AGAIN: &str = "again_";
 /// The seconds after which a phone tries again while the mailbox is full.
 const FULL_RETRY: u64 = 300;
 
@@ -135,7 +141,15 @@ pub struct Parts {
     pub upload: String,
     /// When the last address given to put one no longer works.
     pub puts_until: u64,
+    /// Those whose objects were seen, a bit for each from the lowest. An
+    /// object stays as it was seen until the message ends.
+    pub found: u64,
+    /// When something last happened to them: the message was deposited,
+    /// addresses were given or one was found.
+    pub moved: u64,
 }
+
+const _: () = assert!(MESSAGE_PARTS <= u64::BITS as usize);
 
 impl Parts {
     /// The objects, in the order of the parts, by their keys.
@@ -152,6 +166,40 @@ impl Parts {
                 (key, object)
             })
             .collect()
+    }
+
+    pub fn is_found(&self, at: usize) -> bool {
+        self.found & (1 << at) != 0
+    }
+
+    pub fn all_found(&self) -> bool {
+        (0..self.list.len()).all(|at| self.is_found(at))
+    }
+
+    /// These parts with those marked that are there now. S3 is asked only
+    /// for the ones that were not found before.
+    pub async fn look(&self, app: &App, account: &Id, message: &Id, now: u64) -> Result<Self> {
+        let (asked, objects): (Vec<usize>, Vec<_>) = self
+            .objects(account, message)
+            .into_iter()
+            .enumerate()
+            .filter(|(at, _)| !self.is_found(*at))
+            .unzip();
+        let held = app.storage.hold(objects).await?;
+        let mut next = self.clone();
+        for (at, _) in asked.iter().zip(held).filter(|(_, held)| *held) {
+            next.found |= 1 << at;
+        }
+        if next.found != self.found {
+            next.moved = now;
+        }
+        Ok(next)
+    }
+
+    /// When every PUT begun through one of the addresses has ended, so that
+    /// a deletion then is the last one needed.
+    pub fn settled(&self) -> u64 {
+        self.puts_until.saturating_add(storage::PUT_SECONDS)
     }
 
     pub fn keys(&self, account: &Id, message: &Id) -> Vec<String> {
@@ -197,6 +245,8 @@ impl StoredMessage {
                 list,
                 upload: item.str("upload")?.to_owned(),
                 puts_until: item.num("puts_until")?,
+                found: item.num("found")?,
+                moved: item.num("moved")?,
             })
         };
         Ok(Self {
@@ -231,17 +281,18 @@ impl StoredMessage {
         matches!(self.state, MessageState::Arriving | MessageState::Waiting)
     }
 
-    /// When the inbox worker visits the message next: at its end, while it is
-    /// open every day until then, and while its parts can arrive every
-    /// minute. One that has ended is visited at once for its parts.
+    /// When the inbox worker visits the message next: at its end, and while it
+    /// is open every day until then. One that arrives is visited again after
+    /// as long as nothing has happened to its parts, from a minute to a day.
+    /// One that has ended is visited at once for its parts.
     fn due(&self, now: u64) -> u64 {
         if self.is_open() {
-            let arrives = self.state == MessageState::Arriving
-                && self
-                    .parts
-                    .as_ref()
-                    .is_some_and(|parts| now < parts.puts_until);
-            let next = if arrives { ARRIVING_LOOK } else { DAY };
+            let next = match &self.parts {
+                Some(parts) if self.state == MessageState::Arriving => {
+                    now.saturating_sub(parts.moved).clamp(ARRIVING_LOOK, DAY)
+                }
+                _ => DAY,
+            };
             self.expires.min(now + next)
         } else if self.parts.is_some() {
             now
@@ -276,6 +327,8 @@ impl StoredMessage {
             item.insert("parts".into(), parts_attr(&parts.list));
             item.insert("upload".into(), store::s(&parts.upload));
             item.insert("puts_until".into(), store::n(parts.puts_until));
+            item.insert("found".into(), store::n(parts.found));
+            item.insert("moved".into(), store::n(parts.moved));
         }
         let end = if self.is_open() {
             self.expires.saturating_add(MESSAGE_RECORD_SECONDS)
@@ -316,6 +369,23 @@ impl StoredMessage {
             self.end(MessageState::Expired, ran_out);
         }
         self
+    }
+
+    /// Whether the message is open and its time so near its end that all a
+    /// request may still do is let it expire.
+    pub fn is_closing(&self, now: u64) -> bool {
+        self.is_open() && now.saturating_add(CLOSING) >= self.expires
+    }
+
+    /// The open message as `state` ends it at `now`, or as expired when its
+    /// time is about to run out.
+    pub fn ended(&self, state: MessageState, now: u64) -> Self {
+        if self.is_closing(now) {
+            return self.clone().at(self.expires);
+        }
+        let mut ended = self.clone();
+        ended.end(state, now);
+        ended
     }
 
     /// Ends the message at `now`. How it ended is kept at least until a copy
@@ -389,7 +459,9 @@ impl StoredMessage {
         let puts_until = match &self.parts {
             Some(parts) => {
                 let read = expr.value(store::n(parts.puts_until));
-                format!("{puts_until} = {read}")
+                let moved = expr.name("moved");
+                let moved_read = expr.value(store::n(parts.moved));
+                format!("{puts_until} = {read} AND {moved} = {moved_read}")
             }
             None => format!("attribute_not_exists({puts_until})"),
         };
@@ -456,12 +528,14 @@ impl StoredMessage {
         }
     }
 
-    /// The items that let the arriving message `self` wait, now that all of
-    /// its parts are there, and the message as it then is.
+    /// The items that let the arriving message `self` wait in the place of
+    /// `read`, now that all of its parts are there, and the message as it
+    /// then is.
     pub fn arrive(
         &self,
         table: &str,
         account: &Id,
+        read: &Self,
         sealed: (&Bytes, &HybridSignature),
         now: u64,
     ) -> Result<(Self, Vec<TransactWriteItem>)> {
@@ -470,7 +544,7 @@ impl StoredMessage {
             ..self.clone()
         };
         let items = vec![
-            waiting.replace(table, account, self, now)?,
+            waiting.replace(table, account, read, now)?,
             waiting.put_mail(table, account, Some(sealed))?,
             self.delete_mail(table, account)?,
         ];
@@ -536,10 +610,12 @@ impl Room {
 }
 
 /// The `COUNT` item: the messages the account began in the latest minute and
-/// UTC day, and those of its generation that wait, with their bytes.
+/// UTC day, the deposits of arriving messages sent again in the latest that
+/// had any, and the messages of its generation that wait, with their bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tally {
     rate: Count,
+    again: Option<Count>,
     generation: u64,
     pub waiting: u64,
     pub bytes: u64,
@@ -549,6 +625,10 @@ impl Tally {
     pub fn from_item(item: &Item) -> Result<Self> {
         Ok(Self {
             rate: Count::from_item(item)?,
+            again: item
+                .contains_key(&format!("{AGAIN}minute"))
+                .then(|| Count::from_attrs(item, AGAIN))
+                .transpose()?,
             generation: item.num("gen")?,
             waiting: item.num("waiting")?,
             bytes: item.num("bytes")?,
@@ -632,6 +712,47 @@ impl Tally {
             table,
             count_key(account),
             format!("SET {}{update}", set.join(", ")),
+            conditions.join(" AND "),
+            expr,
+        )
+    }
+
+    /// The write that counts the deposit of an arriving message sent again,
+    /// on the condition that no other was counted since `read`. Each has S3
+    /// asked for parts, so past the rates of new messages it is refused with
+    /// the seconds until there is room.
+    pub fn add_repeat(
+        table: &str,
+        account: &Id,
+        read: &Self,
+        now: u64,
+        room: Room,
+    ) -> Result<TransactWriteItem> {
+        let next = Count::next(read.again.as_ref(), now, room.per_minute, room.per_day)
+            .map_err(ApiError::rate_limited)?;
+        let mut expr = Expr::default();
+        let mut set = Vec::new();
+        for (name, value) in next.fields() {
+            let name = expr.name(&format!("{AGAIN}{name}"));
+            set.push(format!("{name} = {}", expr.value(store::n(value))));
+        }
+        let mut conditions = vec![format!("attribute_exists({})", expr.name("pk"))];
+        match &read.again {
+            None => {
+                let minute = expr.name(&format!("{AGAIN}minute"));
+                conditions.push(format!("attribute_not_exists({minute})"));
+            }
+            Some(again) => {
+                for (name, value) in again.fields() {
+                    let name = expr.name(&format!("{AGAIN}{name}"));
+                    conditions.push(format!("{name} = {}", expr.value(store::n(value))));
+                }
+            }
+        }
+        feed::update_in(
+            table,
+            count_key(account),
+            format!("SET {}", set.join(", ")),
             conditions.join(" AND "),
             expr,
         )
@@ -767,6 +888,8 @@ mod tests {
                 list: vec![part(1, 921_600), part(2, 45)],
                 upload: "the-upload".into(),
                 puts_until: NOW + 960,
+                found: 0b10,
+                moved: NOW,
             }),
             ..waiting()
         };
@@ -775,10 +898,12 @@ mod tests {
             assert_eq!(&StoredMessage::from_item(&item).unwrap(), message);
             item.num("due").unwrap()
         };
-        // Its parts are looked for every minute while they can be put, and
-        // then as any open message is visited.
+        // Its parts are looked for less often the longer none arrives, and
+        // no less than any open message is visited.
         assert_eq!(read_back(&message, NOW), NOW + 60);
-        assert_eq!(read_back(&message, NOW + 960), NOW + 960 + DAY);
+        assert_eq!(read_back(&message, NOW + 60), NOW + 120);
+        assert_eq!(read_back(&message, NOW + 960), NOW + 1_920);
+        assert_eq!(read_back(&message, NOW + 2 * DAY - 9), NOW + 3 * DAY - 9);
         let late = NOW + MESSAGE_SECONDS - 30;
         assert_eq!(read_back(&message, late), NOW + MESSAGE_SECONDS);
         // Once it has ended its parts go at once.
@@ -800,6 +925,13 @@ mod tests {
     fn a_message_waits_until_its_time_runs_out() {
         let ends = NOW + MESSAGE_SECONDS;
         assert_eq!(waiting().at(ends - 1), waiting());
+        // Just before, all that is still begun is its expiry.
+        assert!(!waiting().is_closing(ends - 76));
+        assert!(waiting().is_closing(ends - 75));
+        let taken = |now| waiting().ended(MessageState::Taken, now);
+        assert_eq!(taken(ends - 76).state, MessageState::Taken);
+        assert_eq!(taken(ends - 75), waiting().at(ends));
+        assert!(!taken(ends - 75).is_closing(ends - 75));
         let expired = waiting().at(ends);
         assert_eq!(expired.state, MessageState::Expired);
         assert_eq!(expired.expires, ends + MESSAGE_RECORD_SECONDS);

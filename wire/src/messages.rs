@@ -20,7 +20,7 @@ const _: () = assert!(MESSAGE_RECORD_SECONDS >= MESSAGE_SECONDS);
 pub const MESSAGE_ENVELOPE_BYTES: usize = 64 * 1024;
 
 /// The most parts of a message.
-pub const MESSAGE_PARTS: usize = 64;
+pub const MESSAGE_PARTS: usize = 24;
 
 /// The most bytes of one sealed part.
 pub const MESSAGE_PART_BYTES: u64 = 900 * 1024;
@@ -31,7 +31,7 @@ pub const MESSAGE_PART_BYTES: u64 = 900 * 1024;
 pub const MESSAGE_PART_CONTENT_BYTES: usize = 917_503;
 
 /// The most bytes of a message's envelope and its sealed parts together.
-pub const MESSAGE_BYTES: u64 = 32 * 1024 * 1024;
+pub const MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The bytes of every refusal's envelope, no more and no fewer.
 pub const REFUSAL_ENVELOPE_BYTES: usize = 512;

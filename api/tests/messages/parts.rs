@@ -8,6 +8,9 @@ use super::*;
 
 const PARTS: [u64; 3] = [921_600, 2_000, 45];
 const SIZE: u64 = 100 + 921_600 + 2_000 + 45;
+/// From when an address to put a part is given until no PUT begun through it
+/// can still end.
+const PUTS_OVER: u64 = URL_DEAD + PUT_SECONDS;
 
 /// The hash of the part `number` of the message `n`.
 fn part_hash(n: u8, number: usize) -> [u8; 32] {
@@ -163,7 +166,7 @@ async fn a_message_with_parts_from_deposited_to_taken() {
         let number = (number + 1).to_string();
         let download: Download = account.part(COMPUTER, 9, &number).await.ok(200);
         assert_eq!(download.url, format!("memory:get:{key}"));
-        assert_eq!(download.expires, NOW + 15 * MINUTE);
+        assert_eq!(download.expires, NOW + 2 * MINUTE);
     }
     for number in ["0", "4", "one", "-1"] {
         account
@@ -196,12 +199,16 @@ async fn a_message_with_parts_from_deposited_to_taken() {
         .await
         .error(404, ErrorCode::NotFound);
 
-    // The parts go with the next run, and once more when no address works.
+    // The parts go with the next run, and once more when a PUT that began
+    // just before the last address ran out has ended.
     account.work().await;
     assert!(account.bucket.keys().is_empty());
+    account.app.clock.advance(PUTS_OVER - 1);
+    account.work().await;
     account.put_parts(&album, &missing.uploads);
-    assert_eq!(account.work().await["visited"], 0);
-    account.app.clock.advance(URL_DEAD);
+    let item = account.mailbox_item(&stored(9)).await.unwrap();
+    assert!(item.contains_key("parts"));
+    account.app.clock.advance(1);
     account.work().await;
     assert!(account.bucket.keys().is_empty());
     let item = account.mailbox_item(&stored(9)).await.unwrap();
@@ -238,6 +245,13 @@ async fn an_upload_taken_up_again() {
     assert_eq!(again.uploads[0].upload.url, first.uploads[0].upload.url);
     assert_eq!(again.uploads[0].upload.expires, now + 15 * MINUTE);
     assert_eq!(puts_until().await, now + URL_DEAD);
+
+    // S3 is asked for each until it is seen, and not again.
+    let looks = account.bucket.looks();
+    assert_eq!(looks, 3);
+    let again: Message = account.deposit(&album).await.ok(201);
+    assert_eq!(numbers(&again.uploads), [1, 3]);
+    assert_eq!(account.bucket.looks(), looks + 2);
 
     // An object of another length or checksum is not the part.
     let key = again.uploads[0].upload.url.strip_prefix("memory:put:");
@@ -305,19 +319,109 @@ async fn parts_put_while_the_app_never_runs() {
         ["COUNT".to_owned(), mail(1), stored(1)]
     );
     assert_eq!(account.tally().await, [1, 1, SIZE]);
+}
 
-    // Once no address works the parts are looked for once a day.
-    let album = account.album(2);
+#[tokio::test]
+async fn parts_looked_for_less_often_while_none_arrives() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    let album = account.album(1);
     let answer: Message = account.deposit(&album).await.ok(201);
-    account.app.clock.advance(URL_DEAD);
-    account.work().await;
-    let item = account.mailbox_item(&stored(2)).await.unwrap();
+    // Each wait is as long as nothing has arrived, and a part that was seen
+    // is not asked for again.
+    let mut looks = account.bucket.looks();
+    let mut quiet = MINUTE;
+    let look = async |wait: u64, asked: usize, looks: &mut usize| {
+        account.app.clock.advance(wait - 1);
+        account.work().await;
+        assert_eq!(account.bucket.looks(), *looks);
+        account.app.clock.advance(1);
+        account.work().await;
+        *looks += asked;
+        assert_eq!(account.bucket.looks(), *looks);
+    };
+    look(MINUTE, 3, &mut looks).await;
+    for _ in 0..4 {
+        look(quiet, 3, &mut looks).await;
+        quiet *= 2;
+    }
+    account.put_parts(&album, &answer.uploads[..1]);
+    look(quiet, 3, &mut looks).await;
+    // One that arrived has the others looked for soon again.
+    look(MINUTE, 2, &mut looks).await;
+    look(MINUTE, 2, &mut looks).await;
+    account.put_parts(&album, &answer.uploads[1..]);
+    look(2 * MINUTE, 2, &mut looks).await;
+    assert_eq!(account.standing(1).await, Some(MessageState::Waiting));
+}
+
+#[tokio::test]
+async fn an_arriving_message_deposited_without_end() {
+    let limits = [
+        ("CHORD_LIMIT_MESSAGES_PER_MINUTE", "2"),
+        ("CHORD_LIMIT_MESSAGES_PER_DAY", "3"),
+    ];
+    let Some(account) = mailbox(&limits).await else {
+        return;
+    };
+    let (one, other) = (account.album(1), account.album(2));
+    for album in [&one, &other] {
+        account.deposit(album).await.ok::<Message>(201);
+    }
+    account.app.clock.advance(MINUTE / 4);
+    account.deposit(&one).await.ok::<Message>(201);
+    account.deposit(&other).await.ok::<Message>(201);
+    let looks = account.bucket.looks();
+    let refused = account.deposit(&one).await;
+    let refused = refused.error(429, ErrorCode::RateLimited);
     let now = account.app.clock.now();
-    assert_eq!(number(&item, "due"), Some(now + DAY));
-    account.put_parts(&album, &answer.uploads);
-    account.app.clock.advance(DAY);
+    let left = MINUTE - now % MINUTE;
+    assert_eq!(refused.retry_after, Some(left));
+    // S3 was not asked. New messages are counted apart, and one that waits
+    // is answered without S3.
+    assert_eq!(account.bucket.looks(), looks);
+    account.app.clock.advance(left);
+    let letter = account.deposited(3).await;
+    for _ in 0..4 {
+        account.deposit(&letter).await.ok::<Message>(201);
+    }
+    account.deposit(&one).await.ok::<Message>(201);
+    // The third was the day's last.
+    account.app.clock.advance(MINUTE);
+    let refused = account.deposit(&one).await;
+    let refused = refused.error(429, ErrorCode::RateLimited);
+    let now = account.app.clock.now();
+    assert_eq!(refused.retry_after, Some(DAY - now % DAY));
+    account.app.clock.advance(DAY - now % DAY);
+    account.deposit(&one).await.ok::<Message>(201);
+}
+
+#[tokio::test]
+async fn the_last_part_of_a_message_about_to_expire() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    account.collects_parts().await;
+    let albums = [1, 2, 3].map(|n| account.album(n));
+    for album in &albums {
+        let answer: Message = account.deposit(album).await.ok(201);
+        account.put_parts(album, &answer.uploads);
+    }
+    let looks = account.bucket.looks();
+    account.app.clock.advance(MESSAGE_SECONDS - CLOSING);
+    // The worker leaves it to run out, and a request ends it so.
     account.work().await;
-    assert_eq!(account.standing(2).await, Some(MessageState::Waiting));
+    assert_eq!(account.standing(1).await, Some(MessageState::Arriving));
+    let late: Message = account.deposit(&albums[0]).await.ok(201);
+    assert_eq!((late.state, late.uploads), (MessageState::Expired, vec![]));
+    let late: Message = account.claim(&albums[1]).await.ok(200);
+    assert_eq!(late.state, MessageState::Expired);
+    let late = account.claim_with_parts(&albums[2]).await;
+    assert_eq!(late.state, MessageState::Expired);
+    assert_eq!(account.bucket.looks(), looks);
+    account.work().await;
+    assert!(account.bucket.keys().is_empty());
 }
 
 #[tokio::test]
@@ -368,7 +472,7 @@ async fn the_parts_of_a_message_that_ends() {
     // Asked back while its parts are still to go, it stays asked back.
     let marked: Message = account.take_back(&album).await.ok(200);
     assert!(marked.take_back);
-    account.app.clock.advance(URL_DEAD);
+    account.app.clock.advance(PUTS_OVER);
     account.work().await;
     let marked: Message = account.take_back(&album).await.ok(200);
     assert!(marked.take_back);
@@ -406,12 +510,14 @@ async fn parts_of_what_the_account_no_longer_holds() {
         .error(404, ErrorCode::NotFound);
 
     // The one that arrives is found within a minute. Its item stays until no
-    // address works, so that what is put until then is deleted.
+    // PUT can still end, so that what is put until then is deleted.
     account.app.clock.advance(MINUTE);
     account.work().await;
     assert_eq!(account.bucket.keys().len(), 3);
+    account.app.clock.advance(PUTS_OVER - MINUTE - 1);
+    account.work().await;
     account.put_parts(&begun, &answer.uploads);
-    account.app.clock.advance(URL_DEAD);
+    account.app.clock.advance(1);
     account.work().await;
     assert_eq!(account.bucket.keys().len(), 3);
     assert_eq!(account.tally().await[1..], [1, SIZE]);
@@ -439,11 +545,18 @@ async fn the_sweep_and_the_parts() {
     account.sweep().await;
     assert_eq!(account.bucket.keys(), held);
 
-    // Those from before a reset go with the worker.
+    // Those from before a reset go with the worker, also one that a PUT begun
+    // before it puts an hour after its address ran out.
+    let album = account.album(2);
+    let answer: Message = account.deposit(&album).await.ok(201);
     let reset = account.call(device(COMPUTER), "POST", "/v1/account/reset", None);
     reset.await.ok::<Value>(204);
-    account.app.clock.advance(DAY);
-    account.sweep().await;
+    account.app.clock.advance(MINUTE);
+    account.work().await;
+    account.app.clock.advance(PUTS_OVER - MINUTE - 1);
+    account.work().await;
+    account.put_parts(&album, &answer.uploads);
+    account.app.clock.advance(1);
     account.work().await;
     assert!(account.bucket.keys().is_empty());
 }
@@ -454,6 +567,8 @@ async fn a_deleted_accounts_parts() {
         return;
     };
     account.deposited_album(1).await;
+    let album = account.album(2);
+    let answer: Message = account.deposit(&album).await.ok(201);
     let deleted = account.call(device(COMPUTER), "DELETE", "/v1/account", None);
     deleted.await.ok::<Value>(204);
     account.app.clock.advance(URL_DEAD);
@@ -462,6 +577,16 @@ async fn a_deleted_accounts_parts() {
     }
     assert!(account.bucket.keys().is_empty());
     assert!(account.mailbox_items().await.is_empty());
+    // A PUT begun before the deletion can end after the first visits, so a
+    // last one comes when none can.
+    account.put_parts(&album, &answer.uploads);
+    account.app.clock.advance(PUTS_OVER - URL_DEAD);
+    for _ in 0..3 {
+        account.sweep().await;
+    }
+    assert!(account.bucket.keys().is_empty());
+    let purge_pk = format!("PURGE#{}", account.id);
+    assert!(account.item(&purge_pk, "PURGE").await.is_none());
 }
 
 #[tokio::test]
@@ -481,6 +606,22 @@ async fn a_computer_that_does_not_collect_parts() {
     let collected = account.collected().await;
     assert_eq!(collected.len(), 1);
     assert_eq!(collected[0].id, message_id(2));
+
+    // A mark for parts alone is none.
+    let update = account.app.db.update_item();
+    update
+        .table_name(&account.app.config.table)
+        .key("pk", AttributeValue::S(account.pk()))
+        .key(
+            "sk",
+            AttributeValue::S(format!("DEVICE#{}", device(COMPUTER))),
+        )
+        .update_expression("SET collects_parts = :yes")
+        .expression_attribute_values(":yes", AttributeValue::Bool(true))
+        .send()
+        .await
+        .expect("the mark is written");
+    assert_eq!(account.collected().await.len(), 1);
 
     // A newer Chord there finds it.
     account.collects_parts().await;

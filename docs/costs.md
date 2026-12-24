@@ -179,10 +179,28 @@ An image adds to that, here one of 2 MB in three parts:
 | DynamoDB writes | about 50 units: the envelope kept apart until the parts are there, and the message written again as they arrive and are deleted | 33 |
 | S3 PUT | 3 | 15 |
 | Requests | 4: the deposit sent again, and an address for each part | 13 |
-| S3 GET and HEAD | about 12: the API and the inbox worker look for the parts, and the computer reads them | 5 |
+| S3 GET and HEAD | about 12: the API and the inbox worker look for the parts not found before, and the computer reads them | 5 |
 | **Sum** | | **about 250** |
 
-An image is therefore about $0.00025, or $0.08 a month at 10 a day. Storage is next to nothing, since an envelope and its parts go when the message is taken. The most an account may have waiting, 256 MiB, is about $0.07 a month, and less where most of it is parts, which are in S3. While the mailbox is on for an account, each feed read also looks for messages, one read unit when there are none: $0.005 a month for the Power User.
+An image is therefore about $0.00025, or $0.08 a month at 10 a day. Storage is next to nothing, since an envelope and its parts go when the message is taken. The most an account may have waiting, 256 MiB, is about $0.07 a month, and less where most of it is parts, which are in S3.
+
+### The most an account can cause
+
+The [limits on messages](design.md#limits) hold what an account can have S3 asked: 2,000 messages begun and 2,000 deposits sent again a day, 500 messages open at once, and 24 parts a message. This is an account at all of them every day, with the largest envelopes and with parts that never arrive. It is estimated from the prices above, not measured:
+
+| Per month | Quantity | $ |
+|---|---|---:|
+| S3 HEAD by the API | 24 for each deposit sent again: 1.4 million | 0.58 |
+| S3 HEAD by the inbox worker | 24 a visit. After a deposit, or one sent again, it looks after 1, 2, 4, 8 minutes and so on; with 4,000 a day over 500 messages that is 8 visits each: 960,000 visits, 23 million | 9.22 |
+| DynamoDB for those visits | about 6 write units and 6 read units each | 4.63 |
+| The worker's time | 100 ms a visit at 256 MB | 0.32 |
+| Requests | 6,000 a day, with the take-backs that make room | 0.59 |
+| DynamoDB for those requests | about 300 write units for a message of 64 KiB put and deleted, 15 for a deposit sent again, and 25 read units a request | 13.27 |
+| **Sum** | | **about 29** |
+
+If each of those parts is put as well, 1.4 million PUTs add $7.20. Requests past the limits are refused before S3 is asked, and cost what any refused request does. How often a computer downloads the parts of a message that waits for it has no limit: reading a message of 16 MiB a thousand times is about $1.50.
+
+While the mailbox is on for an account, each feed read also looks for messages, one read unit when there are none: $0.005 a month for the Power User.
 
 ## Fixed costs
 

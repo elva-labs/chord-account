@@ -3408,6 +3408,8 @@ async fn a_registration_needs_both_halves_of_its_signature() {
 const DAY: u64 = 86_400;
 /// How long after its URL was issued an object may still arrive.
 const URL_DEAD: u64 = chord_account_api::storage::URL_SECONDS + 60;
+/// How long a PUT begun before that may still take.
+const PUT_SECONDS: u64 = chord_account_api::storage::PUT_SECONDS;
 
 impl Account {
     async fn begin_segment(&self, device: Id, session: Id, segment: BeginSegment) -> Answer {
@@ -4582,6 +4584,17 @@ async fn a_deleted_account_swept() {
     let purge_pk = format!("PURGE#{}", account.id);
     assert!(account.item(&purge_pk, "PURGE").await.is_some());
 
+    // Nor before a PUT that began just before the deletion has ended.
+    let swept = account.sweep().await;
+    assert_eq!(swept["done"], 1, "{swept}");
+    account.app.clock.advance(PUT_SECONDS - 1);
+    let swept = account.sweep().await;
+    assert_eq!(swept["visited"], 0, "{swept}");
+    account.upload(&begun, 10, Some(digest(1)));
+    account.app.clock.advance(1);
+    let swept = account.sweep().await;
+    assert_eq!(swept["left"], 1, "{swept}");
+    assert!(account.bucket.keys().is_empty());
     let swept = account.sweep().await;
     assert_eq!(swept["done"], 1, "{swept}");
     assert!(account.item(&purge_pk, "PURGE").await.is_none());
@@ -4631,6 +4644,7 @@ async fn a_purge_over_more_than_a_visit() {
         left = now;
     }
     assert!(account.item(&purge_pk, "PURGE").await.is_some());
+    account.app.clock.advance(PUT_SECONDS);
     let swept = account.sweep_items(2).await;
     assert_eq!(swept["done"], 1, "{swept}");
     assert!(account.item(&purge_pk, "PURGE").await.is_none());
