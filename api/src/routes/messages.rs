@@ -88,7 +88,6 @@ pub async fn deposit(app: &App, request: &Request) -> Result<Response> {
         let message = StoredMessage {
             digest: Some(digest),
             size,
-            expires: place.now + MESSAGE_SECONDS,
             ..named.message(&place, MessageState::Waiting)
         };
         let table = mailbox::table(app)?;
@@ -419,8 +418,8 @@ impl Named {
         }
     }
 
-    /// The message begun in `state`, forgotten when a deposit of it is too
-    /// old to be taken.
+    /// The message begun in `state`. It expires by when it was written, and
+    /// one written ahead of the API's clock by when it was begun.
     fn message(&self, place: &Place, state: MessageState) -> StoredMessage {
         StoredMessage {
             id: self.id,
@@ -429,7 +428,7 @@ impl Named {
             state,
             written: self.written,
             created: place.now,
-            expires: self.written.saturating_add(MESSAGE_SECONDS),
+            expires: self.written.min(place.now).saturating_add(MESSAGE_SECONDS),
             generation: place.generation,
             digest: None,
             size: 0,
@@ -581,7 +580,8 @@ impl Place {
         if let Some(expired) = self.too_old(named)? {
             return Ok(Some(expired));
         }
-        let message = named.message(self, state);
+        let mut message = named.message(self, state);
+        message.end(state, self.now);
         let items = self.begin(app, account, &message, None)?;
         Ok(commit(app, items).await?.then_some(message))
     }

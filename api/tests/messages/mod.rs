@@ -3,8 +3,9 @@
 //! and two phones, and a clock that moves only when the test moves it.
 
 use chord_account_wire::{
-    ClaimMessage, DepositMessage, MESSAGE_ENVELOPE_BYTES, MESSAGE_SECONDS, Message, MessagePage,
-    MessageState, MessagesState, REFUSAL_ENVELOPE_BYTES, RefuseMessage, TakeBackMessage,
+    ClaimMessage, DepositMessage, MESSAGE_ENVELOPE_BYTES, MESSAGE_RECORD_SECONDS, MESSAGE_SECONDS,
+    Message, MessagePage, MessageState, MessagesState, REFUSAL_ENVELOPE_BYTES, RefuseMessage,
+    TakeBackMessage,
 };
 
 use super::*;
@@ -312,7 +313,7 @@ async fn a_message_from_deposited_to_taken() {
     let taken: Message = account.claim(&letter).await.ok(200);
     let expected = Message {
         state: MessageState::Taken,
-        expires: NOW + MINUTE + MESSAGE_SECONDS,
+        expires: NOW + MINUTE + MESSAGE_RECORD_SECONDS,
         ..expected
     };
     assert_eq!(taken, expected);
@@ -530,8 +531,9 @@ async fn a_claim_before_the_deposit() {
     account.app.clock.advance(MINUTE);
     let claimed: Message = account.claim(&letter).await.ok(200);
     assert_eq!(claimed.state, MessageState::Taken);
-    // It is kept only as long as a deposit of it could be taken.
-    assert_eq!(claimed.expires, letter.written + MESSAGE_SECONDS);
+    // It is kept as long as any other that ended.
+    let ended = letter.written + MINUTE;
+    assert_eq!(claimed.expires, ended + MESSAGE_RECORD_SECONDS);
 
     // The deposit finds it collected: nothing waits and nobody is told.
     assert_eq!(account.deposit(&letter).await.ok::<Message>(201), claimed);
@@ -542,7 +544,7 @@ async fn a_claim_before_the_deposit() {
     let asked: Message = account.take_back(&letter).await.ok(200);
     assert_eq!((asked.state, asked.take_back), (MessageState::Taken, true));
 
-    // The record goes when a deposit of it would be refused.
+    // A deposit too old to be taken finds the record while there is one.
     let now = account.app.clock.now();
     account.app.clock.advance(claimed.expires - 1 - now);
     let late: Message = account.deposit(&letter).await.ok(201);
@@ -911,7 +913,7 @@ async fn a_message_at_its_expiry() {
     assert_eq!(account.tally().await[1..], [0, 0]);
     assert_eq!(account.standing(1).await, Some(MessageState::Expired));
     // The count goes when it is next visited and holds nothing.
-    account.app.clock.advance(MESSAGE_SECONDS - 1);
+    account.app.clock.advance(MESSAGE_RECORD_SECONDS - 1);
     account.work().await;
     assert_eq!(account.mailbox_keys().await, [stored(1)]);
     account.app.clock.advance(1);
@@ -945,15 +947,129 @@ async fn messages_written_long_ago_or_ahead() {
     }
     assert!(account.mailbox_items().await.is_empty());
 
-    // Just within both, it waits its whole time from the deposit.
-    for (n, at) in [(1, NOW - MESSAGE_SECONDS + 1), (2, NOW + DAY)] {
+    // Just within both, it waits until its time from when it was written has
+    // passed. Written ahead, it waits no longer than from the deposit.
+    for (n, at, expires) in [
+        (1, NOW - MESSAGE_SECONDS + 1, NOW + 1),
+        (2, NOW + DAY, NOW + MESSAGE_SECONDS),
+    ] {
         let message: Message = account.deposit(&written(n, at)).await.ok(201);
-        assert_eq!(message.expires, NOW + MESSAGE_SECONDS);
+        assert_eq!(message.state, MessageState::Waiting);
+        assert_eq!(message.expires, expires);
     }
-    // An ended message is kept until its deposit is too old to be taken.
+    // One that ended is kept from when it was written, if that is later.
     let ahead = written(2, NOW + DAY);
     let taken: Message = account.claim(&ahead).await.ok(200);
-    assert_eq!(taken.expires, NOW + DAY + MESSAGE_SECONDS);
+    assert_eq!(taken.expires, NOW + DAY + MESSAGE_RECORD_SECONDS);
+}
+
+#[tokio::test]
+async fn a_message_deposited_long_after_it_was_written() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    let letter = account.letter(1);
+    account.app.clock.advance(MESSAGE_SECONDS - MINUTE);
+    let waiting: Message = account.deposit(&letter).await.ok(201);
+    assert_eq!(waiting.expires, NOW + MESSAGE_SECONDS);
+    account.app.clock.advance(MINUTE - 1);
+    let collected = account.collected().await;
+    assert_eq!(collected.len(), 1);
+    assert_eq!(collected[0].expires, waiting.expires);
+    // A minute after its deposit it is too old to be given to anyone.
+    account.app.clock.advance(1);
+    assert_eq!(account.collected().await, []);
+    let late: Message = account.claim(&letter).await.ok(200);
+    assert_eq!(late.state, MessageState::Expired);
+    account.work().await;
+    assert_eq!(
+        account.mailbox_keys().await,
+        ["COUNT".to_owned(), stored(1)]
+    );
+    assert_eq!(account.tally().await[1..], [0, 0]);
+}
+
+#[tokio::test]
+async fn an_ended_message_until_its_deposit_is_too_old() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    // Written as far ahead as is taken, and ended before the deposit, after
+    // it, and by running out.
+    let ahead = |n: u8| {
+        signed(DepositMessage {
+            written: NOW + DAY,
+            ..account.letter(n)
+        })
+    };
+    let letters = [1, 2, 3, 4, 5].map(ahead);
+    for letter in &letters[2..] {
+        account.deposit(letter).await.ok::<Message>(201);
+    }
+    account.claim(&letters[0]).await.ok::<Message>(200);
+    account.take_back(&letters[1]).await.ok::<Message>(200);
+    account.claim(&letters[2]).await.ok::<Message>(200);
+    account.take_back(&letters[3]).await.ok::<Message>(200);
+
+    // At the last second a copy of the deposit could be taken, and when it
+    // no longer can, it finds how the message ended.
+    account.app.clock.advance(DAY + MESSAGE_SECONDS - 1);
+    for _ in 0..2 {
+        account.work().await;
+        let mut states = Vec::new();
+        for letter in &letters {
+            let copy: Message = account.deposit(letter).await.ok(201);
+            states.push(copy.state);
+        }
+        assert_eq!(
+            states,
+            [
+                MessageState::Taken,
+                MessageState::TakenBack,
+                MessageState::Taken,
+                MessageState::TakenBack,
+                MessageState::Expired,
+            ]
+        );
+        assert_eq!(account.collected().await, []);
+        account.app.clock.advance(1);
+    }
+}
+
+#[tokio::test]
+async fn a_message_stored_with_a_longer_wait() {
+    let Some(account) = mailbox(&[]).await else {
+        return;
+    };
+    let letter = account.deposited(1).await;
+    let ends = NOW + 30 * DAY;
+    for (sk, ttl) in [(stored(1), ends + 30 * DAY), (mail(1), ends)] {
+        let mut item = account.mailbox_item(&sk).await.unwrap();
+        for (name, value) in [("expires", ends), ("ttl", ttl + 3_600)] {
+            item.insert(name.into(), AttributeValue::N(value.to_string()));
+        }
+        let put = account.app.db.put_item().set_item(Some(item));
+        let put = put.table_name(account.mailbox_table()).send().await;
+        put.expect("the item is put");
+    }
+
+    // It waits as long as it was stored to, and a copy of its deposit finds
+    // it.
+    account.app.clock.advance(30 * DAY - 1);
+    account.work().await;
+    assert_eq!(account.collected().await.len(), 1);
+    let copy: Message = account.deposit(&letter).await.ok(201);
+    assert_eq!((copy.state, copy.expires), (MessageState::Waiting, ends));
+
+    // Then it expires and is forgotten as any other.
+    account.app.clock.advance(1);
+    account.work().await;
+    assert_eq!(account.collected().await, []);
+    assert_eq!(account.tally().await[1..], [0, 0]);
+    assert_eq!(account.standing(1).await, Some(MessageState::Expired));
+    account.app.clock.advance(MESSAGE_RECORD_SECONDS);
+    account.work().await;
+    assert!(account.mailbox_items().await.is_empty());
 }
 
 #[tokio::test]
@@ -1017,7 +1133,7 @@ async fn the_worker_and_the_mailbox() {
     // DynamoDB's own expiry stays at the message's end.
     assert_eq!(
         number(&item, "ttl"),
-        Some(NOW + 2 * MESSAGE_SECONDS + 3_600)
+        Some(NOW + MESSAGE_SECONDS + MESSAGE_RECORD_SECONDS + 3_600)
     );
     assert_eq!(account.work().await["visited"], 0);
     assert_eq!(account.collected().await.len(), 1);
@@ -1025,7 +1141,7 @@ async fn the_worker_and_the_mailbox() {
     // Asked back after it was taken, both its items go at its end.
     account.claim(&kept).await.ok::<Message>(200);
     account.take_back(&kept).await.ok::<Message>(200);
-    account.app.clock.advance(MESSAGE_SECONDS);
+    account.app.clock.advance(MESSAGE_RECORD_SECONDS);
     account.work().await;
     assert!(account.mailbox_items().await.is_empty());
 }

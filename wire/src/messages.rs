@@ -5,8 +5,16 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::signing::Signed;
 use crate::{Bytes, HybridSignature, Id, Sha256};
 
-/// How long a message waits for its computer, in seconds.
-pub const MESSAGE_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// How long after it was written a message can be collected, in seconds,
+/// whether or not the API holds it. One whose `written` is ahead of the
+/// API's clock at its deposit has this long from the deposit.
+pub const MESSAGE_SECONDS: u64 = 3 * 24 * 60 * 60;
+
+/// How long the API keeps how a message ended, without its envelope, in
+/// seconds. It is no shorter than [`MESSAGE_SECONDS`], so a copy of the
+/// deposit finds the message ended until it is too old to be taken.
+pub const MESSAGE_RECORD_SECONDS: u64 = 30 * 24 * 60 * 60;
+const _: () = assert!(MESSAGE_RECORD_SECONDS >= MESSAGE_SECONDS);
 
 /// The most bytes of a message's envelope.
 pub const MESSAGE_ENVELOPE_BYTES: usize = 64 * 1024;

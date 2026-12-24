@@ -2733,7 +2733,8 @@ fn messages() {
     );
     pin(&MessagePage::default(), r#"{"messages":[]}"#);
     reads("{}", &MessagePage::default());
-    assert_eq!(MESSAGE_SECONDS, 2_592_000);
+    assert_eq!(MESSAGE_SECONDS, 259_200);
+    assert_eq!(MESSAGE_RECORD_SECONDS, 2_592_000);
 }
 
 #[test]
