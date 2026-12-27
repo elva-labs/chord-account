@@ -152,24 +152,6 @@ internal static class IssuerServices
             .SetOrder(int.MinValue + 50_000)
             .SetType(OpenIddictServerHandlerType.Custom));
 
-        // The store marks the tokens of an authorization it revokes as inactive, which OpenIddict answers with
-        // authorization_pending. For a refresh token the token endpoint answers invalid_grant instead; for a device
-        // code, authorization_pending is the answer the machine waits on.
-        _ = options.AddEventHandler<ApplyTokenResponseContext>(handler => handler
-            .UseInlineHandler(context =>
-            {
-                if (context.Error == Errors.AuthorizationPending && context.Request?.IsRefreshTokenGrantType() == true)
-                {
-                    context.Response.Error = Errors.InvalidGrant;
-                    context.Response.ErrorDescription = "The token is no longer valid.";
-                    context.Response.ErrorUri = null;
-                }
-
-                return ValueTask.CompletedTask;
-            })
-            .SetOrder(int.MinValue + 50_000)
-            .SetType(OpenIddictServerHandlerType.Custom));
-
         // An authorization request that cannot be answered at Chord's loopback, such as a request URI that is
         // used or past its time, sends the browser to the expired page.
         _ = options.AddEventHandler<ApplyAuthorizationResponseContext>(handler => handler
