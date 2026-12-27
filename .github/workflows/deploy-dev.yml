@@ -1,12 +1,17 @@
 name: Deploy dev
 
-# Deploys the branch it is started from to the dev stage, which has an AWS account of its own, at the domain the dev
+# Deploys main to the dev stage, which has an AWS account of its own, at the domain the dev
 # environment names. It is only ever started by hand. docs/deploy.md says what the stage has of its own. Once the stacks
 # are deployed, it applies infra/google, which is what Google holds for the push proof, and runs the Relay probe against
 # them.
 
 on:
   workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Replace the dev relay instance and move its static address
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -56,6 +61,7 @@ jobs:
           if-no-files-found: error
 
   deploy:
+    if: github.ref == 'refs/heads/main'
     name: Deploy
     needs: [api, issuer]
     runs-on: ubuntu-26.04
@@ -67,30 +73,50 @@ jobs:
     # GitHub App's client id is the repository's, as the App is shared with production. The functions reserve no
     # concurrency.
     env:
-      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
-      AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
       ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
       GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
-      RELAY_ACCOUNTS: ${{ vars.RELAY_ACCOUNTS }}
+      OWN_RELAY: ${{ vars.OWN_RELAY }}
       MIN_RELAY_CHORD_VERSION: ${{ vars.MIN_RELAY_CHORD_VERSION || '0.0.0' }}
       RELAY_TICKETS: ${{ vars.RELAY_TICKETS || 'false' }}
       REQUIRE_RELAY_TICKETS: ${{ vars.REQUIRE_RELAY_TICKETS || 'false' }}
-      NOTIFICATION_ACCOUNTS: ${{ vars.NOTIFICATION_ACCOUNTS }}
-      # An account id must not show in the public log, so a list of ids is a secret.
-      MESSAGE_ACCOUNTS: ${{ secrets.MESSAGE_ACCOUNTS || vars.MESSAGE_ACCOUNTS }}
-      APNS_SANDBOX_SECRET_ARN: ${{ vars.APNS_SANDBOX_SECRET_ARN }}
       APNS_SANDBOX_TOPIC: ${{ vars.APNS_SANDBOX_TOPIC }}
-      APNS_PRODUCTION_SECRET_ARN: ${{ vars.APNS_PRODUCTION_SECRET_ARN }}
       APNS_PRODUCTION_TOPIC: ${{ vars.APNS_PRODUCTION_TOPIC }}
-      ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
       PUSH_PROOF: ${{ vars.PUSH_PROOF }}
     defaults:
       run:
         working-directory: infra
     steps:
+      - name: Keep personal values out of the public job log
+        run: |
+          if [[ "${{ secrets.AWS_ACCOUNT_ID == '' || secrets.AWS_ACCOUNT_ID != vars.AWS_ACCOUNT_ID }}" == true ]]; then
+            echo "::error::Set the environment AWS_ACCOUNT_ID secret to match the stage variable."
+            exit 1
+          fi
+          if [[ "${{ vars.ALARM_EMAIL != '' && secrets.ALARM_EMAIL == '' }}" == true ]]; then
+            echo "::error::Move ALARM_EMAIL into the environment secret of the same name."
+            exit 1
+          fi
+          if [[ "${{ vars.RELAY_ACCOUNTS != '' && vars.RELAY_ACCOUNTS != '*' && secrets.RELAY_ACCOUNTS == '' }}" == true ]]; then
+            echo "::error::Move the RELAY_ACCOUNTS list into the environment secret of the same name."
+            exit 1
+          fi
+          if [[ "${{ vars.MESSAGE_ACCOUNTS != '' && vars.MESSAGE_ACCOUNTS != '*' && secrets.MESSAGE_ACCOUNTS == '' }}" == true ]]; then
+            echo "::error::Move the MESSAGE_ACCOUNTS list into the environment secret of the same name."
+            exit 1
+          fi
+          if [[ "${{ vars.NOTIFICATION_ACCOUNTS != '' && vars.NOTIFICATION_ACCOUNTS != '*' && secrets.NOTIFICATION_ACCOUNTS == '' }}" == true ]]; then
+            echo "::error::Move the NOTIFICATION_ACCOUNTS list into the environment secret of the same name."
+            exit 1
+          fi
+        working-directory: .
       - name: Require the variables
         run: |
-          for name in AWS_ACCOUNT_ID ACCOUNT_DOMAIN GH_APP_CLIENT_ID; do
+          if [[ "$OWN_RELAY" == true && "${{ secrets.ALARM_EMAIL == '' }}" == true ]]; then
+            echo "::error::Set ALARM_EMAIL before enabling the relay."
+            exit 1
+          fi
+          if [[ "${{ inputs.rebuild }}" == true && "$OWN_RELAY" != true ]]; then exit 1; fi
+          for name in ACCOUNT_DOMAIN GH_APP_CLIENT_ID; do
             if [ -z "${!name}" ]; then
               echo "::error::The variable $name is set neither on the dev environment nor on the repository."
               exit 1
@@ -125,18 +151,36 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: eu-north-1
-          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
       # Naming the stacks keeps a deploy to the stage's own.
+      - name: Synthesize and check both stacks
+        env:
+          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          APNS_SANDBOX_SECRET_ARN: ${{ vars.APNS_SANDBOX_SECRET_ARN }}
+          APNS_PRODUCTION_SECRET_ARN: ${{ vars.APNS_PRODUCTION_SECRET_ARN }}
+          RESERVE_RELAY_CHECK: ${{ vars.RESERVE_RELAY_CHECK }}
+          ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
+          RELAY_ACCOUNTS: ${{ secrets.RELAY_ACCOUNTS || (vars.RELAY_ACCOUNTS == '*' && '*') || '' }}
+          MESSAGE_ACCOUNTS: ${{ secrets.MESSAGE_ACCOUNTS || (vars.MESSAGE_ACCOUNTS == '*' && '*') || '' }}
+          NOTIFICATION_ACCOUNTS: ${{ secrets.NOTIFICATION_ACCOUNTS || (vars.NOTIFICATION_ACCOUNTS == '*' && '*') || '' }}
+        run: |
+          python3 ../build/cdk.py synth --ci --quiet \
+            -c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "githubClientId=$GH_APP_CLIENT_ID" \
+            -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL" -c relayProbe=true -c "pushProof=$PUSH_PROOF" \
+            -c "minRelayChordVersion=$MIN_RELAY_CHORD_VERSION" -c "relayTickets=$RELAY_TICKETS" -c "requireRelayTickets=$REQUIRE_RELAY_TICKETS" \
+            -c "reserveRelayCheck=$RESERVE_RELAY_CHECK" -c "deployRole=$AWS_DEPLOY_ROLE_ARN" -c "notificationAccounts=$NOTIFICATION_ACCOUNTS" \
+            -c "messageAccounts=$MESSAGE_ACCOUNTS" \
+            -c "apnsSandboxSecretArn=$APNS_SANDBOX_SECRET_ARN" -c "apnsSandboxTopic=$APNS_SANDBOX_TOPIC" \
+            -c "apnsProductionSecretArn=$APNS_PRODUCTION_SECRET_ARN" -c "apnsProductionTopic=$APNS_PRODUCTION_TOPIC" \
+            -c "ownRelay=${OWN_RELAY:-false}"
       - name: Deploy both stacks
-        run: >-
-          npx cdk deploy "ChordAccountEdge-$STAGE" "ChordAccount-$STAGE" --ci --require-approval never
-          -c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "githubClientId=$GH_APP_CLIENT_ID"
-          -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL" -c relayProbe=true -c "pushProof=$PUSH_PROOF"
-          -c "minRelayChordVersion=$MIN_RELAY_CHORD_VERSION" -c "relayTickets=$RELAY_TICKETS" -c "requireRelayTickets=$REQUIRE_RELAY_TICKETS"
-          -c "deployRole=$AWS_DEPLOY_ROLE_ARN" -c "notificationAccounts=$NOTIFICATION_ACCOUNTS"
-          -c "messageAccounts=$MESSAGE_ACCOUNTS"
-          -c "apnsSandboxSecretArn=$APNS_SANDBOX_SECRET_ARN" -c "apnsSandboxTopic=$APNS_SANDBOX_TOPIC"
-          -c "apnsProductionSecretArn=$APNS_PRODUCTION_SECRET_ARN" -c "apnsProductionTopic=$APNS_PRODUCTION_TOPIC"
+        run: |
+          parameters=()
+          if [[ "${{ inputs.rebuild }}" == true ]]; then
+            parameters+=(--parameters "ChordAccount-dev:RelayGeneration=$GITHUB_RUN_ID")
+          fi
+          python3 ../build/cdk.py deploy --app cdk.out "ChordAccountEdge-$STAGE" "ChordAccount-$STAGE" --ci --require-approval never "${parameters[@]}"
       - name: Store the GitHub App client secret
         env:
           CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
@@ -161,7 +205,6 @@ jobs:
     # The state is in the bucket the main stack holds. Google trusts this environment through the workload identity
     # provider and the service account the dev environment names, which are not secret.
     env:
-      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       GOOGLE_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GOOGLE_WORKLOAD_IDENTITY_PROVIDER }}
       GOOGLE_SERVICE_ACCOUNT: ${{ vars.GOOGLE_SERVICE_ACCOUNT }}
     defaults:
@@ -170,7 +213,7 @@ jobs:
     steps:
       - name: Require the variables
         run: |
-          for name in AWS_ACCOUNT_ID GOOGLE_WORKLOAD_IDENTITY_PROVIDER GOOGLE_SERVICE_ACCOUNT; do
+          for name in GOOGLE_WORKLOAD_IDENTITY_PROVIDER GOOGLE_SERVICE_ACCOUNT; do
             if [ -z "${!name}" ]; then
               echo "::error::The variable $name is not set on the dev environment."
               exit 1
@@ -182,7 +225,8 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: eu-north-1
-          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
       - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GOOGLE_WORKLOAD_IDENTITY_PROVIDER }}
@@ -193,13 +237,25 @@ jobs:
       - run: tofu init -input=false -lockfile=readonly -backend-config=backend-dev.hcl
       - run: tofu plan -input=false -var-file=tfvars-dev.tfvars -out=dev.tfplan
         env:
-          TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}
+          TF_VAR_aws_account_id: ${{ secrets.AWS_ACCOUNT_ID }}
       - run: tofu apply -input=false dev.tfplan
 
-  relay:
-    name: Probe the relay
+  release-relay:
     needs: deploy
     permissions:
       contents: read
       id-token: write
+    uses: ./.github/workflows/relay-release.yml
+    secrets:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+  relay:
+    name: Probe the relay
+    needs: release-relay
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/relay-probe.yml
+    secrets:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      RELAY_ACCOUNTS: ${{ secrets.RELAY_ACCOUNTS }}

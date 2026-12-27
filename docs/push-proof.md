@@ -41,7 +41,7 @@ gcloud iam service-accounts add-iam-policy-binding tofu-deployer@chord-dev-30fd8
 
 The `dev` environment names them in two variables, `GOOGLE_WORKLOAD_IDENTITY_PROVIDER`, which is `projects/93345804309/locations/global/workloadIdentityPools/github/providers/chord-account`, and `GOOGLE_SERVICE_ACCOUNT`, which is `tofu-deployer@chord-dev-30fd8.iam.gserviceaccount.com`.
 
-Whoever can start the Deploy dev workflow from a branch can change what Google holds in the project through this trust, since the token's subject is the environment and not the branch. The job applies the plan it makes without a pause, and the ids of the pool and of the provider cannot be changed afterwards: the id of a deleted pool or provider cannot be used again for 30 days.
+The token’s subject names the environment. The dev environment allows deployments only from `main`, so only a workflow running there can change what Google holds through this trust. The job applies the plan it makes without a pause, and the ids of the pool and of the provider cannot be changed afterwards: the id of a deleted pool or provider cannot be used again for 30 days.
 
 The dev grant covers any identity in the GitHub pool with the environment attribute `dev`. Keep that pool dedicated to its GitHub provider.
 

@@ -222,7 +222,11 @@ pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         Action::Status(200) => {
             let memory_ok = super::server::memory_ok();
             let mut live = state.lock().unwrap();
-            if memory_ok && live.healthy() && loopback(&mut live.router) {
+            if !memory_ok {
+                507
+            } else if !live.healthy() {
+                504
+            } else if loopback(&mut live.router) {
                 200
             } else {
                 503

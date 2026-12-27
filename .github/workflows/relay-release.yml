@@ -1,0 +1,146 @@
+name: Release dev relay
+
+on:
+  workflow_call:
+    secrets:
+      AWS_ACCOUNT_ID:
+        required: true
+  workflow_dispatch:
+    inputs:
+      rotate:
+        description: Rotate check and command secrets
+        type: boolean
+        default: false
+      replace_ticket:
+        description: Immediately replace a compromised ticket key without overlap or package installation
+        type: boolean
+        default: false
+      rotate_ticket:
+        description: Rotate the ticket key (45 minutes)
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 4 * * 2'
+
+permissions:
+  contents: read
+
+# Deploy dev already holds the stage lock when calling this workflow.
+concurrency:
+  group: ${{ github.workflow == 'Deploy dev' && 'package-dev' || 'deploy-dev' }}
+  cancel-in-progress: false
+
+jobs:
+  settings:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    environment: dev
+    outputs:
+      enabled: ${{ steps.flag.outputs.enabled }}
+    steps:
+      - id: flag
+        run: echo "enabled=${{ vars.OWN_RELAY == 'true' }}" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: settings
+    if: needs.settings.outputs.enabled == 'true' && !inputs.replace_ticket
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - name: Build and sign the locked package
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q musl-tools
+          bash build/build-relay.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: relay
+          path: |
+            out/relay.tar
+            out/signing-key.pub
+          if-no-files-found: error
+          retention-days: 1
+
+  dependencies:
+    needs: settings
+    if: needs.settings.outputs.enabled == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: pip install --only-binary=":all:" --require-hashes --target vendor -r ops/release/requirements.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: relay-dependencies
+          path: vendor
+          if-no-files-found: error
+          retention-days: 1
+
+  install:
+    needs: [package, dependencies]
+    if: >-
+      !cancelled() && needs.dependencies.result == 'success' &&
+      (inputs.replace_ticket || needs.package.result == 'success')
+    runs-on: ubuntu-26.04
+    environment: dev
+    timeout-minutes: 65
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - uses: actions/download-artifact@v8
+        if: ${{ !inputs.replace_ticket }}
+        with:
+          name: relay
+          path: out
+      - uses: actions/download-artifact@v8
+        with:
+          name: relay-dependencies
+          path: out/vendor
+      - uses: aws-actions/configure-aws-credentials@v6
+        id: auth
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-release-dev
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+      - name: Replace compromised ticket key immediately
+        if: inputs.replace_ticket
+        env:
+          PYTHONPATH: out/vendor
+        run: python3 ops/release/deploy.py replace-ticket
+      - name: Install and verify both carriers
+        if: ${{ !inputs.replace_ticket }}
+        timeout-minutes: 9
+        env:
+          PYTHONPATH: out/vendor
+          ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
+          MIN_RELAY_CHORD_VERSION: ${{ vars.MIN_RELAY_CHORD_VERSION }}
+        run: python3 ops/release/deploy.py ${{ inputs.rotate && 'rotate' || 'install' }}
+      - name: Restore and verify public ports
+        if: always() && !inputs.replace_ticket && steps.auth.outcome == 'success'
+        env:
+          PYTHONPATH: out/vendor
+        run: python3 ops/release/deploy.py close
+      - name: Rotate the ticket key after SSH is closed
+        if: success() && !inputs.replace_ticket && inputs.rotate_ticket
+        env:
+          PYTHONPATH: out/vendor
+        run: python3 ops/release/deploy.py rotate-ticket

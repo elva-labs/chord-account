@@ -1,0 +1,344 @@
+"""Lambda entry points. Never include a request or an SDK exception in a log."""
+import base64
+import http.client
+import json
+import os
+import socket
+import ssl
+import time
+from datetime import datetime, timezone
+
+import boto3
+from botocore.config import Config
+
+from policy import decide, drain, message, observe, warnings
+
+ENV = os.environ
+KEY = {"pk": {"S": "RELAY"}, "sk": {"S": "SWITCH"}}
+
+
+def client(name, **options):
+    return boto3.client(name, config=Config(connect_timeout=2, read_timeout=10 if name == "lambda" else 4,
+                        retries={"total_max_attempts": 1}), **options)
+
+
+def binary(value):
+    # A damaged DynamoDB attribute can contain binary values. Lambda uses JSON.
+    return {"_bytes": base64.b64encode(value).decode("ascii")}
+
+
+def restore(value):
+    if list(value) == ["_bytes"] and isinstance(value["_bytes"], str):
+        return base64.b64decode(value["_bytes"], validate=True)
+    return value
+
+
+def read(db):
+    item = db.get_item(TableName=ENV["TABLE"], Key=KEY, ConsistentRead=True,
+                       ProjectionExpression="pk, #to, #rev, #state, serialNo",
+                       ExpressionAttributeNames={"#to":"destination", "#rev":"revision", "#state":"monitor"}).get("Item")
+    if not item:
+        return dict(destination="iot", revision=0, sequence=0)
+    try:
+        state = json.loads(item.get("monitor", {"S": "{}"})["S"])
+        if ("serialNo" in item and int(item["serialNo"]["N"]) <= 0
+                or "repair" in state or not isinstance(state.get("mail", []), list)
+                or not isinstance(state.get("automatic", False), bool)):
+            raise ValueError()
+        state.update(destination=item["destination"]["S"], revision=int(item["revision"]["N"]),
+                     sequence=int(item.get("serialNo", {"N": "0"})["N"]))
+        if (state["destination"] not in ("iot", "own") or state["sequence"] < 0
+                or not 0 <= state["revision"] < 2**53):
+            raise ValueError()
+    except (ValueError, KeyError, TypeError, AttributeError):
+        # Only the operator can repair this. Compare the observed fields again in the writer.
+        raw = item.get("revision", {}).get("N", "")
+        return dict(destination="invalid", revision=int(raw) if raw.isdecimal() and int(raw) < 2**53 else 0,
+                    sequence=0, repair=json.dumps(item, default=binary))
+    return state
+
+
+def writer(event, context):
+    # The caller cannot supply a key, table, expression or attribute name.
+    db = client("dynamodb")
+    state = event["state"].copy()
+    old = event["revision"]
+    sequence = state.pop("sequence")
+    destination = state.pop("destination")
+    revision = state.pop("revision")
+    repair = state.pop("repair", None)
+    if (destination not in ("iot", "own") or revision < old
+            or repair and (destination != "iot" or revision == old)
+            or old and not repair and revision > old + 1):
+        raise ValueError()
+    names = {"#rev": "revision", "#state": "monitor"}
+    condition = "#rev = :old AND serialNo = :seq"
+    if not sequence:
+        condition = "#rev = :old AND attribute_not_exists(serialNo)"
+        if not old:
+            condition = f"attribute_not_exists(pk) OR ({condition})"
+    values = {":old": {"N": str(old)}, ":next": {"N": str(sequence + 1)},
+              ":state": {"S": json.dumps(state)}}
+    if sequence:
+        values[":seq"] = {"N": str(sequence)}
+    update = "SET #state = :state, serialNo = :next"
+    if revision != old:
+        names["#to"] = "destination"
+        update += ", #to = :to, #rev = :new"
+        values.update({":to": {"S": destination}, ":new": {"N": str(revision)}})
+    elif not sequence and not old:
+        condition = "#rev = :old AND attribute_not_exists(serialNo)"
+    if repair:
+        repair = json.loads(repair, object_hook=restore)
+        clauses = ["attribute_exists(pk)"]
+        for field in ("destination", "revision", "monitor", "serialNo"):
+            name = "#was" + field
+            names[name] = field
+            if field in repair:
+                token = ":was" + field
+                values[token] = repair[field]
+                clauses.append(f"{name} = {token}")
+            else:
+                clauses.append(f"attribute_not_exists({name})")
+        condition = " AND ".join(clauses)
+        del values[":old"]
+    if destination == "own" and revision != old:
+        # Keep evidence outside the switch even if someone removes the item.
+        client("ssm").put_parameter(Name=ENV["SERVED"], Type="String", Value="1", Overwrite=True)
+    try:
+        db.update_item(TableName=ENV["TABLE"], Key=KEY, UpdateExpression=update,
+                       ConditionExpression=condition, ExpressionAttributeNames=names, ExpressionAttributeValues=values)
+        return True
+    except db.exceptions.ConditionalCheckFailedException:
+        return False
+
+
+def health(host, metrics):
+    conn = http.client.HTTPSConnection(host, timeout=3, context=ssl.create_default_context())
+    try:
+        conn.connect()
+        expires = ssl.cert_time_to_seconds(conn.sock.getpeercert()["notAfter"])
+        metrics["CertificateDays"] = (expires - time.time()) / 86400
+        conn.request("GET", "/health")
+        response = conn.getresponse()
+        if response.status == 507:
+            metrics["MemoryLimit"] = 1
+        return {200: "", 504: "check function", 503: "router", 507: "memory"}.get(
+            response.status, "health status")
+    except socket.gaierror:
+        return "DNS"
+    except ssl.SSLError:
+        return "TLS certificate or handshake"
+    except (OSError, http.client.HTTPException):
+        return "connection or health timeout"
+    finally:
+        conn.close()
+
+
+def cost(start, end):
+    # IoT counts accepted publishes in and delivered publishes out, before 5 KiB rounding.
+    total = 0
+    try:
+        cw = client("cloudwatch")
+        for metric, protocol in [("PublishIn.Success", "MQTT"), ("PublishIn.Success", "HTTP"),
+                                 ("PublishOut.Success", "MQTT")]:
+            result = cw.get_metric_statistics(
+                Namespace="AWS/IoT", MetricName=metric, Statistics=["Sum"],
+                Dimensions=[dict(Name="Protocol", Value=protocol)], StartTime=start, EndTime=end,
+                Period=3600 * max(1, (end - start) // (3600 * 1400) + 1))
+            total += sum(d["Sum"] for d in result["Datapoints"])
+        return f"USD {total * 1.20 / 1e6:.2f} before 5 KiB rounding"
+    except Exception:
+        return "unavailable"
+
+
+def monitor(event, context):
+    try:
+        samples = {}
+        result = run(event, samples)
+        # A committed operator move succeeded even when the next minute must retry mail.
+        if not event.get("destination") and samples.get("MailPending"):
+            raise RuntimeError()
+        return result
+    except Exception:
+        raise RuntimeError("relay monitor failed") from None
+
+
+def served():
+    api = client("ssm")
+    try:
+        api.get_parameter(Name=ENV["SERVED"])
+        return True
+    except api.exceptions.ParameterNotFound:
+        return False
+
+
+def confirmed():
+    attributes = client("sns").get_topic_attributes(TopicArn=ENV["TOPIC"])["Attributes"]
+    return int(attributes["SubscriptionsConfirmed"]) > 0
+
+
+def run(event, metrics):
+    db = client("dynamodb")
+    executor = client("lambda")
+    original = read(db)
+    manual = event.get("destination")
+    if event.get("action") == "read":
+        return {key: original[key] for key in ("destination", "revision")}
+    if manual and (manual not in ("iot", "own") or event["revision"] != original["revision"]):
+        return False
+    if "repair" in original and manual != "iot":
+        raise RuntimeError()
+    failure, clean = ("", False) if manual == "iot" else observe(
+        lambda: health(ENV["HOST"], metrics), time.sleep)
+    if manual == "own" and failure:
+        return False
+    now = int(time.time())
+    state = decide(original, now, failure, clean, manual)
+
+    if state["destination"] == "own" and (manual or original["destination"] != "own") and not confirmed():
+        if manual:
+            return False
+        state = decide(original, now, failure, False)
+    absent = not original["revision"] and not original["sequence"] and "repair" not in original
+    if not manual:
+        metrics["InstanceDown"] = int(bool(failure))
+        # A slow Lightsail control plane must not delay the move or its mail.
+        if not (failure and original["destination"] == "own"):
+            try:
+                telemetry(metrics, state)
+            except Exception:
+                metrics["TelemetryFailed"] = 1
+        warnings(state, now, metrics, original["destination"] == "own" and bool(failure))
+        if absent and served():
+            state.setdefault("mail", []).append(["iot", now, "switch missing"])
+            state.update(since=now, reminded=now)
+    if (absent and state != original) or "repair" in original:
+        state["revision"] = max(original["revision"] + 1, time.time_ns() // 1000)
+
+    def save(revision):
+        try:
+            response = executor.invoke(FunctionName=ENV["WRITER"],
+                Payload=json.dumps(dict(revision=revision, state=state)).encode())
+            if response.get("FunctionError"):
+                raise RuntimeError()
+            if not json.load(response["Payload"]):
+                return False
+            state.pop("repair", None)
+            state["sequence"] += 1
+            return True
+        except Exception:
+            metrics["WriteFailed"] = 1
+            raise
+
+    # Persist a claim in the same conditional write as a move. A lost
+    # acknowledgement cannot cause a publish on every subsequent run.
+    mail = state.get("mail", [])
+    due = [entry for entry in mail if len(entry) == 3 or now - entry[3] >= 900]
+    for entry in due:
+        entry[3:] = [now]
+    if state != original and not save(original["revision"]):
+        return False
+
+    changed = False
+    if due:
+        try:
+            if confirmed():
+                for entry in due:
+                    client("sns").publish(TopicArn=ENV["TOPIC"], Subject=f"Chord relay {ENV['STAGE']}",
+                                          Message=message(ENV["STAGE"], entry[:3], cost))
+                    mail.remove(entry)
+                    changed = True
+            else:
+                # No publish was attempted. Check for confirmation next minute.
+                for entry in due:
+                    del entry[3:]
+                changed = True
+        except Exception:
+            pass
+    if mail:
+        metrics["MailPending"] = 1
+    if state.get("drain"):
+        executor.invoke(FunctionName=ENV["DRAIN"], InvocationType="Event",
+                        Payload=json.dumps({"revision": state["revision"]}).encode())
+        state["drain"] = False
+        changed = True
+    if changed:
+        save(state["revision"])
+    return True
+
+
+def telemetry(metrics, state):
+    api = client("lightsail")
+    now = datetime.now(timezone.utc)
+    instance = ENV["INSTANCE"]
+    info = api.get_instance_state(instanceName=instance)
+    if info["state"]["name"] != "running":
+        metrics["InstanceDown"] = 1
+    status = api.get_instance_metric_data(instanceName=instance, metricName="StatusCheckFailed",
+        startTime=int(now.timestamp()) - 300, endTime=now, period=60, unit="Count", statistics=["Maximum"])
+    if any(p["maximum"] for p in status["metricData"]):
+        metrics["InstanceDown"] = 1
+    if now.minute % 5 == 0:
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        total = 0
+        for direction in ("NetworkIn", "NetworkOut"):
+            points = api.get_instance_metric_data(instanceName=instance, metricName=direction,
+                startTime=start, endTime=now, period=3600, unit="Bytes", statistics=["Sum"])
+            total += sum(p["sum"] for p in points["metricData"])
+        month = now.strftime("%Y-%m")
+        previous = state.get("transfer", {})
+        carried = 0
+        if previous.get("month") == month:
+            carried = previous["carried"] if previous["instance"] == instance else previous["total"]
+            total = max(total + carried, previous["total"])
+        state["transfer"] = dict(month=month, instance=instance, carried=carried, total=total)
+        metrics["TransferPercent"] = total * 100 / 2_000_000_000_000
+        return True
+    return False
+
+
+def disconnect(event, context):
+    db = client("dynamodb")
+    iot = client("iot-data", endpoint_url="https://" + ENV["ENDPOINT"])
+
+    def current():
+        state = read(db)
+        return state["revision"] if state["destination"] == "own" else None
+
+    def pages():
+        scan = db.get_paginator("scan")
+        for page in scan.paginate(TableName=ENV["TABLE"], ConsistentRead=True,
+                ProjectionExpression="pk, sk", Select="SPECIFIC_ATTRIBUTES",
+                FilterExpression="begins_with(pk, :a) AND begins_with(sk, :d)",
+                ExpressionAttributeValues={":a": {"S": "ACCOUNT#"}, ":d": {"S": "DEVICE#"}}):
+            yield [item["sk"]["S"][7:] for item in page["Items"]]
+
+    def delete(device):
+        try:
+            iot.delete_connection(clientId=device)
+        except iot.exceptions.ResourceNotFoundException:
+            pass
+
+    try:
+        drain(event["revision"], current, pages, delete, time.sleep)
+    except Exception:
+        raise RuntimeError("relay drain failed") from None
+
+
+def guard(event, context):
+    """Close SSH even if a runner disappears between opening it and cleanup."""
+    api = client("lightsail")
+    name = ENV["INSTANCE"]
+    ports = api.get_instance_port_states(instanceName=name)["portStates"]
+    if not any(p["state"] == "open" and p["fromPort"] <= 22 <= p["toPort"] for p in ports):
+        return
+    try:
+        until = int(client("ssm").get_parameter(Name=ENV["LEASE"])["Parameter"]["Value"])
+        if 0 < until - time.time() <= 600:
+            return
+    except Exception:
+        pass
+    api.put_instance_public_ports(instanceName=name, portInfos=[
+        dict(protocol="tcp", fromPort=p, toPort=p, cidrs=["0.0.0.0/0"], ipv6Cidrs=[])
+        for p in (443, 8443)])

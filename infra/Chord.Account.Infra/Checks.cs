@@ -103,6 +103,12 @@ internal static partial class Checks
         var edge = Read(settings.EdgeStackName);
         var main = Read(settings.MainStackName);
 
+        if (settings.OwnRelay)
+        {
+            var url = main.OfType("AWS::Lambda::Url").Single().Id;
+            var outputs = Json(stacks[settings.MainStackName].TemplateFile)["Outputs"]!.ToJsonString();
+            Require(!outputs.Contains(url, StringComparison.Ordinal), "no stack output exposes the check URL");
+        }
         Edge(edge, settings);
         Require(!main.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");
         Tables(main);
@@ -304,8 +310,7 @@ internal static partial class Checks
                 && main.OfType("AWS::Lambda::Permission").All(permission =>
                     IsFunctionOtherThan(main, "PushProofSenderFunction", permission.Resource["Properties"]!["FunctionName"])),
             "no resource-based permission lets anything invoke the push proof, and every permission refers to the function it is for");
-        // Who may invoke it: the Push proof workflow's role, through one statement, and no other role of the stack
-        // holds any Lambda action.
+        // Who may invoke it: the Push proof workflow's role, through one statement, alongside the dev relay functions.
         var invokers = main.OfType("AWS::IAM::Policy")
             .SelectMany(policy => Statements(policy.Resource["Properties"]!)
                 .Where(statement => Many(statement["Action"]).Any(action => Text(action).StartsWith("lambda:", StringComparison.Ordinal)))
@@ -316,8 +321,15 @@ internal static partial class Checks
                     select $"{Render(role)} {Render(action)} {Render(resource)} {statement["Condition"]?.ToJsonString() ?? ""}".TrimEnd()))
             .ToArray();
         Require(
-            invokers.SequenceEqual(new[] { "PushProofRunnerRole lambda:InvokeFunction PushProofSenderFunction" }),
-            $"only the Push proof workflow's role may invoke the push proof, and nothing else holds a Lambda action, and has: {string.Join(", ", invokers)}");
+            invokers.Order().SequenceEqual(new[] { "PushProofRunnerRole lambda:InvokeFunction PushProofSenderFunction" }
+                .Concat(settings.OwnRelay ? new[]
+                {
+                    "OwnRelease lambda:GetFunctionUrlConfig RelayCheckFunction",
+                    "WatchOperator lambda:InvokeFunction WatchProbe",
+                    "WatchProbeRole lambda:InvokeFunction WatchDrain",
+                    "WatchProbeRole lambda:InvokeFunction WatchWriter",
+                } : Array.Empty<string>()).Order()),
+            $"only the Push proof workflow's role may invoke the push proof, and the remaining invocations stay within the relay: {string.Join(", ", invokers)}");
     }
 
     private static void Edge(Template edge, Settings settings)
@@ -361,6 +373,8 @@ internal static partial class Checks
         void Budget(string name, string amount, string filters, string topic, string what)
         {
             var budget = edge.Named(name)["Properties"]!;
+            var combined = settings.OwnRelay && name == "RelayBudget";
+            var data = budget["Budget"]!;
             var notifications = budget["NotificationsWithSubscribers"]!.AsArray()
                 .Select(notification => $"{Text(notification!["Notification"]!["NotificationType"])} "
                     + $"{Text(notification["Notification"]!["Threshold"])} "
@@ -370,7 +384,11 @@ internal static partial class Checks
                 Text(budget["Budget"]!["BudgetType"]) == "COST"
                     && Text(budget["Budget"]!["TimeUnit"]) == "MONTHLY"
                     && Text(budget["Budget"]!["BudgetLimit"]!["Amount"]) == amount
-                    && budget["Budget"]!["CostFilters"]!.ToJsonString() == filters
+                    && (combined
+                        ? data["CostFilters"] is null && data["Metrics"]?.ToJsonString() == """["UnblendedCost"]"""
+                            && JsonNode.DeepEquals(data["FilterExpression"], JsonNode.Parse(
+                                """{"Or":[{"Dimensions":{"Key":"SERVICE","Values":["AWS IoT","Amazon Lightsail"]}},{"Tags":{"Key":"chord-cost","Values":["relay-check"]}}]}"""))
+                        : data["CostFilters"]!.ToJsonString() == filters && data["FilterExpression"] is null)
                     && notifications.SequenceEqual(new[] { $"ACTUAL 80 {topic}", $"FORECASTED 100 {topic}" }),
                 $"the budget of ${amount} a month for {what} notifies at 80% spent and at all of it forecast");
         }
@@ -600,6 +618,13 @@ internal static partial class Checks
             "only the relay check has a function URL");
         if (settings.OwnRelay)
         {
+            foreach (var resource in new[] { "RelayCheckFunction", "RelayCheckLogs", "WatchProbe", "WatchProbeLogs",
+                "WatchGuard", "WatchGuardLogs", "WatchWriter", "WatchWriterLogs", "WatchDrain", "WatchDrainLogs" })
+            {
+                Require(main.Named(resource)["Properties"]!["Tags"]!.AsArray()
+                    .Any(tag => Text(tag!["Key"]) == "chord-cost" && Text(tag["Value"]) == "relay-check"),
+                    "the check, monitor functions and logs count towards the relay budget");
+            }
             var parameter = $"/chord-account/{settings.Stage}/relay/check";
             var grants = Grants(
                 ("logs:CreateLogStream logs:PutLogEvents", "RelayCheckLogs"),
@@ -626,7 +651,7 @@ internal static partial class Checks
         foreach (var (name, grants, timeout, reserved, roleName) in expected)
         {
             var function = main.Named($"{name}Function")["Properties"]!;
-            var concurrency = settings.ReserveConcurrency || name == "RelayCheck" ? reserved : null;
+            var concurrency = (name == "RelayCheck" ? settings.ReserveRelayCheck : settings.ReserveConcurrency) ? reserved : null;
             Require(
                 Text(function["Runtime"]) == "provided.al2023"
                     && function["Architectures"]!.ToJsonString() == """["arm64"]"""
@@ -847,7 +872,14 @@ internal static partial class Checks
 
         var rules = main.OfType("AWS::Events::Rule").Select(rule => rule.Resource["Properties"]!).ToList();
         JsonNode Target(JsonNode rule) => rule["Targets"]!.AsArray().Single()!;
-        Require(rules.Count == 3, "there are three schedules");
+        Require(rules.Count == (settings.OwnRelay ? 4 : 3), "only the relay adds the monitor and firewall schedules");
+        if (settings.OwnRelay)
+        {
+            var watch = rules.Single(rule => rule["Targets"]!.AsArray().Select(t => Render(t!["Arn"])).Order()
+                .SequenceEqual(new[] { "WatchGuard", "WatchProbe" }));
+            rules.Remove(watch);
+            Require(Text(watch["ScheduleExpression"]) == "rate(1 minute)", "the probe runs every minute");
+        }
         var sweep = rules.Single(rule => Render(Target(rule)["Arn"]) == "SweeperFunction");
         Require(
             Text(sweep["ScheduleExpression"]) == "rate(1 hour)"
@@ -1029,6 +1061,33 @@ internal static partial class Checks
     private static void Records(Template main, Settings settings)
     {
         var records = main.OfType("AWS::Route53::RecordSet").Select(record => record.Resource["Properties"]!).ToList();
+        Require(main.OfType("AWS::Lightsail::Instance").Count() == (settings.OwnRelay ? 1 : 0)
+            && main.OfType("AWS::Lightsail::StaticIp").Count() == (settings.OwnRelay ? 1 : 0),
+            "only the own relay has a machine and an address");
+        if (settings.OwnRelay)
+        {
+            var cert = main.Named("OwnCertificate")["Properties"]!;
+            Require(Text(cert["CertificateExport"]) == "ENABLED" && Text(cert["ValidationMethod"]) == "DNS"
+                && Text(cert["DomainName"]) == $"link-1.{settings.Domain}", "the host can install its DNS validated certificate");
+            foreach (var (name, metric) in new[] { ("WatchCheckErrors", "Errors"), ("WatchCheckUnavailable", "Url5xxCount") })
+            {
+                var alarm = main.Named(name)["Properties"]!;
+                Require(Text(alarm["MetricName"]) == metric && Text(alarm["Namespace"]) == "AWS/Lambda"
+                    && Render(alarm["Dimensions"]!.AsArray().Single()!["Value"]) == "RelayCheckFunction"
+                    && Render(alarm["AlarmActions"]!.AsArray().Single()) == "RelayAlarms",
+                    "check failures and HTTP server errors notify the relay alarm topic");
+            }
+            var link = records.Single(r => Text(r["Name"]) == $"link-1.{settings.Domain}.");
+            var machine = main.Single("AWS::Lightsail::Instance");
+            Require(Text(link["Type"]) == "A" && Render(link["ResourceRecords"]![0]) == "OwnAddress"
+                && Render(main.Single("AWS::Lightsail::StaticIp")["AttachedTo"]) == "OwnServer"
+                && Text(machine["BundleId"]) == "micro_3_0" && Text(machine["BlueprintId"]) == "ubuntu_24_04"
+                && machine["Networking"]!["Ports"]!.AsArray().Select(p =>
+                    $"{p!["Protocol"]}/{p["FromPort"]}/{p["ToPort"]}/{p["Cidrs"]![0]}")
+                    .SequenceEqual(new[] { "tcp/443/443/0.0.0.0/0", "tcp/8443/8443/0.0.0.0/0" }),
+                "the address serves only the two TLS ports");
+            records.Remove(link);
+        }
         var web = records.Where(record => Text(record["Type"]) != "CNAME").ToList();
         Require(
             web.Select(record => Text(record["Type"])).Order().SequenceEqual(new[] { "A", "AAAA" })
@@ -1109,7 +1168,10 @@ internal static partial class Checks
                 "0 GreaterThanThreshold NotificationAlarms",
                 "0 GreaterThanThreshold NotificationAlarms",
                 "0 GreaterThanThreshold NotificationAlarms",
-            }).Order()),
+            }).Concat(settings.OwnRelay ? new[]
+            {
+                "1 LessThanThreshold RelayAlarms", "1 LessThanThreshold RelayAlarms",
+            }.Concat(Enumerable.Repeat("1 GreaterThanOrEqualToThreshold RelayAlarms", 6)) : Array.Empty<string>()).Order()),
             "three alarms at half of each quota, one on codes the issuer does not know, three on the inbox worker, "
                 + "and where there is a sender one on its failures, one on provider refusals and one on the dead-letter "
                 + "queue, notify the operators");
@@ -1149,6 +1211,37 @@ internal static partial class Checks
             "{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['ACCOUNT#*']},"
             + $"'ForAllValues:StringEquals':{{'dynamodb:Attributes':[{attributes}]}},"
             + "'Null':{'dynamodb:LeadingKeys':'false','dynamodb:Attributes':'false'}}");
+        if (settings.OwnRelay)
+        {
+            var parameter = $"arn:AWS::Partition:ssm:AWS::Region:AWS::AccountId:parameter/chord-account/{settings.Stage}/relay";
+            GitHubRole("OwnRelease", settings.Staged("chord-account-relay-release"), new[]
+            {
+                "acm:ExportCertificate OwnCertificate", "lambda:GetFunctionUrlConfig RelayCheckFunction",
+                "lightsail:GetInstanceAccessDetails OwnServer", "lightsail:PutInstancePublicPorts OwnServer",
+                "lightsail:GetInstancePortStates *",
+                $"cloudformation:DescribeStacks arn:AWS::Partition:cloudformation:AWS::Region:AWS::AccountId:stack/{settings.MainStackName}/*",
+                $"ssm:GetParameter {parameter}/check", $"ssm:GetParameter {parameter}/command",
+                $"ssm:PutParameter {parameter}/check", $"ssm:PutParameter {parameter}/command",
+                $"ssm:PutParameter {parameter}/ssh-until", "sns:GetTopicAttributes RelayAlarms",
+                $"ssm:GetParameter {parameter}/ticket", $"ssm:PutParameter {parameter}/ticket",
+            });
+            GitHubRole("WatchOperator", settings.Staged("chord-account-relay-switch"),
+                new[] { "lambda:InvokeFunction WatchProbe" });
+            var writes = RoleGrants("WatchWriterRole").Where(g => !g.StartsWith("logs:", StringComparison.Ordinal));
+            var attributes = AccountAttributes("'pk','sk','destination','revision','monitor','serialNo'")
+                .Replace("ACCOUNT#*", "RELAY", StringComparison.Ordinal);
+            Require(writes.SequenceEqual(new[] { $"dynamodb:UpdateItem StorageAccountTableV2 {attributes}", $"ssm:PutParameter {parameter}/served" }),
+                "the writer updates only the switch partition and its attributes");
+            var probeGrants = RoleGrants("WatchProbeRole");
+            Require(probeGrants.Contains("sns:GetTopicAttributes RelayAlarms")
+                && !probeGrants.Any(g => g.StartsWith("cloudwatch:PutMetricData", StringComparison.Ordinal)),
+                "the monitor checks the subscription and writes no custom metrics");
+            Require(probeGrants.Where(g => g.StartsWith("dynamodb:", StringComparison.Ordinal))
+                .SequenceEqual(new[] { $"dynamodb:GetItem StorageAccountTableV2 {attributes}" })
+                && probeGrants.Where(g => g.StartsWith("lambda:", StringComparison.Ordinal))
+                .SequenceEqual(new[] { "lambda:InvokeFunction WatchDrain", "lambda:InvokeFunction WatchWriter" }),
+                "the probe reads the switch and invokes only its writer and drain");
+        }
         GitHubRole("RelayBlockRole", settings.Staged("chord-account-relay-block"), new[]
         {
             $"cloudformation:DescribeStacks {stack}",
@@ -1179,7 +1272,11 @@ internal static partial class Checks
                 $"dynamodb:DeleteItem StorageAccountTableV2 {probeKeys}",
                 $"dynamodb:PutItem StorageAccountTableV2 {probeKeys}",
                 $"dynamodb:UpdateItem StorageAccountTableV2 {probeKeys}",
-            });
+            }.Concat(settings.OwnRelay ? new[]
+            {
+                "dynamodb:GetItem StorageAccountTableV2 " + AccountAttributes("'pk','sk','destination'")
+                    .Replace("ACCOUNT#*", "RELAY", StringComparison.Ordinal),
+            } : Array.Empty<string>()).ToArray());
         }
 
         // The Push proof workflow's role, where the push proof is: it invokes the proof's function and does nothing else.

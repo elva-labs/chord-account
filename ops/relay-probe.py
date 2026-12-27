@@ -1,4 +1,4 @@
-"""The relay probe: connects to relay.<domain> of a stage other than production as devices of two accounts it makes
+"""The relay probe: connects to the selected relay of a stage other than production as devices of two accounts it makes
 for itself, and checks that the authorizer allows and refuses what the design says it does, that the broker holds a
 device to its own topics, and that blocking an account with ops/relay-block.sh ends its connection.
 
@@ -58,6 +58,14 @@ class Probe:
         self.table = outputs["AccountTable"]
         self.signing_key = outputs["SigningKey"]
         self.db = boto3.client("dynamodb")
+        self.own = False
+        if "RelayCommandParameter" in outputs:
+            item = self.db.get_item(TableName=self.table, ConsistentRead=True,
+                Key={"pk":{"S":"RELAY"}, "sk":{"S":"SWITCH"}},
+                ProjectionExpression="#to", ExpressionAttributeNames={"#to":"destination"}).get("Item")
+            if item and item["destination"]["S"] == "own":
+                self.host = f"link-1.{domain}"
+                self.own = True
         self.kms = boto3.client("kms")
         with urllib.request.urlopen(f"{self.issuer}.well-known/jwks", timeout=10) as response:
             self.kid = json.load(response)["keys"][0]["kid"]
@@ -132,7 +140,7 @@ class Probe:
                 raise RuntimeError(f"relay discovery failed or was cacheable (HTTP {response.status})")
             answer = json.load(response)
             if answer["state"] != "on" or answer["host"] != self.host or not answer.get("ticket"):
-                raise RuntimeError("expected an IoT relay ticket")
+                raise RuntimeError("expected a ticket for the selected relay")
             return answer["ticket"]
         finally:
             connection.close()
@@ -141,7 +149,11 @@ class Probe:
 
     def connect(self, client_id, token, username=VERSION, websockets=False):
         """A connection, and the reason the broker gave for its CONNACK."""
+        if self.own:
+            time.sleep(0.35)
         connection = Connection(client_id, websockets)
+        if self.own:
+            connection.client.will_set(f"chord/v1/{ACCOUNT}/all/{client_id}", b"\x01\x06" + bytes(23) + b"\x01", qos=1)
         reason = connection.open(self.host, username, token)
         return connection, reason
 
@@ -229,7 +241,7 @@ class Probe:
         self.check("subscribing to its own topics", c1.subscribe(f"chord/v1/{ACCOUNT}/{d1}/+") == "Granted QoS 1")
         self.check(
             "publishing to another device of the account",
-            c2.publish(f"chord/v1/{ACCOUNT}/{d1}/{d2}", b"probe") == "Success",
+            c2.publish(f"chord/v1/{ACCOUNT}/{d1}/{d2}", b"\x01\x01" + bytes(24) + b"probe") == "Success",
         )
         self.check("the other device receiving it", c1.received(f"chord/v1/{ACCOUNT}/{d1}/{d2}"))
         self.check(
@@ -297,6 +309,8 @@ class Probe:
         connection.close()
         self.expect("a blocked account", reason, False)
         self.check("clearing the block", self.block("clear"))
+        if self.own:
+            time.sleep(1)
         connection, reason = self.connect(d1, t1)
         connection.close()
         self.expect("the account once cleared", reason, True)
@@ -307,6 +321,8 @@ class Probe:
         connection.close()
         self.expect("a malformed relay_blocked", reason, False)
         self.set_meta("REMOVE relay_blocked")
+        if self.own:
+            time.sleep(1)
         connection, reason = self.connect(d1, t1)
         connection.close()
         self.expect("the malformed block removed", reason, True)
@@ -345,10 +361,11 @@ class Connection:
         self.client.username_pw_set(username, token or None)
         properties = Properties(PacketTypes.CONNECT)
         properties.SessionExpiryInterval = 0
+        properties.MaximumPacketSize = 245760
         try:
             self.client.connect(host, 443, keepalive=60, clean_start=True, properties=properties)
-        except OSError as error:
-            return f"no connection: {error}"
+        except OSError:
+            return "no connection"
         self.client.loop_start()
         if not self.connected.wait(WAIT):
             # A refusal can close the connection without a CONNACK.
@@ -413,4 +430,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        sys.exit("Relay probe failed.")

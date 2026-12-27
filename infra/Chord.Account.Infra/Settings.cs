@@ -11,7 +11,7 @@ namespace Chord.Account.Infra;
 /// names it has always had; every other stage adds its name to the stacks', to the client secret's and to the web
 /// ACL's metrics, so that it can stand in the same AWS account without touching production.
 /// Without a <c>domain</c> context value the app synthesises for a name that cannot be deployed, with stand-ins
-/// for the functions, so that synthesis needs nothing but the repository. The functions reserve concurrency only
+/// for the functions, so that synthesis needs nothing but the repository. Apart from the relay check, functions reserve concurrency only
 /// when the <c>reserveConcurrency</c> context value is <c>true</c>. The relay is on only for the accounts the
 /// <c>relayAccounts</c> context value lists, and for none when it is not given. The <c>deployRole</c> context value
 /// is the ARN of the role the deploy workflow runs as, which the OpenTofu state bucket's policy grants its access.
@@ -27,6 +27,7 @@ internal sealed partial record Settings(
     string GitHubClientId,
     string MinChordVersion,
     bool ReserveConcurrency,
+    bool ReserveRelayCheck,
     bool IsPlaceholder,
     string MinRelayChordVersion,
     string RelayAccounts,
@@ -141,6 +142,7 @@ internal sealed partial record Settings(
             gitHubClientId ?? "",
             minChordVersion,
             Flag(app, "reserveConcurrency"),
+            Context(app, "reserveRelayCheck") is null ? stage == Production : Flag(app, "reserveRelayCheck"),
             isPlaceholder,
             minRelayChordVersion,
             relayAccounts == "*" ? "*" : string.Join(',', listed),

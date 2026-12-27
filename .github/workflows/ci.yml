@@ -34,6 +34,8 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - run: python3 -B -m unittest discover ops -p test_watch.py
+      - run: python3 -B -m unittest discover ops/release
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
@@ -165,6 +167,8 @@ jobs:
               -c deployRole=arn:aws:iam::123456789012:role/chord-account-deploy
             ! grep -rq DUMMY cdk.out || exit 1
           done
+          npx cdk synth --ci -c stage=dev -c domain=chord-dev.example.com -c githubClientId=Iv1.example \
+            -c relayProbe=true -c ownRelay=true -c pushProof=true -c reserveRelayCheck=true
           npx cdk synth --ci -c stage=dev -c domain=chord-dev.example.com -c githubClientId=Iv1.example \
             -c ownRelay=true -c deployRole=arn:aws:iam::123456789012:role/chord-account-deploy
           npx cdk synth --ci -c stage=dev -c ownRelay=true -c relayTickets=true -c requireRelayTickets=true -c minRelayChordVersion=1.2.3

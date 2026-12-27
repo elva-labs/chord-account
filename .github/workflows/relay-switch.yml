@@ -1,0 +1,79 @@
+name: Relay switch
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        type: choice
+        options: [dev]
+        description: Deployment
+      destination:
+        type: choice
+        options: [iot, own]
+        description: Destination
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-switch-${{ inputs.stage }}
+  cancel-in-progress: false
+
+jobs:
+  carriers:
+    if: github.ref == 'refs/heads/main' && inputs.destination == 'own'
+    runs-on: ubuntu-26.04
+    environment: dev
+    steps:
+      - run: test "$ENABLED" = true
+        env:
+          ENABLED: ${{ vars.OWN_RELAY }}
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - run: pip install --only-binary=":all:" --require-hashes -r ops/release/requirements.txt
+      - name: Test MQTT over TLS and WebSockets
+        env:
+          ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
+          MIN_RELAY_CHORD_VERSION: ${{ vars.MIN_RELAY_CHORD_VERSION }}
+        run: python3 ops/release/deploy.py carriers
+
+  switch:
+    needs: carriers
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (inputs.destination == 'iot' || needs.carriers.result == 'success')
+    runs-on: ubuntu-26.04
+    environment: ${{ inputs.stage }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - run: test "$ENABLED" = true
+        env:
+          ENABLED: ${{ vars.OWN_RELAY }}
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-switch-${{ inputs.stage }}
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+      - name: Change only the revision observed by this run
+        env:
+          DESTINATION: ${{ inputs.destination }}
+          FUNCTION: chord-relay-monitor-${{ inputs.stage }}
+        run: |
+          invoke() {
+            aws lambda invoke --function-name "$FUNCTION" --cli-binary-format raw-in-base64-out \
+              --payload "$1" "$RUNNER_TEMP/reply" 2>/dev/null | jq -e 'has("FunctionError") | not' >/dev/null
+          }
+          invoke '{"action":"read"}'
+          request=$(jq -ce --arg to "$DESTINATION" '{revision, destination:$to}' "$RUNNER_TEMP/reply")
+          invoke "$request"
+          jq -e '. == true' "$RUNNER_TEMP/reply" >/dev/null || {
+            echo "::error::Check health, the confirmed alarm subscription and the switch revision."
+            exit 1
+          }

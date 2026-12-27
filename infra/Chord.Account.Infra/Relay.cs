@@ -87,6 +87,7 @@ internal sealed class Relay : Construct
             Attributes("ACCOUNT#*", AuthorizerAttributes));
 
         AllowTickets(Authorizer, settings);
+        Function? checkFunction = null;
         if (settings.OwnRelay)
         {
             var parameter = $"/chord-account/{settings.Stage}/relay/check";
@@ -99,13 +100,16 @@ internal sealed class Relay : Construct
             };
             var check = new ServiceFunction(this, "Check", new ServiceFunctionProps(
                 "Chord account relay check", codePath, MemorySize: 256, Timeout: Duration.Seconds(4),
-                ReservedConcurrency: 10, environment));
+                ReservedConcurrency: settings.ReserveRelayCheck ? 10 : null, environment));
             check.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
                 Attributes("ACCOUNT#*", AuthorizerAttributes));
             AllowTickets(check, settings);
             AllowSwitchRead(check, storage, settings);
             check.Allow(new[] { "ssm:GetParameter" },
                 new[] { $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}" });
+            Tags.Of(check.Function).Add(Notifications.CostTagKey, "relay-check");
+            Tags.Of(check.Logs).Add(Notifications.CostTagKey, "relay-check");
+            checkFunction = check.Function;
             _ = check.Function.AddFunctionUrl(new FunctionUrlOptions { AuthType = FunctionUrlAuthType.NONE });
         }
 
@@ -159,6 +163,12 @@ internal sealed class Relay : Construct
         });
 
         Alarms = AlarmTopic(this, "Alarms", settings, "Chord account: the relay's alarms");
+
+        if (checkFunction is not null)
+        {
+            var server = new OwnRelay(Stack.Of(this), settings, zone, checkFunction, Alarms);
+            _ = new RelayMonitor(Stack.Of(this), settings, storage, server, DataEndpoint, Alarms, checkFunction);
+        }
 
         Metric Iot(string name, string protocol) => new(new MetricProps
         {
@@ -231,6 +241,11 @@ internal sealed class Relay : Construct
                 MaxSessionDuration = Duration.Hours(1),
             });
             Allow(ProbeRole, new[] { "cloudformation:DescribeStacks" }, new[] { stackArn });
+            if (settings.OwnRelay)
+            {
+                Allow(ProbeRole, new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
+                    Attributes("RELAY", new[] { "pk", "sk", "destination" }));
+            }
             Allow(ProbeRole, new[] { "kms:Sign" }, new[] { storage.SigningKey.KeyArn },
                 new Dictionary<string, object>
                 {
@@ -333,7 +348,7 @@ internal sealed class Relay : Construct
             Attributes("RELAY", new[] { "pk", "sk", "destination", "revision" }));
     }
 
-    private static Dictionary<string, object> Attributes(string leadingKeys, string[] attributes) => new()
+    internal static Dictionary<string, object> Attributes(string leadingKeys, string[] attributes) => new()
     {
         ["ForAllValues:StringLike"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { leadingKeys } },
         ["ForAllValues:StringEquals"] = new Dictionary<string, object> { ["dynamodb:Attributes"] = attributes },
@@ -388,7 +403,7 @@ internal sealed class Relay : Construct
     }
 
     /// <summary>
-    /// The budget on AWS IoT's cost for the AWS account, which notifies the operators when the month's actual cost
+    /// The budget on AWS IoT and the tagged relay check's cost for the AWS account, which notifies the operators when the month's actual cost
     /// passes 80% of the amount and when its forecast passes all of it. AWS Budgets is in us-east-1 alone, so the
     /// edge stack holds it, with a topic of its own.
     /// </summary>
@@ -403,7 +418,28 @@ internal sealed class Relay : Construct
                 BudgetType = "COST",
                 TimeUnit = "MONTHLY",
                 BudgetLimit = new CfnBudget.SpendProperty { Amount = settings.RelayBudget, Unit = "USD" },
-                CostFilters = new Dictionary<string, object> { ["Service"] = new[] { "AWS IoT" } },
+                CostFilters = settings.OwnRelay ? null : new Dictionary<string, object> { ["Service"] = new[] { "AWS IoT" } },
+                Metrics = settings.OwnRelay ? new[] { "UnblendedCost" } : null,
+                FilterExpression = settings.OwnRelay ? new CfnBudget.ExpressionProperty
+                {
+                    Or = new[]
+                    {
+                        new CfnBudget.ExpressionProperty
+                        {
+                            Dimensions = new CfnBudget.ExpressionDimensionValuesProperty
+                            {
+                                Key = "SERVICE", Values = new[] { "AWS IoT", "Amazon Lightsail" },
+                            },
+                        },
+                        new CfnBudget.ExpressionProperty
+                        {
+                            Tags = new CfnBudget.TagValuesProperty
+                            {
+                                Key = Notifications.CostTagKey, Values = new[] { "relay-check" },
+                            },
+                        },
+                    },
+                } : null,
             },
             NotificationsWithSubscribers = new[]
             {
