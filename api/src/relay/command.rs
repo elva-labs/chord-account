@@ -12,7 +12,7 @@ use super::Connections;
 
 #[derive(Debug)]
 pub(super) enum Commands {
-    Http(Client),
+    Http(Box<Client>),
     Memory(Connections),
 }
 
@@ -50,7 +50,7 @@ impl Client {
             url: format!("https://{host}:8443/command"),
             ssm,
             parameter,
-            cache: Mutex::new(Cache::new()),
+            cache: Mutex::new(Cache::commands()),
             hints: Default::default(),
         })
     }
@@ -301,7 +301,7 @@ mod tests {
         let iot = Connections::default();
         let relay = Relay {
             iot: Broker::Memory(iot.clone()),
-            own: Some(Arc::new(Commands::Http(client))),
+            own: Some(Arc::new(Commands::Http(Box::new(client)))),
         };
         let server = async {
             let (stream, _) = listener.accept().await.unwrap();
@@ -375,7 +375,7 @@ mod tests {
         let iot = Connections::default();
         let relay = Relay {
             iot: Broker::Memory(iot.clone()),
-            own: Some(Arc::new(Commands::Http(client))),
+            own: Some(Arc::new(Commands::Http(Box::new(client)))),
         };
         let account = Id::from([1; 16]);
         let device = Id::from([2; 16]);
@@ -446,7 +446,10 @@ mod tests {
             let iot = Connections::default();
             let relay = Relay {
                 iot: Broker::Memory(iot.clone()),
-                own: Some(Arc::new(Commands::Http(client("SecureString", &url)))),
+                own: Some(Arc::new(Commands::Http(Box::new(client(
+                    "SecureString",
+                    &url,
+                ))))),
             };
             let device = Id::from([2; 16]);
             let start = Instant::now();

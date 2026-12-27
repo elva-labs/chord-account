@@ -77,6 +77,9 @@ jobs:
       ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
       GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
       OWN_RELAY: ${{ vars.OWN_RELAY }}
+      MIN_RELAY_CHORD_VERSION: ${{ vars.MIN_RELAY_CHORD_VERSION || '0.0.0' }}
+      RELAY_TICKETS: ${{ vars.RELAY_TICKETS || 'false' }}
+      REQUIRE_RELAY_TICKETS: ${{ vars.REQUIRE_RELAY_TICKETS || 'false' }}
       APNS_SANDBOX_SECRET_ARN: ${{ vars.APNS_SANDBOX_SECRET_ARN }}
       APNS_SANDBOX_TOPIC: ${{ vars.APNS_SANDBOX_TOPIC }}
       APNS_PRODUCTION_SECRET_ARN: ${{ vars.APNS_PRODUCTION_SECRET_ARN }}
@@ -164,6 +167,7 @@ jobs:
           npx cdk deploy "ChordAccountEdge-$STAGE" "ChordAccount-$STAGE" --ci --require-approval never \
             -c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "githubClientId=$GH_APP_CLIENT_ID" \
             -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL" -c relayProbe=true -c "pushProof=$PUSH_PROOF" \
+            -c "minRelayChordVersion=$MIN_RELAY_CHORD_VERSION" -c "relayTickets=$RELAY_TICKETS" -c "requireRelayTickets=$REQUIRE_RELAY_TICKETS" \
             -c "deployRole=$AWS_DEPLOY_ROLE_ARN" -c "notificationAccounts=$NOTIFICATION_ACCOUNTS" \
             -c "messageAccounts=$MESSAGE_ACCOUNTS" \
             -c "apnsSandboxSecretArn=$APNS_SANDBOX_SECRET_ARN" -c "apnsSandboxTopic=$APNS_SANDBOX_TOPIC" \

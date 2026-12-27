@@ -119,6 +119,7 @@ async fn queue_routes_each_environment_preserves_refresh_and_expiry_and_reports_
         fcm: None,
         storage: Storage::Memory(Default::default()),
         relay: Relay::NONE,
+        tickets: None,
         keys: Keys::default(),
         queue: Queue::None,
     };
