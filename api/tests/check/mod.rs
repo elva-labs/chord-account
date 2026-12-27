@@ -151,3 +151,104 @@ async fn relay_check_contract() {
         json!([false, false, null])
     );
 }
+
+#[path = "../../../relay/tests/support/mod.rs"]
+mod lab;
+
+// Hold the second successful check between the function and the broker.
+struct Local {
+    app: App,
+    calls: AtomicU32,
+    checked: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
+impl Local {
+    async fn call<T: DeserializeOwned>(&self, op: &str, mut body: Value) -> Option<T> {
+        body["op"] = json!(op);
+        let key = "s".repeat(32);
+        let secrets = Secrets::parse(&json!({"current":key}).to_string()).unwrap();
+        let response = secrets
+            .handle(
+                &self.app,
+                json!({
+                    "requestContext":{"http":{"method":"POST"}}, "headers":{"x-relay-secret":key},
+                    "body":body.to_string(),"isBase64Encoded":false
+                }),
+            )
+            .await;
+        serde_json::from_str(response["body"].as_str()?).ok()
+    }
+}
+
+use relay::check::{Admission, Admit, Check, Decisions, Recheck};
+impl Check for Local {
+    async fn admit(&self, request: Admit<'_>) -> Option<Admission> {
+        let reply: Admission = self.call("admit", json!(request)).await?;
+        if self.calls.fetch_add(1, Ordering::Relaxed) == 1 {
+            assert!(reply.grant.is_some());
+            self.checked.notify_one();
+            self.resume.notified().await;
+        }
+        Some(reply)
+    }
+    async fn recheck(&self, request: Recheck<'_>) -> Option<Decisions> {
+        self.call("recheck", json!(request)).await
+    }
+}
+
+#[tokio::test]
+async fn removal_closes_live_tls_and_invalidates_inflight_admission() {
+    use tokio::io::AsyncWriteExt;
+    let Some(account) =
+        relay_account(&[("CHORD_RELAY_OWN_HOST", "link-1.account.example.com")]).await
+    else {
+        return;
+    };
+    let (a, b) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.register(b).await;
+    select(&account.app, "own").await;
+    let checked = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let server = lab::Lab::start(Local {
+        app: account.app.clone(),
+        calls: AtomicU32::new(0),
+        checked: checked.clone(),
+        resume: resume.clone(),
+    })
+    .await;
+    let token = access_token(account.id, b, |c| c["exp"] = json!(4_000_000_000_u64));
+    let connect = lab::request(account.id, b, &token);
+    let mut live = server.tls(true).await;
+    live.write_all(&connect).await.unwrap();
+    lab::expect(&mut live, &relay::packet::connack(0)).await;
+    let mut late = server.tls(true).await;
+    late.write_all(&connect).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), checked.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        account
+            .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
+            .await
+            .status,
+        204
+    );
+    let end = account
+        .relay
+        .commands()
+        .into_iter()
+        .find(|c| c["op"] == "end")
+        .unwrap();
+    assert!(
+        server
+            .command(lab::SECRET, &end.to_string())
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    lab::expect(&mut live, &[224, 2, 135, 0]).await;
+    resume.notify_one();
+    lab::expect(&mut late, &relay::packet::connack(0x87)).await;
+    admission(&account.app, &b.to_string(), VERSION, &token, Some(false)).await;
+}

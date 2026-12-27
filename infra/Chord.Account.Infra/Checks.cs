@@ -1012,6 +1012,22 @@ internal static partial class Checks
     private static void Records(Template main, Settings settings)
     {
         var records = main.OfType("AWS::Route53::RecordSet").Select(record => record.Resource["Properties"]!).ToList();
+        Require(main.OfType("AWS::Lightsail::Instance").Count() == (settings.OwnRelay ? 1 : 0)
+            && main.OfType("AWS::Lightsail::StaticIp").Count() == (settings.OwnRelay ? 1 : 0),
+            "only the own relay has a machine and an address");
+        if (settings.OwnRelay)
+        {
+            var link = records.Single(r => Text(r["Name"]) == $"link-1.{settings.Domain}.");
+            var machine = main.Single("AWS::Lightsail::Instance");
+            Require(Text(link["Type"]) == "A" && Render(link["ResourceRecords"]![0]) == "OwnAddress"
+                && Render(main.Single("AWS::Lightsail::StaticIp")["AttachedTo"]) == "OwnServer"
+                && Text(machine["BundleId"]) == "micro_3_0" && Text(machine["BlueprintId"]) == "ubuntu_24_04"
+                && machine["Networking"]!["Ports"]!.AsArray().Select(p =>
+                    $"{p!["Protocol"]}/{p["FromPort"]}/{p["ToPort"]}/{p["Cidrs"]![0]}")
+                    .SequenceEqual(new[] { "tcp/443/443/0.0.0.0/0", "tcp/8443/8443/0.0.0.0/0" }),
+                "the address serves only the two TLS ports");
+            records.Remove(link);
+        }
         var web = records.Where(record => Text(record["Type"]) != "CNAME").ToList();
         Require(
             web.Select(record => Text(record["Type"])).Order().SequenceEqual(new[] { "A", "AAAA" })
