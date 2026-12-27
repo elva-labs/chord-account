@@ -2,6 +2,7 @@
 //! described in the design; each request and response is a type from the
 //! wire crate.
 
+pub mod admission;
 pub mod authorizer;
 pub mod clock;
 pub mod config;
