@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Fixed, Id};
 
 /// `GET /v1/relay`: where and how a device connects to the relay. Every field
-/// is present whatever the state, apart from `authorizer`.
+/// is present whatever the state, apart from `authorizer` and `ticket`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayConfig {
     pub state: RelayState,
@@ -33,6 +33,9 @@ pub struct RelayConfig {
     pub max_frame_bytes: u32,
     /// The oldest Chord the relay accepts.
     pub min_chord_version: String,
+    /// The MQTT password for this connection only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
 }
 
 /// Whether a device may use the relay. A Chord reads a state it does not

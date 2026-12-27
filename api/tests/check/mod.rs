@@ -151,3 +151,165 @@ async fn relay_check_contract() {
         json!([false, false, null])
     );
 }
+
+pub(super) fn tickets(required: bool) -> Option<Arc<chord_account_api::relay_ticket::Tickets>> {
+    let current = base64::engine::general_purpose::STANDARD.encode([7; 32]);
+    Some(Arc::new(
+        chord_account_api::relay_ticket::Tickets::fixed(
+            &json!({"current":current}).to_string(),
+            required,
+        )
+        .unwrap(),
+    ))
+}
+
+#[tokio::test]
+async fn relay_tickets_at_both_brokers_and_the_api() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let Some(mut account) =
+        relay_account(&[("CHORD_RELAY_OWN_HOST", "link-1.account.example.com")]).await
+    else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    assert!(
+        relay(&account, a, VERSION)
+            .await
+            .body
+            .get("ticket")
+            .is_none()
+    );
+    account.app.tickets = tickets(false);
+    assert_eq!(relay(&account, device(2), VERSION).await.status, 403);
+    assert!(
+        relay(&account, a, "1.2.9")
+            .await
+            .body
+            .get("ticket")
+            .is_none()
+    );
+    let request = account.event(a, "GET", "/v1/relay", None);
+    let (log, guard) = Captured::start();
+    let response = handle(&account.app, request.clone()).await;
+    drop(guard);
+    assert_eq!(response["headers"]["cache-control"], "no-store");
+    let config: RelayConfig = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
+    let ticket = config.ticket.unwrap();
+    assert!(!log.text().contains(&ticket));
+    let payload = URL_SAFE_NO_PAD
+        .decode(ticket.split('.').nth(1).unwrap())
+        .unwrap();
+    let claims: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(
+        claims,
+        json!({"aud":"chord-relay","sub":account.id,"did":a,"auth_time":NOW,"iat":NOW,"exp":NOW+900})
+    );
+    let mut misuse = request;
+    misuse["headers"]["authorization"] = json!(format!("Bearer {ticket}"));
+    misuse["requestContext"]["authorizer"]["jwt"]["claims"] = claims;
+    assert_eq!(handle(&account.app, misuse).await["statusCode"], 401);
+    let access = access_token(account.id, a, |_| {});
+    let wrong = access_token(account.id, a, |c| c["aud"] = json!("chord-relay"));
+    let event = |password: &str| connect(&a.to_string(), "?v=99.0.0", password);
+    for required in [false, true] {
+        account.app.tickets = tickets(required);
+        for (password, allowed) in [(&ticket, true), (&access, !required), (&wrong, false)] {
+            select(&account.app, "iot").await;
+            assert_eq!(
+                handle(&account.app, event(password)).await["isAuthenticated"],
+                allowed
+            );
+            select(&account.app, "own").await;
+            admission(
+                &account.app,
+                &a.to_string(),
+                "99.0.0",
+                password,
+                Some(allowed),
+            )
+            .await;
+        }
+    }
+    account.app.keys = Keys::default();
+    let admit = json!({"op":"admit","device":a,"version":VERSION,"password":ticket});
+    assert_eq!(
+        post(&account.app, &admit, 200).await["grant"],
+        json!({"account":account.id,"auth_time":NOW,"expiry":NOW+900})
+    );
+    select(&account.app, "iot").await;
+    for (advance, left) in [
+        (0, Some(900)),
+        (300, Some(600)),
+        (300, Some(300)),
+        (299, Some(300)),
+        (1, None),
+    ] {
+        account.app.clock.advance(advance);
+        assert_iot_answer(
+            handle(&account.app, event(&ticket)).await,
+            account.id,
+            a,
+            left,
+            "original ticket",
+        );
+    }
+    select(&account.app, "own").await;
+    assert!(post(&account.app, &admit, 200).await["grant"].is_null());
+}
+
+#[tokio::test]
+async fn ticket_admission_and_recheck_see_removal_and_sign_out() {
+    for removal in [true, false] {
+        let Some(mut account) =
+            relay_account(&[("CHORD_RELAY_OWN_HOST", "link-1.account.example.com")]).await
+        else {
+            return;
+        };
+        let a = device(1);
+        account.first_machine(a).await;
+        account.app.tickets = tickets(true);
+        select(&account.app, "own").await;
+        let config: RelayConfig = relay(&account, a, VERSION).await.ok(200);
+        let password = config.ticket.unwrap();
+        let body =
+            json!({"op":"recheck","entries":[{"account":account.id,"device":a,"auth_time":NOW}]});
+        for allowed in [true, false] {
+            admission(
+                &account.app,
+                &a.to_string(),
+                VERSION,
+                &password,
+                Some(allowed),
+            )
+            .await;
+            assert_eq!(
+                post(&account.app, &body, 200).await["decisions"],
+                json!([allowed])
+            );
+            if allowed {
+                let (sk, attr) = if removal {
+                    (format!("REVOKED#{a}"), "ttl")
+                } else {
+                    ("META".into(), "signed_out_at")
+                };
+                account
+                    .app
+                    .db
+                    .put_item()
+                    .table_name(&account.app.config.table)
+                    .item("pk", AttributeValue::S(account.pk()))
+                    .item("sk", AttributeValue::S(sk))
+                    .item(attr, AttributeValue::N((NOW + 1).to_string()))
+                    .send()
+                    .await
+                    .unwrap();
+            }
+        }
+        select(&account.app, "iot").await;
+        assert_eq!(
+            handle(&account.app, connect(&a.to_string(), "?v=1.4.0", &password)).await["isAuthenticated"],
+            false
+        );
+    }
+}

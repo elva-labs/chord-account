@@ -14,6 +14,7 @@ account, no account exists that it is off for, and the check of one is skipped w
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import secrets
@@ -118,6 +119,23 @@ class Probe:
         )["Signature"]
         return f"{signing_input}.{b64url(signature)}"
 
+    def ticket(self, access):
+        # A redirect must never forward the access token.
+        connection = http.client.HTTPSConnection(self.domain, timeout=WAIT)
+        try:
+            connection.request("GET", "/v1/relay", headers={
+                "Authorization": f"Bearer {access}", "Chord-Version": VERSION.removeprefix("?v="),
+            })
+            response = connection.getresponse()
+            if response.status != 200 or "no-store" not in response.getheader("Cache-Control", ""):
+                raise RuntimeError(f"relay discovery failed or was cacheable (HTTP {response.status})")
+            answer = json.load(response)
+            if answer["state"] != "on" or answer["host"] != self.host or not answer.get("ticket"):
+                raise RuntimeError("expected an IoT relay ticket")
+            return answer["ticket"]
+        finally:
+            connection.close()
+
     # Connections.
 
     def connect(self, client_id, token, username=VERSION, websockets=False):
@@ -150,14 +168,34 @@ class Probe:
     def run(self):
         d1, d2, removed, unregistered, off = new_id(), new_id(), new_id(), new_id(), new_id()
         now = int(time.time())
-        self.put(ACCOUNT, "META", signed_out_at={"N": str(now - 3600)})
-        self.put(ACCOUNT, f"DEVICE#{d1}")
-        self.put(ACCOUNT, f"DEVICE#{d2}")
+        tickets = os.environ.get("RELAY_TICKETS", "").lower() == "true"
+        required = os.environ.get("REQUIRE_RELAY_TICKETS", "").lower() == "true"
+        meta, device = {}, {}
+        if tickets:
+            # Discovery reads full account and device records. The probe never opens a session.
+            meta = {field: {"N": "0"} for field in (
+                "feed", "feed_floor", "generation", "devices_version", "records", "record_bytes",
+                "transcript_bytes", "assets", "asset_bytes",
+            )}
+            meta.update(created={"N": str(now)}, devices={"N": "2"})
+            device = {field: {"N": str(now)} for field in ("created", "registered", "last_seen")}
+            device.update(
+                platform={"S": "macos"}, chord_version={"S": VERSION.removeprefix("?v=")},
+                dsk={"B": bytes(32)}, dsk_ml_dsa={"B": bytes(1952)}, dxk={"B": bytes(1216)},
+                signature={"B": bytes(64)}, signature_ml_dsa={"B": bytes(3309)},
+            )
+        self.put(ACCOUNT, "META", signed_out_at={"N": str(now - 3600)}, **meta)
+        self.put(ACCOUNT, f"DEVICE#{d1}", **device)
+        self.put(ACCOUNT, f"DEVICE#{d2}", **device)
         self.put(ACCOUNT, f"REVOKED#{removed}", ttl={"N": str(now + 3600)})
         self.put(OFF_ACCOUNT, "META", signed_out_at={"N": "0"})
         self.put(OFF_ACCOUNT, f"DEVICE#{off}")
 
         t1, t2 = self.token(ACCOUNT, d1), self.token(ACCOUNT, d2)
+
+        if tickets:
+            access = t2
+            t1, t2 = self.ticket(t1), self.ticket(t2)
 
         # Allowed, over MQTT with ALPN and over WebSockets, and held to its own topics.
         c1, reason = self.connect(d1, t1)
@@ -214,6 +252,12 @@ class Probe:
             (OFF_CHECK, off, self.token(OFF_ACCOUNT, off), VERSION),
             ("an account that does not exist", d2, self.token(new_id(), d2), VERSION),
         ]
+        if tickets:
+            time.sleep(1)  # IoT allows one CONNECT per client id per second.
+            connection, reason = self.connect(d2, access)
+            connection.close()
+            self.expect("access token under the stage ticket policy", reason, not required)
+            time.sleep(1)
         if self.every_account:
             refused = [case for case in refused if case[0] != OFF_CHECK]
             print(f"skip {OFF_CHECK}: RELAY_ACCOUNTS is *, so the relay is on for every account and none is off")

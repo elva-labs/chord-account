@@ -95,7 +95,17 @@ async fn serve() -> Result<(), Error> {
         Clock::System,
     )
     .await?;
+    let tickets = std::env::var("CHORD_RELAY_TICKET_PARAMETER")
+        .ok()
+        .map(|name| {
+            Arc::new(chord_account_api::relay_ticket::Tickets::new(
+                aws_sdk_ssm::Client::new(&aws),
+                name,
+                std::env::var("CHORD_RELAY_REQUIRE_TICKETS").as_deref() == Ok("true"),
+            ))
+        });
     let app = App {
+        tickets,
         db: aws_sdk_dynamodb::Client::new(&aws),
         relay,
         keys,

@@ -47,22 +47,24 @@ impl Secrets {
 
 /// A miss on the header never triggers a refresh. Cache failures briefly
 /// to bound Parameter Store calls during an outage.
-pub struct Check {
+pub(crate) struct SecureParameter<T> {
+    parse: fn(&str) -> Option<T>,
     client: aws_sdk_ssm::Client,
     name: String,
-    cache: tokio::sync::Mutex<(Instant, Option<Secrets>)>,
+    cache: tokio::sync::Mutex<(Instant, Option<T>)>,
 }
 
-impl Check {
-    pub fn new(client: aws_sdk_ssm::Client, name: String) -> Self {
+impl<T: Clone> SecureParameter<T> {
+    pub fn new(client: aws_sdk_ssm::Client, name: String, parse: fn(&str) -> Option<T>) -> Self {
         Self {
+            parse,
             client,
             name,
             cache: tokio::sync::Mutex::new((Instant::now(), None)),
         }
     }
 
-    async fn read(&self) -> Option<Secrets> {
+    async fn read(&self) -> Option<T> {
         let output = self
             .client
             .get_parameter()
@@ -75,13 +77,10 @@ impl Check {
         if p.r#type()? != &aws_sdk_ssm::types::ParameterType::SecureString {
             return None;
         }
-        Secrets::parse(p.value()?)
+        (self.parse)(p.value()?)
     }
 
-    pub async fn handle(&self, app: &App, event: Value) -> Value {
-        if header(&event).is_none() {
-            return error(403);
-        }
+    pub async fn get(&self) -> Option<T> {
         let mut cache = self.cache.lock().await;
         if Instant::now() >= cache.0 {
             let secrets = tokio::time::timeout(Duration::from_secs(1), self.read())
@@ -91,10 +90,24 @@ impl Check {
             let seconds = if secrets.is_some() { 60 } else { 5 };
             *cache = (Instant::now() + Duration::from_secs(seconds), secrets);
         }
-        let Some(secrets) = cache.1.clone() else {
+        cache.1.clone()
+    }
+}
+
+pub struct Check(SecureParameter<Secrets>);
+
+impl Check {
+    pub fn new(client: aws_sdk_ssm::Client, name: String) -> Self {
+        Self(SecureParameter::new(client, name, Secrets::parse))
+    }
+
+    pub async fn handle(&self, app: &App, event: Value) -> Value {
+        if header(&event).is_none() {
+            return error(403);
+        }
+        let Some(secrets) = self.0.get().await else {
             return error(503);
         };
-        drop(cache);
         secrets.handle(app, event).await
     }
 }
@@ -297,7 +310,7 @@ mod tests {
                 .endpoint_url(url)
                 .build();
             let check = Check::new(aws_sdk_ssm::Client::from_conf(config), "check".into());
-            assert_eq!(check.read().await.is_some(), kind == "SecureString");
+            assert_eq!(check.0.get().await.is_some(), kind == "SecureString");
         }
     }
 }

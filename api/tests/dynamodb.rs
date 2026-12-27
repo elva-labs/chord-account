@@ -159,6 +159,7 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
             db,
             storage: Storage::Memory(bucket.clone()),
             relay: Relay::memory(relay.clone()),
+            tickets: None,
             keys: Keys::fixed(include_str!("vectors/relay/jwks.json")),
             queue: Queue::Memory(queue.clone()),
             fcm: None,
@@ -1898,13 +1899,14 @@ async fn the_relay_authorizer_refuses() {
 
 #[tokio::test]
 async fn a_relay_block_refuses_the_relay_and_nothing_else() {
-    let Some(account) = relay_account(&[]).await else {
+    let Some(mut account) = relay_account(&[]).await else {
         return;
     };
     let a = device(1);
     account.first_machine(a).await;
     check::select(&account.app, "own").await;
     let token = access_token(account.id, a, |_| {});
+    account.app.tickets = check::tickets(false);
     let block = |value: AttributeValue| {
         account
             .app
@@ -1956,6 +1958,7 @@ async fn a_relay_block_refuses_the_relay_and_nothing_else() {
             RelayState::On
         };
         assert_eq!(config.state, state, "{value:?}");
+        assert_eq!(config.ticket.is_some(), !blocked);
         // The account's other requests go on.
         let devices = account.get(a, "/v1/devices").await;
         assert_eq!(devices.status, 200, "{value:?}: {}", devices.body);
@@ -2527,6 +2530,7 @@ async fn the_relay_for_a_listed_account() {
         config,
         RelayConfig {
             state: RelayState::On,
+            ticket: None,
             host: "relay.example.com".into(),
             port: 443,
             websocket_path: "/mqtt".into(),
@@ -2599,7 +2603,7 @@ async fn the_relay_off_unless_listed() {
 
     // Set up, and listing other accounts or none.
     for listed in [device(9).to_string(), String::new()] {
-        let Some(other) = account(&[
+        let Some(mut other) = account(&[
             ("CHORD_RELAY_HOST", "relay.example.com"),
             ("CHORD_RELAY_ACCOUNTS", &listed),
             ("CHORD_RELAY_AUTHORIZER", "chord-relay"),
@@ -2609,8 +2613,10 @@ async fn the_relay_off_unless_listed() {
             return;
         };
         other.first_machine(a).await;
+        other.app.tickets = check::tickets(false);
         let config: RelayConfig = relay(&other, a, VERSION).await.ok(200);
         assert_eq!(config.state, RelayState::Off, "listing {listed:?}");
+        assert!(config.ticket.is_none());
         assert_eq!(config.host, "relay.example.com");
         assert_eq!(config.authorizer.as_deref(), Some("chord-relay"));
     }

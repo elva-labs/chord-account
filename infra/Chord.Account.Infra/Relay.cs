@@ -86,6 +86,7 @@ internal sealed class Relay : Construct
         Authorizer.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
             Attributes("ACCOUNT#*", AuthorizerAttributes));
 
+        AllowTickets(Authorizer, settings);
         if (settings.OwnRelay)
         {
             var parameter = $"/chord-account/{settings.Stage}/relay/check";
@@ -101,6 +102,7 @@ internal sealed class Relay : Construct
                 ReservedConcurrency: 10, environment));
             check.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
                 Attributes("ACCOUNT#*", AuthorizerAttributes));
+            AllowTickets(check, settings);
             AllowSwitchRead(check, storage, settings);
             check.Allow(new[] { "ssm:GetParameter" },
                 new[] { $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}" });
@@ -260,6 +262,20 @@ internal sealed class Relay : Construct
 
     /// <summary>The attributes the block workflow writes: the keys and the block.</summary>
     public static readonly string[] BlockAttributes = { "pk", "sk", "relay_blocked" };
+
+    public static void AllowTickets(ServiceFunction function, Settings settings)
+    {
+        if (!settings.RelayTickets)
+        {
+            return;
+        }
+
+        var parameter = $"/chord-account/{settings.Stage}/relay/ticket";
+        function.Function.AddEnvironment("CHORD_RELAY_TICKET_PARAMETER", parameter);
+        function.Function.AddEnvironment("CHORD_RELAY_REQUIRE_TICKETS", settings.RequireRelayTickets ? "true" : "false");
+        function.Allow(new[] { "ssm:GetParameter" },
+            new[] { $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}" });
+    }
 
     public ServiceFunction Authorizer { get; }
 

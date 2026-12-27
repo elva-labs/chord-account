@@ -136,6 +136,14 @@ impl Request {
 
     /// The claims, or `401 unauthorized` when one is missing or malformed.
     pub fn claims(&self) -> Result<Claims> {
+        // Gateway verifies the signature and audience. Relay claims are never API credentials.
+        if self
+            .claims
+            .get("aud")
+            .is_some_and(|aud| aud == "chord-relay")
+        {
+            return Err(ApiError::unauthorized());
+        }
         let id = |name: &str| -> Result<Id> {
             match self.claims.get(name) {
                 Some(Value::String(text)) => text.parse().map_err(|_| ApiError::unauthorized()),

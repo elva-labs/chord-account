@@ -92,6 +92,7 @@ internal sealed class MainStack : Stack
         {
             relay.AllowSwitchReads(api, storage, settings);
         }
+        Relay.AllowTickets(api, settings);
         Relay.AllowEndingConnections(api);
         Relay.AllowHints(api);
         notifications.AllowQueueing(api);

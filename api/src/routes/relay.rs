@@ -30,7 +30,17 @@ pub async fn get(ctx: &Context<'_>) -> Result<Response> {
     } else {
         &settings.host
     };
+    let ticket = match &ctx.app.tickets {
+        Some(tickets) if state == RelayState::On => Some(
+            tickets
+                .issue(&ctx.caller.claims, ctx.now())
+                .await
+                .ok_or_else(|| ApiError::internal("relay ticket unavailable"))?,
+        ),
+        _ => None,
+    };
     Response::ok(&RelayConfig {
+        ticket,
         state,
         host: host.to_owned(),
         port: RELAY_PORT,

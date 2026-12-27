@@ -75,6 +75,8 @@ Repository variables, set under Settings, Secrets and variables, Actions, on the
 | `ACCOUNT_HOSTED_ZONE` | no | The hosted zone's name, when it is a parent of the domain. It defaults to the domain. |
 | `GH_APP_CLIENT_ID` | yes | The GitHub App's client id. The CDK app refuses a domain without it. |
 | `RESERVE_CONCURRENCY` | no | `true` makes the four functions reserve concurrency, which needs an account limit of at least 181 in `eu-north-1`. Unset, empty or `false`, they reserve none. |
+| `RELAY_TICKETS` | no | Set to `true` after provisioning the stage’s [relay ticket key](design.md#relay-tickets). |
+| `REQUIRE_RELAY_TICKETS` | no | Set to `true` to refuse access tokens on both relays. Requires `RELAY_TICKETS`. |
 | `RELAY_ACCOUNTS` | no | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset or empty, none, and the relay is deployed but refuses every connection. |
 | `NOTIFICATION_ACCOUNTS` | no | The accounts notifications are on for, written as `RELAY_ACCOUNTS` is. Production uses the `prod` environment secret of the same name first and falls back to the variable when the secret is unset or empty. Keep lists of account ids in the secret so GitHub masks them in the public log. With both unset or empty, notifications are off. See [Notifications](#notifications) for the sender and privacy checks. |
 | `MESSAGE_ACCOUNTS` | no | The accounts the [mailbox for messages](design.md#messages) is on for, written as `RELAY_ACCOUNTS` is. As with `NOTIFICATION_ACCOUNTS`, the environment secret of the same name comes first, and a list of account ids belongs there. With both unset or empty, the mailbox is off for every account. |
@@ -164,7 +166,7 @@ The `dev` environment has no deployment branch rule. It holds these variables, w
 | `AWS_ACCOUNT_ID` | The dev account's id. |
 | `AWS_DEPLOY_ROLE_ARN` | The dev account's deploy role, which the workflow assumes and passes to the CDK app as `deployRole`. |
 | `ACCOUNT_DOMAIN` | The stage's domain, such as `chord-dev.example.com`. It is also the hosted zone's name. |
-| `RELAY_ACCOUNTS`, `NOTIFICATION_ACCOUNTS`, `MESSAGE_ACCOUNTS`, `ALARM_EMAIL` | As for production, and optional. `MESSAGE_ACCOUNTS` can be a secret of the environment instead. The relay is always on for the probe's own account on this stage. |
+| `RELAY_TICKETS`, `REQUIRE_RELAY_TICKETS`, `RELAY_ACCOUNTS`, `NOTIFICATION_ACCOUNTS`, `MESSAGE_ACCOUNTS`, `ALARM_EMAIL` | As for production, and optional. `MESSAGE_ACCOUNTS` can be a secret of the environment instead. The relay is always on for the probe's own account on this stage. |
 | `GOOGLE_WORKLOAD_IDENTITY_PROVIDER` | The workload identity provider the Deploy dev workflow signs in to Google through, as `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`. |
 | `GOOGLE_SERVICE_ACCOUNT` | The email of the service account that job acts as. |
 | `PUSH_PROOF` | Optional. `true` adds the [push proof](push-proof.md), a function that shows its role can send to phones through Firebase Cloud Messaging. The CDK app receives it as the context value `pushProof`, and refuses it for production. With it, the stage also has the role the Push proof workflow assumes. |
@@ -192,6 +194,7 @@ The relay is IoT Core at `relay.<domain>`, which the main stack sets up as the d
 | Context value | Value |
 | --- | --- |
 | `relayAccounts` | From `RELAY_ACCOUNTS`. `*`, or account ids separated by commas; synthesis fails on anything else. Not given, the relay is off for every account. |
+| `relayTickets`, `requireRelayTickets` | From `RELAY_TICKETS` and `REQUIRE_RELAY_TICKETS`. Both default to false. |
 | `minRelayChordVersion` | The oldest Chord the relay accepts. `cdk.json` sets it to `0.0.0`. |
 | `relayBudget` | The monthly budget on the AWS account's IoT cost, in whole US dollars. `cdk.json` sets it to `20`. |
 | `alarmEmail` | From `ALARM_EMAIL`. |
@@ -206,7 +209,7 @@ The Relay block workflow, started by hand with the stage, an account id and `blo
 
 ### The relay probe
 
-The Relay probe workflow, which Deploy dev runs once the stacks are deployed and which can also be started by hand, checks the dev stage's relay from outside. As the probe's role it makes two accounts of its own, signs tokens for their devices with the stage's signing key, connects to `relay.<domain>`, and checks that the authorizer accepts a registered device of an account the relay is on for and refuses a missing, broken, expired or foreign token, another device's token, a missing or unreadable Chord version, an unregistered, removed or signed-out device, an account that does not exist, one the relay is off for, a blocked one and one whose `relay_blocked` is malformed, that a device is held to its own topics, and that the block script ends a connection. The workflow gives the probe the environment's `RELAY_ACCOUNTS`. When it is `*` the relay is on for every account and none is off, so the probe skips the check of an account the relay is off for, prints a line saying so, and runs every other check; with accounts listed, or none, it runs that check too. It removes what it wrote when it ends. The role exists on the dev stage alone.
+The Relay probe workflow, which Deploy dev runs once the stacks are deployed and which can also be started by hand, checks the dev stage's relay from outside. As the probe's role it makes two accounts of its own, signs tokens for their devices with the stage's signing key, connects to `relay.<domain>`, and checks that the authorizer accepts a registered device of an account the relay is on for and refuses a missing, broken, expired or foreign token, another device's token, a missing or unreadable Chord version, an unregistered, removed or signed-out device, an account that does not exist, one the relay is off for, a blocked one and one whose `relay_blocked` is malformed, that a device is held to its own topics, and that the block script ends a connection. With tickets enabled the probe obtains the two MQTT passwords from `GET /v1/relay`, checks that the responses forbid caching and checks a valid access token against the stage’s ticket requirement. The workflow gives the probe the environment's `RELAY_ACCOUNTS`. When it is `*` the relay is on for every account and none is off, so the probe skips the check of an account the relay is off for, prints a line saying so, and runs every other check; with accounts listed, or none, it runs that check too. It removes what it wrote when it ends. The role exists on the dev stage alone.
 
 ### The authorizer
 

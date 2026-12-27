@@ -34,6 +34,8 @@ internal sealed partial record Settings(
     string? AlarmEmail,
     string GitHubSubject,
     bool OwnRelay,
+    bool RelayTickets,
+    bool RequireRelayTickets,
     bool RelayProbe,
     bool PushProof,
     string? DeployRole,
@@ -113,6 +115,13 @@ internal sealed partial record Settings(
         var gitHubSubject = Context(app, "githubSubject")
             ?? throw new InvalidOperationException("The githubSubject context value names the repository GitHub's tokens come from.");
 
+        var tickets = Flag(app, "relayTickets");
+        var requireTickets = Flag(app, "requireRelayTickets");
+        if (requireTickets && !tickets)
+        {
+            throw new InvalidOperationException("Requiring relay tickets needs relayTickets enabled.");
+        }
+
         return new Settings(
             stage,
             domain,
@@ -128,6 +137,8 @@ internal sealed partial record Settings(
             Context(app, "alarmEmail"),
             gitHubSubject,
             Flag(app, "ownRelay"),
+            tickets,
+            requireTickets,
             relayProbe,
             pushProof,
             deployRole,
