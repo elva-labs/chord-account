@@ -4,6 +4,7 @@
 //! during rotation. Each secret is at least 32 bytes.
 //! Run in a dedicated Linux cgroup v2 service with MemoryMax=700M.
 use relay::{check::Https, server::Server};
+use std::io::Write;
 use std::{env, fs, process::ExitCode};
 use subtle::ConstantTimeEq;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -45,19 +46,53 @@ async fn run() -> Result<(), &'static str> {
         .map_err(|_| "listener")
 }
 
-fn main() -> ExitCode {
-    std::panic::set_hook(Box::new(|_| {
-        eprintln!("relay panic");
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(location) = info.location() {
+            let file = location
+                .file()
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("unknown");
+            let _ = writeln!(std::io::stderr(), "relay panic {file}:{}", location.line());
+        } else {
+            let _ = writeln!(std::io::stderr(), "relay panic unknown");
+        }
         std::process::exit(1)
     }));
+}
+fn main() -> ExitCode {
+    install_panic_hook();
     let result = tokio::runtime::Runtime::new()
         .map_err(|_| "runtime")
         .and_then(|rt| rt.block_on(run()));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
-            eprintln!("relay failure {reason}");
+            let _ = writeln!(std::io::stderr(), "relay failure {reason}");
             ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn panic_reports_location_without_payload() {
+    if env::var_os("RELAY_PANIC_CHILD").is_some() {
+        install_panic_hook();
+        panic!("payload must stay private");
+    }
+    let result = std::process::Command::new(env::current_exe().unwrap())
+        .args(["--exact", "panic_reports_location_without_payload"])
+        .env("RELAY_PANIC_CHILD", "1")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let line = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        line.trim()
+            .strip_prefix("relay panic main.rs:")
+            .unwrap()
+            .parse::<u32>()
+            .is_ok()
+    );
 }

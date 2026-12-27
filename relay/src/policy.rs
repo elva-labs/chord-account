@@ -1,10 +1,11 @@
-use crate::{check::*, packet::Connect, router::*, version};
+use crate::{check::*, packet::Connect, router::*, stats, version};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::{Instant, sleep, timeout};
 
+#[derive(Default)]
 pub struct State {
     pub router: Router,
     revision: u64,
@@ -15,12 +16,14 @@ impl State {
         self.last
             .is_some_and(|t| t.elapsed() < Duration::from_secs(90))
     }
-    fn accept(&mut self, revision: u64) -> bool {
+    fn accept(&mut self, revision: u64, complete: bool) -> bool {
         if revision < self.revision {
             return false;
         }
         self.revision = revision;
-        self.last = Some(Instant::now());
+        if complete {
+            self.last = Some(Instant::now());
+        }
         true
     }
 }
@@ -34,8 +37,14 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-fn expired(grant: &Grant) -> bool {
-    grant.expiry <= now() || grant.checked.elapsed() >= Duration::from_secs(300)
+fn expiry_reason(grant: &Grant) -> Option<&'static std::sync::atomic::AtomicU64> {
+    if grant.expiry <= now() {
+        Some(&stats::CREDENTIAL_EXPIRED)
+    } else if grant.checked.elapsed() >= Duration::from_secs(300) {
+        Some(&stats::GRACE_EXPIRED)
+    } else {
+        None
+    }
 }
 
 // Each socket owns its timer. A renewal can only move the grace deadline
@@ -55,6 +64,11 @@ pub(crate) async fn deadline(state: &Mutex<State>, key: Key, g: Generation) {
             let grace = Duration::from_secs(300).saturating_sub(p.grant.checked.elapsed());
             let delay = expiry.min(grace);
             if delay.is_zero() {
+                stats::count(if expiry.is_zero() {
+                    &stats::CREDENTIAL_EXPIRED
+                } else {
+                    &stats::GRACE_EXPIRED
+                });
                 s.router.remove(key, 0x87, true);
                 return;
             }
@@ -77,11 +91,7 @@ impl<C: Check> Broker<C> {
     pub fn new(check: C) -> Arc<Self> {
         Arc::new(Self {
             check,
-            state: Mutex::new(State {
-                router: Router::default(),
-                revision: 0,
-                last: None,
-            }),
+            state: Mutex::default(),
         })
     }
     pub async fn admit(&self, c: Connect<'_>) -> Result<Session, u8> {
@@ -102,10 +112,14 @@ impl<C: Check> Broker<C> {
             checked.elapsed().as_millis() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        let response = response.ok().flatten().ok_or(0x88)?;
+        let response = response.ok().flatten().ok_or_else(|| {
+            stats::count(&stats::CHECK_UNAVAILABLE);
+            0x88
+        })?;
         let mut state = self.state.lock().unwrap();
         state.router.pending(key, g)?;
-        if !state.accept(response.revision) {
+        if !state.accept(response.revision, true) {
+            stats::count(&stats::STALE_REVISION);
             return Err(0x88);
         }
         let identity = response
@@ -151,12 +165,17 @@ impl<C: Check> Broker<C> {
     async fn attempt(&self, batch: &[(Entry, Generation)]) -> bool {
         let checked = Instant::now();
         let entries: Vec<_> = batch.iter().map(|b| b.0).collect();
-        let Ok(Some(result)) = timeout(
+        let response = timeout(
             Duration::from_secs(5),
             self.check.recheck(Recheck { entries: &entries }),
         )
-        .await
-        else {
+        .await;
+        stats::count(&stats::RECHECK_COUNT);
+        stats::RECHECK_MS.fetch_add(
+            checked.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let Ok(Some(result)) = response else {
             return false;
         };
         if result.decisions.len() != batch.len()
@@ -172,10 +191,10 @@ impl<C: Check> Broker<C> {
         {
             return true;
         }
-        if !state.accept(result.revision) {
+        let complete = result.decisions.iter().all(Option::is_some);
+        if !state.accept(result.revision, complete) {
             return false;
         }
-        let complete = result.decisions.iter().all(Option::is_some);
         for ((entry, g), allowed) in batch.iter().zip(result.decisions) {
             let key = (entry.account, entry.device);
             let Some(p) = state
@@ -186,10 +205,17 @@ impl<C: Check> Broker<C> {
             else {
                 continue;
             };
-            if expired(&p.grant)
-                || allowed == Some(false)
-                || !version::at_least(&p.grant.version, &result.minimum_version)
-            {
+            let reason = expiry_reason(&p.grant).or_else(|| {
+                if allowed == Some(false) {
+                    Some(&stats::POLICY_DENIED)
+                } else if !version::at_least(&p.grant.version, &result.minimum_version) {
+                    Some(&stats::VERSION_DENIED)
+                } else {
+                    None
+                }
+            });
+            if let Some(reason) = reason {
+                stats::count(reason);
                 state.router.remove(key, 0x87, true);
             } else if allowed == Some(true) {
                 p.grant.checked = p.grant.checked.max(checked)
@@ -296,7 +322,8 @@ mod tests {
         b.attempt(&snapshot).await;
         assert!(!b.state.lock().unwrap().healthy());
         answer(&b, 2, None, "1.0.0-beta.1");
-        b.attempt(&snapshot).await;
+        assert!(!b.attempt(&snapshot).await);
+        assert!(!b.state.lock().unwrap().healthy());
         assert_eq!(*s.stop.borrow(), 0);
         tokio::time::advance(Duration::from_secs(1)).await;
         deadline(&b.state, s.key, s.generation).await;

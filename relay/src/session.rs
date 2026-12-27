@@ -56,6 +56,40 @@ pub async fn send<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+// Two token buckets for each resource. Each clock records when its
+// bucket will be full again. Only the current frame waits in memory.
+struct Pace([Instant; 4]);
+impl Pace {
+    async fn wait(&mut self, bytes: usize) {
+        let cost = |rate| Duration::from_nanos((bytes as u64 * 1_000_000_000).div_ceil(rate));
+        let charges = [
+            Duration::from_millis(10),
+            cost(512 << 10),
+            Duration::from_micros(2500),
+            cost(2 << 20),
+        ];
+        let capacities = [6500, 6500, 250, 250];
+        let now = Instant::now();
+        let mut ready = now;
+        for ((full, cost), ms) in self.0.iter().zip(charges).zip(capacities) {
+            let available = Duration::from_millis(ms) - cost;
+            ready = ready.max(
+                now + full
+                    .saturating_duration_since(now)
+                    .saturating_sub(available),
+            );
+        }
+        if ready > now {
+            crate::stats::count(&crate::stats::PACED);
+            tokio::time::sleep_until(ready).await;
+        }
+        let now = Instant::now();
+        for (full, cost) in self.0.iter_mut().zip(charges) {
+            *full = (*full).max(now) + cost;
+        }
+    }
+}
+
 struct Reader<'a> {
     state: &'a Mutex<State>,
     key: Key,
@@ -66,30 +100,21 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     async fn run<R: AsyncRead + Unpin>(&self, input: &mut Input<R>) -> io::Result<bool> {
-        let mut recent = std::collections::VecDeque::<(Instant, usize)>::new();
-        let mut bytes = 0;
+        let mut pace = Pace([Instant::now(); 4]);
         loop {
             let stream::Packet(first, body, _permit) =
                 timeout(Duration::from_secs(90), input.packet(packet::LIMIT)).await??;
             let (a, d) = self.key;
             let p = packet::decode(first, &body, a, d).ok_or_else(invalid)?;
-            if let Packet::Publish { frame, .. } = &p {
-                loop {
-                    let now = Instant::now();
-                    while recent
-                        .front()
-                        .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(1))
-                    {
-                        bytes -= recent.pop_front().unwrap().1;
-                    }
-                    if recent.len() < 100 && bytes + frame.len() <= 512 * 1024 {
-                        bytes += frame.len();
-                        recent.push_back((now, frame.len()));
-                        break;
-                    }
-                    crate::stats::count(&crate::stats::PACED);
-                    tokio::time::sleep_until(recent[0].0 + Duration::from_secs(1)).await;
+            // The final read after a write error only looks for DISCONNECT.
+            if self.acks.is_closed() {
+                if let Packet::Disconnect { will } = p {
+                    return Ok(will);
                 }
+                continue;
+            }
+            if let Packet::Publish { frame, .. } = &p {
+                pace.wait(frame.len()).await;
             }
             let mut state = self.state.lock().unwrap();
             let router = &mut state.router;
@@ -492,6 +517,120 @@ mod tests {
             expected.extend(prefix);
             expected.extend([42; 100]);
             assert_eq!(w.0, [expected]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn burst_credit_is_bounded_and_refills_at_the_sustained_rate() {
+        for (count, len) in [(850, 200), (85, 52428)] {
+            let start = Instant::now();
+            let mut pace = Pace([start; 4]);
+            for _ in 0..count {
+                pace.wait(len).await
+            }
+            assert!(
+                (Duration::from_millis(1990)..Duration::from_millis(2050))
+                    .contains(&start.elapsed())
+            );
+        }
+    }
+    #[tokio::test]
+    async fn clean_disconnect_behind_other_packets() {
+        use std::{
+            pin::Pin,
+            sync::Arc,
+            task::{Context, Poll},
+        };
+        use tokio::{
+            io::AsyncWriteExt,
+            sync::{Semaphore, oneshot},
+        };
+        struct Breaks(usize, Option<oneshot::Sender<()>>);
+        impl AsyncWrite for Breaks {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                b: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.0 == 0 {
+                    if let Some(t) = self.1.take() {
+                        let _ = t.send(());
+                    }
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+                self.0 -= 1;
+                Poll::Ready(Ok(b.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let bytes = |a: u8| chord_account_wire::Fixed([a; 16]);
+        for (what, tail) in [
+            ("alone", vec![224u8, 0]),
+            ("after a PUBACK", vec![64, 2, 0, 1, 224, 0]),
+            ("after a PINGREQ", vec![192, 0, 224, 0]),
+        ] {
+            let state = Mutex::new(State::default());
+            let (a, d, seer) = (bytes(1), bytes(2), bytes(3));
+            let header = FrameHeader {
+                kind: FrameKind::Gone,
+                session: NO_SESSION,
+                counter: 7,
+            };
+            let grant = || Grant {
+                auth_time: 0,
+                expiry: u64::MAX,
+                version: "1".into(),
+                checked: Instant::now(),
+            };
+            let (s, mut see) = {
+                let mut st = state.lock().unwrap();
+                let r = &mut st.router;
+                let g = r.begin((a, d));
+                let s = r.install((a, d), g, grant(), header).unwrap();
+                r.subscribe((a, d), g, true);
+                let g2 = r.begin((a, seer));
+                let see = r.install((a, seer), g2, grant(), header).unwrap();
+                r.route(
+                    Topic::All {
+                        account: a,
+                        from: seer,
+                    },
+                    header.to_bytes().into(),
+                    true,
+                );
+                r.route(
+                    Topic::All {
+                        account: a,
+                        from: seer,
+                    },
+                    header.to_bytes().into(),
+                    true,
+                );
+                r.subscribe((a, seer), g2, true);
+                (s, see)
+            };
+            let (tx, broke) = oneshot::channel();
+            let (mut client, reader) = tokio::io::duplex(64);
+            tokio::spawn(async move {
+                broke.await.unwrap();
+                client.write_all(&tail).await.unwrap();
+            });
+            let (ctx, crx) = mpsc::channel(100);
+            let budget = Arc::new(Semaphore::new(1 << 20));
+            run(
+                Input::new(reader, false, ctx, budget.clone(), budget),
+                Breaks(2, Some(tx)),
+                crx,
+                s,
+                &state,
+            )
+            .await;
+            assert!(see.queue.try_recv().is_err(), "{what}");
         }
     }
 }

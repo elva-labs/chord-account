@@ -8,7 +8,13 @@ use tokio::sync::{Semaphore, mpsc};
 pub fn exercise(bytes: &[u8], ws: bool) {
     let (tx, _rx) = mpsc::channel(100);
     let budget = Arc::new(Semaphore::new(packet::LIMIT));
-    let mut input = Input::new(bytes, ws, tx, budget.clone(), budget);
+    let mut input = Input::new(
+        bytes,
+        ws,
+        tx,
+        budget,
+        Arc::new(Semaphore::new(packet::LIMIT)),
+    );
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()

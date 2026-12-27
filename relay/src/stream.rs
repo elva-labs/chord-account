@@ -162,7 +162,8 @@ impl<R: AsyncRead + Unpin> Input<R> {
                 let charge = self
                     .budget
                     .clone()
-                    .try_acquire_many_owned(len as u32)
+                    .acquire_many_owned(len as u32)
+                    .await
                     .map_err(|_| invalid())?;
                 let mut body = vec![0; len];
                 self.fill(&mut body).await?;
