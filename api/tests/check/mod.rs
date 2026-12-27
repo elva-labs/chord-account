@@ -104,6 +104,10 @@ async fn relay_check_contract() {
         assert_eq!(response, vector["answer"]);
         assert_eq!(reads().len(), count);
     }
+    let mut escaped = admit.clone();
+    escaped["password"] = json!("\x01".repeat(3000));
+    assert_eq!(post(&app, &escaped, 200).await, vectors[1]["answer"]);
+    assert_eq!(reads(), ["SWITCH"]);
     let failed = intercepted(Some("SWITCH".into()));
     for request in [admit, mixed, empty] {
         post(&failed, request, 503).await;
@@ -111,6 +115,31 @@ async fn relay_check_contract() {
     }
     post(&intercepted(Some("META".into())), admit, 503).await;
     assert_eq!(reads().len(), 4);
+    let revocation = async |ttl: u64| {
+        account
+            .app
+            .db
+            .put_item()
+            .table_name(&account.app.config.table)
+            .item("pk", AttributeValue::S(account.pk()))
+            .item("sk", AttributeValue::S(format!("REVOKED#{}", device(1))))
+            .item("ttl", AttributeValue::N(ttl.to_string()))
+            .send()
+            .await
+            .unwrap();
+    };
+    let failed_meta = intercepted(Some("META".into()));
+    revocation(NOW + 1).await;
+    assert_eq!(
+        post(&failed_meta, mixed, 200).await["decisions"],
+        json!([false, false, false])
+    );
+    revocation(NOW - 1).await;
+    assert_eq!(
+        post(&failed_meta, mixed, 200).await["decisions"],
+        json!([null, false, false])
+    );
+    reads();
     let entries: Vec<_> = (1..=100)
         .map(|n| {
             json!({
@@ -135,6 +164,27 @@ async fn relay_check_contract() {
         .push(mixed["entries"][0].clone());
     post(&app, &batch, 400).await;
     assert!(reads().is_empty());
+    for (name, value) in [("signed_out_at", NOW), ("relay_blocked", 1)] {
+        account
+            .app
+            .db
+            .put_item()
+            .table_name(&account.app.config.table)
+            .item("pk", AttributeValue::S(account.pk()))
+            .item("sk", AttributeValue::S("META".into()))
+            .item(name, AttributeValue::N(value.to_string()))
+            .send()
+            .await
+            .unwrap();
+        for sk in ["DEVICE", "REVOKED"] {
+            let failed = intercepted(Some(format!("{sk}#{}", device(1))));
+            assert_eq!(
+                post(&failed, mixed, 200).await["decisions"],
+                json!([false, false, false])
+            );
+            assert_eq!(post(&failed, admit, 200).await, vectors[1]["answer"]);
+        }
+    }
     account
         .app
         .db
@@ -148,7 +198,7 @@ async fn relay_check_contract() {
     assert_eq!(post(&app, admit, 200).await, vectors[1]["answer"]);
     assert_eq!(
         post(&app, mixed, 200).await["decisions"],
-        json!([false, false, null])
+        json!([false, false, false])
     );
 }
 

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aws_sdk_dynamodb::error::ProvideErrorMetadata;
 use aws_sdk_dynamodb::types::AttributeValue;
 use chord_account_wire::Id;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
@@ -143,9 +144,9 @@ impl Keys {
                     cache.keys = keys;
                     cache.readable = true;
                 }
-                Err(error) => {
+                Err(_) => {
                     cache.readable = false;
-                    tracing::warn!(%error, "the issuer's key set was not read");
+                    tracing::warn!(reason = "jwks_read", "the issuer's key set was not read");
                 }
             }
         }
@@ -211,7 +212,7 @@ impl From<Broker> for Assignment {
 
 impl Assignment {
     pub(crate) async fn own(app: &App) -> Result<(Self, u64), Failure> {
-        let (broker, revision) = switch(app).await?;
+        let (broker, revision) = bounded_read(switch(app)).await?;
         Ok((
             Self {
                 relay: Broker::Own,
@@ -376,13 +377,47 @@ pub async fn check_account(
     // 5. The account, the sign-out, the removal and the registration.
     let pk = store::pk(&account);
     let (revoked_sk, device_sk) = (store::revoked_sk(&device), store::device_sk(&device));
+    let relay = relay.into();
+    let read = async |sk: &str, attributes: &[&str]| {
+        let request = get(app, &pk, sk, attributes);
+        if relay.destination.is_some() {
+            bounded_read(request).await
+        } else {
+            request.await
+        }
+    };
     let (assigned, meta, revoked, registered) = tokio::join!(
-        relay.into().check(app),
-        get(app, &pk, META, &["signed_out_at", "relay_blocked"]),
-        get(app, &pk, &revoked_sk, &["ttl"]),
-        get(app, &pk, &device_sk, &[]),
+        relay.check(app),
+        read(META, &["signed_out_at", "relay_blocked"]),
+        read(&revoked_sk, &["ttl"]),
+        read(&device_sk, &[]),
     );
-    let (meta, revoked, registered) = (meta?, revoked?, registered?);
+    let checks = [
+        meta.and_then(|item| check_meta(item, auth_time)),
+        revoked.and_then(|item| check_revocation(item, now)),
+        registered.and_then(|item| {
+            item.map(|_| ())
+                .ok_or(Refused("the device is not registered"))
+        }),
+        assigned,
+    ];
+    // A definite refusal closes the connection even when another read failed.
+    if let Some(error) = checks.iter().find(|r| matches!(r, Err(Refused(_)))) {
+        return *error;
+    }
+    checks.into_iter().collect()
+}
+
+async fn bounded_read<T>(read: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
+    tokio::time::timeout(Duration::from_millis(500), read)
+        .await
+        .map_err(|_| {
+            tracing::warn!(reason = "table_timeout");
+            Unavailable("the account table read timed out")
+        })?
+}
+
+fn check_meta(meta: Option<Item>, auth_time: u64) -> Result<(), Failure> {
     let meta = meta.ok_or(Refused("the account does not exist"))?;
     let signed_out_at = match meta.get("signed_out_at") {
         None => 0,
@@ -396,6 +431,13 @@ pub async fn check_account(
             "the account was signed out everywhere after the sign-in",
         ));
     }
+    if store::relay_blocked(&meta) {
+        return Err(Refused("the account is blocked from the relay"));
+    }
+    Ok(())
+}
+
+fn check_revocation(revoked: Option<Item>, now: u64) -> Result<(), Failure> {
     if let Some(revoked) = revoked {
         let ttl = match revoked.get("ttl") {
             None => None,
@@ -406,15 +448,7 @@ pub async fn check_account(
             return Err(Refused("the device was removed"));
         }
     }
-    if registered.is_none() {
-        return Err(Refused("the device is not registered"));
-    }
-
-    // 6. The block.
-    if store::relay_blocked(&meta) {
-        return Err(Refused("the account is blocked from the relay"));
-    }
-    assigned
+    Ok(())
 }
 
 /// A strongly consistent read of one item's `pk` and `attributes`, the
@@ -436,8 +470,12 @@ async fn get(app: &App, pk: &str, sk: &str, attributes: &[&str]) -> Result<Optio
         .send()
         .await
         .map(|output| output.item)
-        .map_err(|_| {
-            tracing::error!("the account table was not read");
+        .map_err(|error| {
+            tracing::error!(
+                reason = "table_read",
+                code = error.code().unwrap_or("transport"),
+                "the account table was not read"
+            );
             Unavailable("the account table was not read")
         })
 }
@@ -454,6 +492,14 @@ fn has_scope(scope: Option<&Value>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_read_deadline() {
+        let start = tokio::time::Instant::now();
+        let result = bounded_read::<()>(std::future::pending()).await;
+        assert!(matches!(result, Err(Unavailable(_))));
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+    }
 
     #[tokio::test]
     async fn issuer_and_google_offer_only_http_1_1() {

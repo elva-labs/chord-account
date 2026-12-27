@@ -28,7 +28,7 @@ mkdir -p out/issuer
   "$image" \
   bash -euo pipefail -c '
     dnf install -y -q clang zlib-devel tar gzip findutils libicu >/dev/null
-    curl -sSfL "https://raw.githubusercontent.com/dotnet/install-scripts/$INSTALL_SCRIPT_COMMIT/src/dotnet-install.sh" -o /tmp/dotnet-install.sh
+    curl -sSfL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/dotnet/install-scripts/$INSTALL_SCRIPT_COMMIT/src/dotnet-install.sh" -o /tmp/dotnet-install.sh
     echo "$INSTALL_SCRIPT_SHA256  /tmp/dotnet-install.sh" | sha256sum --check --quiet
     bash /tmp/dotnet-install.sh --jsonfile /src/global.json --install-dir /usr/share/dotnet >/dev/null
     export PATH=/usr/share/dotnet:$PATH DOTNET_ROOT=/usr/share/dotnet
