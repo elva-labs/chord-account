@@ -48,6 +48,7 @@ async fn check<'a>(app: &'a App, event: &Value) -> Result<Allowed<'a>, &'static 
         mqtt["username"].as_str().and_then(chord_version),
     )
     .await
+    .map_err(admission::Failure::reason)
 }
 
 /// The version in a user name of the form `?v=<version>`, among any other

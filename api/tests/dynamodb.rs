@@ -20,6 +20,7 @@ use aws_sdk_dynamodb::types::{
     KeyType, Projection, ProjectionType, ScalarAttributeType,
 };
 use base64::Engine as _;
+use chord_account_api::admission::Failure::{Refused, Unavailable};
 use chord_account_api::queue::Messages;
 use chord_account_api::relay::Connections;
 use chord_account_api::storage::{Memory, Object};
@@ -1555,12 +1556,61 @@ async fn relay_account(more: &[(&str, &str)]) -> Option<Account> {
     account(&env).await
 }
 
+/// Capture just this invocation. Never include the event or log in a failure.
+async fn iot(app: &App, event: Value, refusal: Option<&str>, label: &str) -> Value {
+    let (captured, guard) = Captured::start();
+    let answer = handle(app, event.clone()).await;
+    drop(guard);
+    let log = captured.text();
+    let mqtt = &event["protocolData"]["mqtt"];
+    for field in ["clientId", "password"] {
+        if let Some(value) = mqtt[field].as_str().filter(|v| !v.is_empty()) {
+            assert!(!log.contains(value), "{label}: logged MQTT field");
+        }
+    }
+    for id in [
+        Id::from([0xA0; 16]),
+        Id::from([0xB0; 16]),
+        device(1),
+        device(2),
+        device(3),
+    ] {
+        assert!(!log.contains(&id.to_string()), "{label}: logged id");
+    }
+    let mut lines = log
+        .lines()
+        .filter(|line| line.contains("a relay connection is refused"));
+    if let Some(reason) = refusal {
+        assert!(
+            answer == json!({"isAuthenticated": false}),
+            "{label}: expected refusal"
+        );
+        let line = lines
+            .next()
+            .unwrap_or_else(|| panic!("{label}: missing refusal log"));
+        assert!(
+            line.contains(" INFO ")
+                && line.ends_with(&format!("a relay connection is refused reason={reason:?}")),
+            "{label}: expected refusal reason {reason}"
+        );
+        if reason == "the account table was not read" {
+            assert!(
+                log.lines()
+                    .any(|line| line.contains(" ERROR ") && line.contains(reason)),
+                "{label}: missing read error"
+            );
+        }
+    }
+    assert!(lines.next().is_none(), "{label}: unexpected refusal log");
+    answer
+}
+
 /// Compare the complete IoT answer, including the policy string as sent.
-fn assert_iot_answer(answer: Value, account: Id, device: Id, disconnect: Option<u64>) {
+fn assert_iot_answer(answer: Value, account: Id, device: Id, disconnect: Option<u64>, label: &str) {
     let Some(seconds) = disconnect else {
         assert!(
             answer == json!({"isAuthenticated": false}),
-            "expected an IoT refusal"
+            "{label}: expected an IoT refusal"
         );
         return;
     };
@@ -1589,7 +1639,7 @@ fn assert_iot_answer(answer: Value, account: Id, device: Id, disconnect: Option<
                 "disconnectAfterInSeconds": seconds,
                 "policyDocuments": [policy],
             }),
-        "unexpected IoT allow response"
+        "{label}: unexpected IoT allow response"
     );
 }
 
@@ -1603,13 +1653,13 @@ async fn the_relay_authorizer_allows_a_registered_device() {
 
     let token = access_token(account.id, a, |_| {});
     let answer = handle(&account.app, connect(&a.to_string(), "?v=1.4.0", &token)).await;
-    assert_iot_answer(answer, account.id, a, Some(840));
+    assert_iot_answer(answer, account.id, a, Some(840), "registered");
 
     // A token about to expire still gets IoT's least disconnect time, and
     // a refresh brings the same token as the connect did.
     let late = access_token(account.id, a, |claims| claims["exp"] = json!(NOW + 30));
     let answer = handle(&account.app, connect(&a.to_string(), "?v=1.4.0&x=y", &late)).await;
-    assert_iot_answer(answer, account.id, a, Some(300));
+    assert_iot_answer(answer, account.id, a, Some(300), "near expiry");
 
     // A scope given as a list, and on for every account.
     let Some(every) = relay_account(&[("CHORD_RELAY_ACCOUNTS", "*")]).await else {
@@ -1620,7 +1670,7 @@ async fn the_relay_authorizer_allows_a_registered_device() {
         claims["scope"] = json!(["chord.sync", "offline_access"]);
     });
     let answer = handle(&every.app, connect(&a.to_string(), "?v=1.3.0", &listed)).await;
-    assert_iot_answer(answer, every.id, a, Some(840));
+    assert_iot_answer(answer, every.id, a, Some(840), "scope list");
 }
 
 #[tokio::test]
@@ -1631,63 +1681,75 @@ async fn the_relay_authorizer_refuses() {
     let (a, b, c) = (device(1), device(2), device(3));
     account.first_machine(a).await;
     account.register(b).await;
-    let refused = |answer: Value, what: &str| {
-        assert_eq!(answer, json!({ "isAuthenticated": false }), "{what}");
-    };
     let good = access_token(account.id, a, |_| {});
     let id = a.to_string();
-    let ask = |client: String, username: &str, token: String| {
-        let event = connect(&client, username, &token);
-        let app = account.app.clone();
-        async move { handle(&app, event).await }
+    let ask = async |client: &str, username: &str, token: &str, reason: &str, label: &str| {
+        iot(
+            &account.app,
+            connect(client, username, token),
+            Some(reason),
+            label,
+        )
+        .await;
     };
-    assert_eq!(
-        ask(id.clone(), "?v=1.4.0", good.clone()).await["isAuthenticated"],
-        true
-    );
-
-    for (field, value) in [
-        ("password", json!("!!")),
-        ("password", json!("/w==")),
-        ("password", Value::Null),
-        ("clientId", Value::Null),
-        ("username", json!(42)),
+    let mismatch = "the client id is not the token's did";
+    let no_version = "the user name carries no Chord version";
+    let old = "the Chord version is below the relay's minimum";
+    let verify = "the token does not verify";
+    let scope = "the token lacks the scope";
+    let auth = "the token has no auth_time";
+    for (field, value, reason) in [
+        ("password", json!("!!"), "no token"),
+        ("password", json!("/w=="), "no token"),
+        ("password", Value::Null, "no token"),
+        ("clientId", Value::Null, mismatch),
+        ("username", json!(42), no_version),
     ] {
         let mut event = connect(&id, "?v=1.4.0", &good);
         event["protocolData"]["mqtt"][field] = value;
-        refused(handle(&account.app, event).await, field);
+        iot(&account.app, event, Some(reason), field).await;
     }
-    refused(ask(id.clone(), "?v=1.4.0", String::new()).await, "no token");
-    refused(
-        ask(id.clone(), "?v=1.4.0", "not.a.token".into()).await,
-        "not a token",
-    );
+    ask(&id, "?v=1.4.0", "", "no token", "empty password").await;
+    ask(
+        &id,
+        "?v=1.4.0",
+        "not.a.token",
+        "the token does not read",
+        "bad token",
+    )
+    .await;
     let mut forged = good.clone();
     forged.truncate(forged.len() - 4);
     forged.push_str("AAAA");
-    refused(
-        ask(id.clone(), "?v=1.4.0", forged).await,
-        "a broken signature",
-    );
-    for (what, change) in [
+    ask(&id, "?v=1.4.0", &forged, verify, "broken signature").await;
+    for (what, reason, change) in [
         (
             "another issuer",
+            verify,
             ("iss", json!("https://elsewhere.example.com/")),
         ),
-        ("another audience", ("aud", json!("someone-else"))),
-        ("expired", ("exp", json!(NOW))),
-        ("no scope", ("scope", json!("openid offline_access"))),
-        ("sub not an id", ("sub", json!("account"))),
-        ("did not an id", ("did", json!("device"))),
-        ("no did", ("did", Value::Null)),
-        ("negative auth_time", ("auth_time", json!(-1))),
-        ("fractional auth_time", ("auth_time", json!(1.5))),
-        ("invalid auth_time", ("auth_time", json!("later"))),
-        ("missing scope", ("scope", Value::Null)),
-        ("missing issuer", ("iss", Value::Null)),
-        ("missing audience", ("aud", Value::Null)),
-        ("missing expiry", ("exp", Value::Null)),
-        ("no auth_time", ("auth_time", Value::Null)),
+        ("another audience", verify, ("aud", json!("someone-else"))),
+        ("expired", "the token has expired", ("exp", json!(NOW))),
+        ("no scope", scope, ("scope", json!("openid offline_access"))),
+        (
+            "sub not an id",
+            "sub is not an id",
+            ("sub", json!("account")),
+        ),
+        (
+            "did not an id",
+            "did is not an id",
+            ("did", json!("device")),
+        ),
+        ("no did", "the token has no did", ("did", Value::Null)),
+        ("negative auth_time", auth, ("auth_time", json!(-1))),
+        ("fractional auth_time", auth, ("auth_time", json!(1.5))),
+        ("invalid auth_time", auth, ("auth_time", json!("later"))),
+        ("missing scope", scope, ("scope", Value::Null)),
+        ("missing issuer", verify, ("iss", Value::Null)),
+        ("missing audience", verify, ("aud", Value::Null)),
+        ("missing expiry", verify, ("exp", Value::Null)),
+        ("no auth_time", auth, ("auth_time", Value::Null)),
     ] {
         let token = access_token(account.id, a, |claims| {
             if change.1.is_null() {
@@ -1696,45 +1758,52 @@ async fn the_relay_authorizer_refuses() {
                 claims[change.0] = change.1.clone();
             }
         });
-        refused(ask(id.clone(), "?v=1.4.0", token).await, what);
+        ask(&id, "?v=1.4.0", &token, reason, what).await;
     }
-
-    // Another device's client id, and the version.
-    refused(
-        ask(b.to_string(), "?v=1.4.0", good.clone()).await,
-        "another client id",
-    );
-    refused(ask(id.clone(), "", good.clone()).await, "no version");
-    refused(
-        ask(id.clone(), "?v=", good.clone()).await,
-        "an empty version",
-    );
-    refused(
-        ask(id.clone(), "?v=soon", good.clone()).await,
-        "not a version",
-    );
-    refused(ask(id.clone(), "?v=1.2.9", good.clone()).await, "too old");
-
-    // A device that has not registered, and one that was removed.
-    refused(
-        ask(
-            c.to_string(),
-            "?v=1.4.0",
-            access_token(account.id, c, |_| {}),
-        )
-        .await,
-        "not registered",
-    );
+    ask(
+        &b.to_string(),
+        "?v=1.4.0",
+        &good,
+        mismatch,
+        "another client",
+    )
+    .await;
+    for (username, reason) in [
+        ("", no_version),
+        ("?v=", no_version),
+        ("?v=soon", old),
+        ("?v=1.2.9", old),
+    ] {
+        ask(&id, username, &good, reason, username).await;
+    }
+    ask(
+        &c.to_string(),
+        "?v=1.4.0",
+        &access_token(account.id, c, |_| {}),
+        "the device is not registered",
+        "unregistered",
+    )
+    .await;
     let b_token = access_token(account.id, b, |_| {});
-    assert_eq!(
-        ask(b.to_string(), "?v=1.4.0", b_token.clone()).await["isAuthenticated"],
-        true
+    assert_iot_answer(
+        handle(&account.app, connect(&b.to_string(), "?v=1.4.0", &b_token)).await,
+        account.id,
+        b,
+        Some(840),
+        "before removal",
     );
     let removed = account
         .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
         .await;
     assert_eq!(removed.status, 204, "{}", removed.body);
-    refused(ask(b.to_string(), "?v=1.4.0", b_token).await, "removed");
+    ask(
+        &b.to_string(),
+        "?v=1.4.0",
+        &b_token,
+        "the device was removed",
+        "removed",
+    )
+    .await;
 
     // A sign-out everywhere after the sign-in.
     let earlier = access_token(account.id, a, |claims| {
@@ -1752,56 +1821,52 @@ async fn the_relay_authorizer_refuses() {
         .send()
         .await
         .expect("signed_out_at is written");
-    refused(ask(id.clone(), "?v=1.4.0", earlier).await, "signed out");
-    assert_eq!(
-        ask(id.clone(), "?v=1.4.0", good.clone()).await["isAuthenticated"],
-        true
+    ask(
+        &id,
+        "?v=1.4.0",
+        &earlier,
+        "the account was signed out everywhere after the sign-in",
+        "signed out",
+    )
+    .await;
+    assert_iot_answer(
+        handle(&account.app, connect(&id, "?v=1.4.0", &good)).await,
+        account.id,
+        a,
+        Some(840),
+        "after sign-in",
     );
 
-    // An account the relay is not on for, or that does not exist.
     let other = Id::from([0xB0; 16]);
-    refused(
-        ask(id.clone(), "?v=1.4.0", access_token(other, a, |_| {})).await,
+    ask(
+        &id,
+        "?v=1.4.0",
+        &access_token(other, a, |_| {}),
+        "the relay is off for the account",
         "not listed",
-    );
-    let Some(unlisted) = relay_account(&[("CHORD_RELAY_ACCOUNTS", "")]).await else {
-        return;
-    };
-    unlisted.first_machine(a).await;
-    refused(
-        handle(
-            &unlisted.app,
-            connect(&id, "?v=1.4.0", &access_token(unlisted.id, a, |_| {})),
-        )
-        .await,
-        "the relay off",
-    );
-    let Some(missing) = relay_account(&[("CHORD_RELAY_ACCOUNTS", "*")]).await else {
-        return;
-    };
-    refused(
-        handle(
-            &missing.app,
-            connect(&id, "?v=1.4.0", &access_token(other, a, |_| {})),
-        )
-        .await,
-        "no such account",
-    );
-
-    // Without the issuer or the ARN, nothing is allowed.
-    for unset in ["CHORD_ISSUER", "CHORD_RELAY_IOT_ARN"] {
+    )
+    .await;
+    for unset in [
+        "CHORD_RELAY_ACCOUNTS",
+        "CHORD_ISSUER",
+        "CHORD_RELAY_IOT_ARN",
+    ] {
         let Some(unconfigured) = relay_account(&[(unset, "")]).await else {
             return;
         };
         unconfigured.first_machine(a).await;
-        refused(
-            handle(
-                &unconfigured.app,
-                connect(&id, "?v=1.4.0", &access_token(unconfigured.id, a, |_| {})),
-            )
-            .await,
+        let reason = if unset == "CHORD_RELAY_ACCOUNTS" {
+            "the relay is off for the account"
+        } else {
+            "the authorizer is not configured"
+        };
+        iot(
+            &unconfigured.app,
+            connect(&id, "?v=1.4.0", &good),
+            Some(reason),
             unset,
-        );
+        )
+        .await;
     }
 }
 
@@ -1827,7 +1892,7 @@ async fn a_relay_block_refuses_the_relay_and_nothing_else() {
     };
     let answer =
         || async { handle(&account.app, connect(&a.to_string(), "?v=1.4.0", &token)).await };
-    assert_iot_answer(answer().await, account.id, a, Some(840));
+    assert_iot_answer(answer().await, account.id, a, Some(840), "no block");
 
     for (value, blocked) in [
         (AttributeValue::N("1".into()), true),
@@ -1840,7 +1905,15 @@ async fn a_relay_block_refuses_the_relay_and_nothing_else() {
         block(value.clone())
             .await
             .expect("relay_blocked is written");
-        assert_iot_answer(answer().await, account.id, a, (!blocked).then_some(840));
+        let label = format!("block {value:?}");
+        let answer = iot(
+            &account.app,
+            connect(&a.to_string(), "?v=1.4.0", &token),
+            blocked.then_some("the account is blocked from the relay"),
+            &label,
+        )
+        .await;
+        assert_iot_answer(answer, account.id, a, (!blocked).then_some(840), &label);
         let config: RelayConfig = relay(&account, a, VERSION).await.ok(200);
         let state = if blocked {
             RelayState::Blocked
@@ -1863,18 +1936,17 @@ async fn the_relay_authorizer_fails_closed() {
     account.first_machine(a).await;
     let id = a.to_string();
     let token = access_token(account.id, a, |_| {});
-    let check = |app: App, token: String, allowed: bool| {
-        let event = connect(&id, "?v=1.4.0", &token);
-        async move {
-            assert_iot_answer(
-                handle(&app, event).await,
-                account.id,
-                a,
-                allowed.then_some(840),
-            )
-        }
+    let check = async |app: &App, token: &str, reason: Option<&str>, label: &str| {
+        let answer = iot(app, connect(&id, "?v=1.4.0", token), reason, label).await;
+        assert_iot_answer(
+            answer,
+            account.id,
+            a,
+            reason.is_none().then_some(840),
+            label,
+        );
     };
-    check(account.app.clone(), token.clone(), true).await;
+    check(&account.app, &token, None, "registered").await;
 
     // A token signed another way, or with a key the issuer does not publish.
     let claims: Value = {
@@ -1895,7 +1967,7 @@ async fn the_relay_authorizer_fails_closed() {
             .expect("an HMAC key"),
     )
     .expect("the token is signed");
-    check(account.app.clone(), hmac, false).await;
+    check(&account.app, &hmac, Some("the token is not RS256"), "HS256").await;
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
     header.kid = Some("another-key".into());
     let unknown = jsonwebtoken::encode(
@@ -1904,7 +1976,26 @@ async fn the_relay_authorizer_fails_closed() {
         &jsonwebtoken::EncodingKey::from_rsa_der(include_bytes!("vectors/relay/key.der")),
     )
     .expect("the token is signed");
-    check(account.app.clone(), unknown, false).await;
+    check(
+        &account.app,
+        &unknown,
+        Some("the token's key is unknown"),
+        "unknown kid",
+    )
+    .await;
+
+    let mut broken = account.app.clone();
+    broken.keys = Keys::fixed("invalid");
+    let reason = "the token's key is unknown";
+    check(&broken, &token, Some(reason), "unreadable key set").await;
+    for (app, expected) in [
+        (&broken, Unavailable(reason)),
+        (&account.app, Refused(reason)),
+    ] {
+        let result =
+            chord_account_api::admission::admit(app, &unknown, Some(&id), Some("1.4.0")).await;
+        assert_eq!(result.err(), Some(expected));
+    }
 
     header.kid = None;
     let unnamed = jsonwebtoken::encode(
@@ -1913,12 +2004,24 @@ async fn the_relay_authorizer_fails_closed() {
         &jsonwebtoken::EncodingKey::from_rsa_der(include_bytes!("vectors/relay/key.der")),
     )
     .unwrap();
-    check(account.app.clone(), unnamed, false).await;
+    check(
+        &account.app,
+        &unnamed,
+        Some("the token names no key"),
+        "no kid",
+    )
+    .await;
 
     // A table that cannot be read.
     let mut unreadable = account.app.clone();
     unreadable.config.table = "chord-account-missing".into();
-    check(unreadable, token.clone(), false).await;
+    check(
+        &unreadable,
+        &token,
+        Some("the account table was not read"),
+        "no table",
+    )
+    .await;
 
     let put = |sk: String, attribute: Option<(&str, AttributeValue)>| {
         let mut request = account
@@ -1947,7 +2050,13 @@ async fn the_relay_authorizer_fails_closed() {
         put(revoked.clone(), ttl.clone().map(|ttl| ("ttl", ttl)))
             .await
             .expect("REVOKED is written");
-        check(account.app.clone(), token.clone(), !removed).await;
+        check(
+            &account.app,
+            &token,
+            removed.then_some("the device was removed"),
+            &format!("ttl {ttl:?}"),
+        )
+        .await;
     }
     account
         .app
@@ -1959,7 +2068,7 @@ async fn the_relay_authorizer_fails_closed() {
         .send()
         .await
         .expect("REVOKED is deleted");
-    check(account.app.clone(), token.clone(), true).await;
+    check(&account.app, &token, None, "revocation cleared").await;
 
     put(
         "META".into(),
@@ -1970,7 +2079,7 @@ async fn the_relay_authorizer_fails_closed() {
     let equal = access_token(account.id, a, |claims| {
         claims["auth_time"] = json!((NOW - 3600).to_string())
     });
-    check(account.app.clone(), equal, true).await;
+    check(&account.app, &equal, None, "equal sign-out").await;
 
     // A signed_out_at that does not read.
     account
@@ -1985,7 +2094,13 @@ async fn the_relay_authorizer_fails_closed() {
         .send()
         .await
         .expect("signed_out_at is written");
-    check(account.app.clone(), token, false).await;
+    check(
+        &account.app,
+        &token,
+        Some("the account's signed_out_at is malformed"),
+        "malformed signed_out_at",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -2013,8 +2128,180 @@ async fn relay_admission_and_account_checks_are_independent_of_iot() {
         check_account(app, allowed.account, allowed.device, allowed.auth_time, NOW).await
     };
     assert_eq!(check(&app).await, Ok(()));
+    assert_eq!(
+        check_account(&app, account.id, device(2), allowed.auth_time, NOW).await,
+        Err(Refused("the device is not registered"))
+    );
+
+    let put = async |sk: &str, name: &str, value: u64| {
+        app.db
+            .put_item()
+            .table_name(&app.config.table)
+            .item("pk", AttributeValue::S(account.pk()))
+            .item("sk", AttributeValue::S(sk.into()))
+            .item(name, AttributeValue::N(value.to_string()))
+            .send()
+            .await
+            .unwrap();
+    };
+    let delete = async |sk: &str| {
+        app.db
+            .delete_item()
+            .table_name(&app.config.table)
+            .key("pk", AttributeValue::S(account.pk()))
+            .key("sk", AttributeValue::S(sk.into()))
+            .send()
+            .await
+            .unwrap();
+    };
+    let revoked = format!("REVOKED#{a}");
+    put(&revoked, "ttl", NOW + 1).await;
+    assert_eq!(check(&app).await, Err(Refused("the device was removed")));
+    delete(&revoked).await;
+    put("META", "signed_out_at", allowed.auth_time + 1).await;
+    assert_eq!(
+        check(&app).await,
+        Err(Refused(
+            "the account was signed out everywhere after the sign-in"
+        ))
+    );
+    put("META", "relay_blocked", 1).await;
+    assert_eq!(
+        check(&app).await,
+        Err(Refused("the account is blocked from the relay"))
+    );
+    delete("META").await;
+    assert_eq!(
+        check(&app).await,
+        Err(Refused("the account does not exist"))
+    );
+
     app.config.relay.host.clear();
-    assert_eq!(check(&app).await, Err("the relay is off for the account"));
+    assert_eq!(
+        check(&app).await,
+        Err(Refused("the relay is off for the account"))
+    );
+}
+
+/// Inspect the three reads allowed by the authorizer role and fail one in isolation.
+#[derive(Debug)]
+struct RelayReads {
+    seen: Arc<Mutex<Vec<String>>>,
+    fail: Option<String>,
+}
+
+impl Intercept for RelayReads {
+    fn name(&self) -> &'static str {
+        "RelayReads"
+    }
+
+    fn read_before_execution(
+        &self,
+        context: &BeforeSerializationInterceptorContextRef<'_>,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        use aws_sdk_dynamodb::operation::get_item::GetItemInput;
+        let input = context
+            .input()
+            .downcast_ref::<GetItemInput>()
+            .expect("GetItem");
+        let sk = input.key().unwrap()["sk"].as_s().unwrap();
+        assert_eq!(input.consistent_read(), Some(true));
+        let names = input.expression_attribute_names().unwrap();
+        let mut attributes: Vec<_> = input
+            .projection_expression()
+            .unwrap()
+            .split(',')
+            .map(|name| names[name.trim()].as_str())
+            .collect();
+        attributes.sort_unstable();
+        match sk.split('#').next().unwrap() {
+            "META" => assert_eq!(attributes, ["pk", "relay_blocked", "signed_out_at"]),
+            "REVOKED" => assert_eq!(attributes, ["pk", "ttl"]),
+            "DEVICE" => assert_eq!(attributes, ["pk"]),
+            _ => panic!("unexpected relay read"),
+        }
+        self.seen.lock().unwrap().push(sk.clone());
+        if self.fail.as_ref() == Some(sk) {
+            return Err("failed relay read".into());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn relay_reads_only_after_rollout_and_requires_every_read() {
+    use chord_account_api::admission::check_account;
+    let Some(account) = relay_account(&[]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let token = access_token(account.id, a, |_| {});
+    let event = || connect(&a.to_string(), "?v=1.4.0", &token);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let intercepted = |fail| {
+        let reads = RelayReads {
+            seen: seen.clone(),
+            fail,
+        };
+        let db = account.app.db.config().to_builder().interceptor(reads);
+        App {
+            db: aws_sdk_dynamodb::Client::from_conf(db.build()),
+            ..account.app.clone()
+        }
+    };
+    let app = intercepted(None);
+    let other = access_token(Id::from([0xB0; 16]), a, |_| {});
+    iot(
+        &app,
+        connect(&a.to_string(), "?v=1.4.0", &other),
+        Some("the relay is off for the account"),
+        "unlisted",
+    )
+    .await;
+    assert!(seen.lock().unwrap().is_empty());
+
+    assert_iot_answer(
+        handle(&app, event()).await,
+        account.id,
+        a,
+        Some(840),
+        "all reads",
+    );
+    let expected = [format!("DEVICE#{a}"), "META".into(), format!("REVOKED#{a}")];
+    let mut reads = std::mem::take(&mut *seen.lock().unwrap());
+    reads.sort();
+    assert!(reads == expected, "expected exactly three relay reads");
+
+    let reason = "the account table was not read";
+    for sk in expected {
+        let label = sk.split('#').next().unwrap();
+        let failing = intercepted(Some(sk.clone()));
+        iot(&failing, event(), Some(reason), label).await;
+        assert_eq!(
+            check_account(&failing, account.id, a, NOW - 3600, NOW).await,
+            Err(Unavailable(reason)),
+            "{label}"
+        );
+    }
+    account
+        .app
+        .db
+        .delete_item()
+        .table_name(&account.app.config.table)
+        .key("pk", AttributeValue::S(account.pk()))
+        .key("sk", AttributeValue::S("META".into()))
+        .send()
+        .await
+        .unwrap();
+    iot(
+        &app,
+        event(),
+        Some("the account does not exist"),
+        "missing META with registered device",
+    )
+    .await;
 }
 
 /// `GET /v1/relay` from `device`, with `version` as its `Chord-Version`.

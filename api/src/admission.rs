@@ -16,6 +16,24 @@ use crate::config::RelaySettings;
 use crate::store::{self, Item, META};
 use crate::version;
 
+use Failure::{Refused, Unavailable};
+
+/// Both outcomes deny admission. Only an unavailable check can be retried
+/// without treating the credentials or account as refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Refused(&'static str),
+    Unavailable(&'static str),
+}
+
+impl Failure {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Refused(reason) | Unavailable(reason) => reason,
+        }
+    }
+}
+
 /// The audience of the issuer's access tokens for the API and the relay.
 const AUDIENCE: &str = "chord-account-api";
 /// The scope a token needs.
@@ -43,6 +61,8 @@ struct KeysInner {
 struct Cache {
     keys: HashMap<String, DecodingKey>,
     fetched: Option<Instant>,
+    /// A miss is definitive only after a successful read.
+    readable: bool,
 }
 
 impl std::fmt::Debug for Keys {
@@ -96,37 +116,43 @@ impl Keys {
 
     /// The keys of `jwks`, a key set, and no others.
     pub fn fixed(jwks: &str) -> Self {
-        let keys = read_jwks(jwks.as_bytes()).unwrap_or_default();
+        let keys = read_jwks(jwks.as_bytes());
         Self(Arc::new(KeysInner {
             url: None,
             http: None,
             cache: tokio::sync::Mutex::new(Cache {
-                keys,
+                readable: keys.is_ok(),
+                keys: keys.unwrap_or_default(),
                 fetched: None,
             }),
         }))
     }
 
-    async fn get(&self, kid: &str) -> Option<DecodingKey> {
+    async fn get(&self, kid: &str) -> Result<DecodingKey, Failure> {
+        const UNKNOWN: &str = "the token's key is unknown";
         let mut cache = self.0.cache.lock().await;
         if let Some(key) = cache.keys.get(kid) {
-            return Some(key.clone());
+            return Ok(key.clone());
         }
-        let (Some(url), Some(http)) = (&self.0.url, &self.0.http) else {
-            return None;
-        };
-        if cache
-            .fetched
-            .is_some_and(|fetched| fetched.elapsed() < REFETCH_AFTER)
+        if let (Some(url), Some(http)) = (&self.0.url, &self.0.http)
+            && cache.fetched.is_none_or(|at| at.elapsed() >= REFETCH_AFTER)
         {
-            return None;
+            cache.fetched = Some(Instant::now());
+            match fetch(http, url).await {
+                Ok(keys) => {
+                    cache.keys = keys;
+                    cache.readable = true;
+                }
+                Err(error) => {
+                    cache.readable = false;
+                    tracing::warn!(%error, "the issuer's key set was not read");
+                }
+            }
         }
-        cache.fetched = Some(Instant::now());
-        match fetch(http, url).await {
-            Ok(keys) => cache.keys = keys,
-            Err(error) => tracing::warn!(%error, "the issuer's key set was not read"),
+        if !cache.readable {
+            return Err(Unavailable(UNKNOWN));
         }
-        cache.keys.get(kid).cloned()
+        cache.keys.get(kid).cloned().ok_or(Refused(UNKNOWN))
     }
 }
 
@@ -167,27 +193,24 @@ pub async fn admit<'a>(
     token: &str,
     client_id: Option<&str>,
     chord_version: Option<&str>,
-) -> Result<Allowed<'a>, &'static str> {
+) -> Result<Allowed<'a>, Failure> {
     let settings = &app.config.relay;
     let issuer = settings
         .issuer
         .as_deref()
-        .ok_or("the authorizer is not configured")?;
+        .ok_or(Refused("the authorizer is not configured"))?;
     if token.is_empty() {
-        return Err("no token");
+        return Err(Refused("no token"));
     }
 
     // 1. The signature, against the issuer's key set.
-    let header = jsonwebtoken::decode_header(token).map_err(|_| "the token does not read")?;
+    let header =
+        jsonwebtoken::decode_header(token).map_err(|_| Refused("the token does not read"))?;
     if header.alg != Algorithm::RS256 {
-        return Err("the token is not RS256");
+        return Err(Refused("the token is not RS256"));
     }
-    let kid = header.kid.ok_or("the token names no key")?;
-    let key = app
-        .keys
-        .get(&kid)
-        .await
-        .ok_or("the token's key is unknown")?;
+    let kid = header.kid.ok_or(Refused("the token names no key"))?;
+    let key = app.keys.get(&kid).await?;
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_issuer(&[issuer]);
     validation.set_audience(&[AUDIENCE]);
@@ -197,42 +220,45 @@ pub async fn admit<'a>(
     validation.validate_exp = false;
     validation.validate_nbf = false;
     let claims = jsonwebtoken::decode::<Claims>(token, &key, &validation)
-        .map_err(|_| "the token does not verify")?
+        .map_err(|_| Refused("the token does not verify"))?
         .claims;
 
     // 2. The claims.
     let now = app.clock.now();
     if now >= claims.exp {
-        return Err("the token has expired");
+        return Err(Refused("the token has expired"));
     }
     if !has_scope(claims.scope.as_ref()) {
-        return Err("the token lacks the scope");
+        return Err(Refused("the token lacks the scope"));
     }
-    let account: Id = claims.sub.parse().map_err(|_| "sub is not an id")?;
+    let account: Id = claims
+        .sub
+        .parse()
+        .map_err(|_| Refused("sub is not an id"))?;
     let device: Id = claims
         .did
         .as_deref()
-        .ok_or("the token has no did")?
+        .ok_or(Refused("the token has no did"))?
         .parse()
-        .map_err(|_| "did is not an id")?;
+        .map_err(|_| Refused("did is not an id"))?;
     let auth_time = match &claims.auth_time {
         Some(Value::Number(number)) => number.as_u64(),
         Some(Value::String(text)) => text.parse().ok(),
         _ => None,
     }
-    .ok_or("the token has no auth_time")?;
+    .ok_or(Refused("the token has no auth_time"))?;
 
     // 3. The client id.
     if client_id != Some(device.to_string().as_str()) {
-        return Err("the client id is not the token's did");
+        return Err(Refused("the client id is not the token's did"));
     }
 
     // 4. The Chord version.
     let chord_version = chord_version
         .filter(|v| !v.is_empty())
-        .ok_or("the user name carries no Chord version")?;
+        .ok_or(Refused("the user name carries no Chord version"))?;
     if !version::at_least(chord_version, &settings.min_version) {
-        return Err("the Chord version is below the relay's minimum");
+        return Err(Refused("the Chord version is below the relay's minimum"));
     }
 
     check_account(app, account, device, auth_time, now).await?;
@@ -246,6 +272,7 @@ pub async fn admit<'a>(
 }
 
 /// Check an admitted identity against current rollout and account state.
+/// The caller enforces credential expiry and the minimum version.
 /// Use the same timestamp for credential expiry and revocation on admission.
 pub async fn check_account(
     app: &App,
@@ -253,10 +280,10 @@ pub async fn check_account(
     device: Id,
     auth_time: u64,
     now: u64,
-) -> Result<(), &'static str> {
+) -> Result<(), Failure> {
     // 6, apart from the block, before reading anything.
     if !app.config.relay.on_for(&account) {
-        return Err("the relay is off for the account");
+        return Err(Refused("the relay is off for the account"));
     }
 
     // 5. The account, the sign-out, the removal and the registration.
@@ -268,16 +295,18 @@ pub async fn check_account(
         get(app, &pk, &device_sk, &[]),
     );
     let (meta, revoked, registered) = (meta?, revoked?, registered?);
-    let meta = meta.ok_or("the account does not exist")?;
+    let meta = meta.ok_or(Refused("the account does not exist"))?;
     let signed_out_at = match meta.get("signed_out_at") {
         None => 0,
         Some(AttributeValue::N(value)) => value
             .parse()
-            .map_err(|_| "the account's signed_out_at is malformed")?,
-        Some(_) => return Err("the account's signed_out_at is malformed"),
+            .map_err(|_| Refused("the account's signed_out_at is malformed"))?,
+        Some(_) => return Err(Refused("the account's signed_out_at is malformed")),
     };
     if auth_time < signed_out_at {
-        return Err("the account was signed out everywhere after the sign-in");
+        return Err(Refused(
+            "the account was signed out everywhere after the sign-in",
+        ));
     }
     if let Some(revoked) = revoked {
         let ttl = match revoked.get("ttl") {
@@ -286,28 +315,23 @@ pub async fn check_account(
             Some(_) => None,
         };
         if ttl.is_none_or(|ttl| ttl > now) {
-            return Err("the device was removed");
+            return Err(Refused("the device was removed"));
         }
     }
     if registered.is_none() {
-        return Err("the device is not registered");
+        return Err(Refused("the device is not registered"));
     }
 
     // 6. The block.
     if store::relay_blocked(&meta) {
-        return Err("the account is blocked from the relay");
+        return Err(Refused("the account is blocked from the relay"));
     }
     Ok(())
 }
 
 /// A strongly consistent read of one item's `pk` and `attributes`, the
 /// only attributes the function's role may read.
-async fn get(
-    app: &App,
-    pk: &str,
-    sk: &str,
-    attributes: &[&str],
-) -> Result<Option<Item>, &'static str> {
+async fn get(app: &App, pk: &str, sk: &str, attributes: &[&str]) -> Result<Option<Item>, Failure> {
     let mut names = HashMap::from([("#pk".to_owned(), "pk".to_owned())]);
     let mut projection = vec!["#pk".to_owned()];
     for (index, attribute) in attributes.iter().enumerate() {
@@ -329,7 +353,7 @@ async fn get(
                 error = %DisplayErrorContext(error),
                 "the account table was not read"
             );
-            "the account table was not read"
+            Unavailable("the account table was not read")
         })
 }
 
@@ -380,6 +404,51 @@ mod tests {
         assert!(has_scope(Some(&json!(["offline_access", "chord.sync"]))));
         assert!(!has_scope(Some(&json!("chord.syncs"))));
         assert!(!has_scope(None));
+    }
+
+    #[tokio::test]
+    async fn a_key_miss_depends_on_the_last_read_even_during_the_refetch_limit() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let keys = Keys::of_issuer(&format!("http://{}/", listener.local_addr().unwrap()));
+        let serve = async |body: &str| {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while !lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("request header")
+                .is_empty()
+            {}
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        };
+        let reason = "the token's key is unknown";
+        for (body, expected) in [
+            ("invalid", Unavailable(reason)),
+            (
+                include_str!("../tests/vectors/relay/jwks.json"),
+                Refused(reason),
+            ),
+            ("invalid", Unavailable(reason)),
+        ] {
+            keys.0.cache.lock().await.fetched = None;
+            let (served, result) = tokio::join!(
+                tokio::time::timeout(FETCH_TIMEOUT, serve(body)),
+                keys.get("missing")
+            );
+            served.expect("the key set is requested");
+            assert_eq!(result.err(), Some(expected));
+            let fetched = keys.0.cache.lock().await.fetched;
+            assert!(fetched.is_some());
+            assert_eq!(keys.get("another").await.err(), Some(expected));
+            assert_eq!(keys.0.cache.lock().await.fetched, fetched);
+        }
+        assert!(keys.get("test-key").await.is_ok());
     }
 
     #[test]
