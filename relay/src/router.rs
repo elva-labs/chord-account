@@ -1,0 +1,302 @@
+//! All membership changes and fan-out run under one short lock. No socket
+//! operation, check, or wait for queue space holds that lock.
+use chord_account_wire::{FrameHeader, Id, Topic};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    time::Instant,
+};
+
+pub type Key = (Id, Id);
+pub type Generation = u64;
+
+pub struct Delivery {
+    pub topic: Topic,
+    pub bytes: Arc<[u8]>,
+    pub reliable: bool,
+    _charges: [OwnedSemaphorePermit; 3],
+}
+
+pub struct Session {
+    pub key: Key,
+    pub generation: Generation,
+    pub queue: mpsc::Receiver<Delivery>,
+    pub stop: watch::Receiver<u8>,
+    pub done: watch::Sender<()>,
+}
+
+struct Sink {
+    all: bool,
+    direct: bool,
+    frames: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    queue: mpsc::Sender<Delivery>,
+    stop: watch::Sender<u8>,
+    done: watch::Receiver<()>,
+}
+impl Sink {
+    fn channel(key: Key, generation: Generation) -> (Self, Session) {
+        let (tx, queue) = mpsc::channel(800);
+        let (stop_tx, stop) = watch::channel(0);
+        let (done, done_rx) = watch::channel(());
+        (
+            Self {
+                all: false,
+                direct: false,
+                frames: Arc::new(Semaphore::new(800)),
+                bytes: Arc::new(Semaphore::new(4096000)),
+                queue: tx,
+                stop: stop_tx,
+                done: done_rx,
+            },
+            Session {
+                key,
+                generation,
+                queue,
+                stop,
+                done,
+            },
+        )
+    }
+
+    fn enqueue(
+        &self,
+        global: &Arc<Semaphore>,
+        topic: Topic,
+        bytes: &Arc<[u8]>,
+        reliable: bool,
+    ) -> Option<()> {
+        let len = bytes.len() as u32;
+        // Reserve capacity for reliable traffic. Control packets have their own lane.
+        if !reliable
+            && (self.frames.available_permits() <= 100
+                || self.bytes.available_permits() < bytes.len() + 256 * 1024
+                || global.available_permits() < bytes.len() + 8 * 1024 * 1024)
+        {
+            return None;
+        }
+        let charges = [
+            self.frames.clone().try_acquire_owned().ok()?,
+            self.bytes.clone().try_acquire_many_owned(len).ok()?,
+            global.clone().try_acquire_many_owned(len + 192).ok()?,
+        ];
+        self.queue
+            .try_send(Delivery {
+                topic,
+                bytes: bytes.clone(),
+                reliable,
+                _charges: charges,
+            })
+            .ok()
+    }
+}
+
+pub struct Grant {
+    pub auth_time: u64,
+    pub expiry: u64,
+    pub version: String,
+    pub checked: Instant,
+}
+pub struct Peer {
+    pub generation: Generation,
+    pub grant: Grant,
+    will: FrameHeader,
+    sink: Sink,
+}
+pub struct Router {
+    pub peers: BTreeMap<Key, Peer>,
+    global: Arc<Semaphore>,
+    next: Generation,
+    pending: HashMap<(Id, Generation), Id>,
+    recent: HashMap<Key, Instant>,
+}
+impl Default for Router {
+    fn default() -> Self {
+        Self {
+            peers: BTreeMap::new(),
+            global: Arc::new(Semaphore::new(128 << 20)),
+            next: 0,
+            pending: HashMap::new(),
+            recent: HashMap::new(),
+        }
+    }
+}
+
+impl Router {
+    // The account in a will is untrusted until admit returns. A kick for D
+    // invalidates any unfinished check for D, across claimed accounts.
+    pub fn begin(&mut self, key: Key) -> Option<Generation> {
+        self.recent
+            .retain(|_, t| t.elapsed() < Duration::from_secs(1));
+        if self.recent.contains_key(&key) {
+            return None;
+        }
+        self.recent.insert(key, Instant::now());
+        self.next += 1;
+        self.pending.retain(|&(d, _), a| (*a, d) != key);
+        self.pending.insert((key.1, self.next), key.0);
+        Some(self.next)
+    }
+    pub fn cancel(&mut self, d: Id, g: Generation) -> bool {
+        self.pending.remove(&(d, g)).is_some()
+    }
+    pub fn install(
+        &mut self,
+        key: Key,
+        g: Generation,
+        grant: Grant,
+        will: FrameHeader,
+    ) -> Option<Session> {
+        if !self.cancel(key.1, g) {
+            return None;
+        }
+        self.remove(key, 0x8e, true);
+        if self.account(key.0).count() >= 24 {
+            return None;
+        }
+        let (sink, session) = Sink::channel(key, g);
+        self.peers.insert(
+            key,
+            Peer {
+                generation: g,
+                grant,
+                will,
+                sink,
+            },
+        );
+        Some(session)
+    }
+    fn account(&self, a: Id) -> impl Iterator<Item = (&Key, &Peer)> {
+        self.peers
+            .range((a, [0; 16].into())..=(a, [255; 16].into()))
+    }
+    pub fn current(&self, key: Key, g: Generation) -> bool {
+        self.peers.get(&key).is_some_and(|p| p.generation == g)
+    }
+    pub fn subscribe(&mut self, key: Key, g: Generation, all: bool) -> bool {
+        let Some(p) = self.peers.get_mut(&key).filter(|p| p.generation == g) else {
+            return false;
+        };
+        if all {
+            p.sink.all = true
+        } else {
+            p.sink.direct = true
+        }
+        true
+    }
+    pub fn finish(&mut self, key: Key, g: Generation, will: bool) {
+        if self.current(key, g) {
+            self.remove(key, 0, will);
+        }
+    }
+    pub fn end(&mut self, key: Key) -> Option<watch::Receiver<()>> {
+        self.pending.retain(|&(d, _), _| d != key.1);
+        self.remove(key, 0x87, true)
+    }
+    pub fn remove(&mut self, key: Key, reason: u8, will: bool) -> Option<watch::Receiver<()>> {
+        let peer = self.peers.remove(&key)?;
+        peer.sink.stop.send_replace(reason);
+        if will {
+            self.route(
+                Topic::All {
+                    account: key.0,
+                    from: key.1,
+                },
+                peer.will.to_bytes().into(),
+                true,
+            );
+        }
+        Some(peer.sink.done)
+    }
+    pub fn route(&self, topic: Topic, bytes: Arc<[u8]>, reliable: bool) {
+        for ((_, device), p) in self.account(topic.account()) {
+            let selected = match topic {
+                Topic::All { .. } | Topic::Server { .. } => p.sink.all,
+                Topic::Device { to, .. } | Topic::ServerTo { to, .. } => {
+                    p.sink.direct && *device == to
+                }
+            };
+            if selected
+                && p.sink
+                    .enqueue(&self.global, topic, &bytes, reliable)
+                    .is_none()
+                && reliable
+            {
+                // An exhausted reader must reconnect instead of silently losing QoS 1.
+                p.sink.stop.send_replace(0x97);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chord_account_wire::{Fixed, FrameKind, NO_SESSION};
+    const A: Id = Fixed([1; 16]);
+    const B: Id = Fixed([2; 16]);
+    const D: Id = Fixed([3; 16]);
+    fn add(r: &mut Router, k: Key) -> Session {
+        let g = r.begin(k).unwrap();
+        let s = r
+            .install(
+                k,
+                g,
+                Grant {
+                    auth_time: 1,
+                    expiry: 100,
+                    checked: Instant::now(),
+                    version: "1".into(),
+                },
+                FrameHeader {
+                    kind: FrameKind::Gone,
+                    session: NO_SESSION,
+                    counter: g,
+                },
+            )
+            .unwrap();
+        assert!(r.subscribe(k, g, true));
+        s
+    }
+    #[tokio::test(start_paused = true)]
+    async fn takeover_is_scoped_and_cleanup_is_generation_safe() {
+        let mut r = Router::default();
+        let old = add(&mut r, (A, D));
+        let mut other = add(&mut r, (B, D));
+        let mut witness = add(&mut r, (A, B));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let new = add(&mut r, (A, D));
+        assert_eq!(*old.stop.borrow(), 0x8e);
+        r.finish(old.key, old.generation, true);
+        assert!(r.current(new.key, new.generation));
+        let w = witness.queue.try_recv().unwrap();
+        assert_eq!(
+            FrameHeader::parse(&w.bytes).unwrap().0.counter,
+            old.generation
+        );
+        assert!(witness.queue.try_recv().is_err() && other.queue.try_recv().is_err());
+    }
+    #[test]
+    fn stalled_reader_does_not_block_others() {
+        let mut r = Router::default();
+        let mut slow = add(&mut r, (A, D));
+        let mut fast = add(&mut r, (A, B));
+        let t = Topic::All {
+            account: A,
+            from: B,
+        };
+        let frame: Arc<[u8]> = vec![0; 122880].into();
+        for _ in 0..900 {
+            r.route(t, frame.clone(), false);
+            assert!(fast.queue.try_recv().is_ok())
+        }
+        assert!(slow.queue.len() < 34);
+        r.route(t, frame, true);
+        assert!(slow.queue.try_recv().is_ok());
+        assert_eq!(*slow.stop.borrow(), 0);
+    }
+}
