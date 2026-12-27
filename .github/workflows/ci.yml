@@ -164,8 +164,10 @@ jobs:
               -c deployRole=arn:aws:iam::123456789012:role/chord-account-deploy
             ! grep -rq DUMMY cdk.out || exit 1
           done
-          # Production refuses the relay probe's role and the push proof.
-          for only in "relayProbe:The relay probe" "pushProof:The push proof"; do
+          npx cdk synth --ci -c stage=dev -c domain=chord-dev.example.com -c githubClientId=Iv1.example \
+            -c ownRelay=true -c deployRole=arn:aws:iam::123456789012:role/chord-account-deploy
+          # Production refuses the dev-only settings.
+          for only in "ownRelay:The ownRelay setting" "relayProbe:The relay probe" "pushProof:The push proof"; do
             if refused=$(npx cdk synth --ci -c domain=account.example.com -c hostedZone=example.com \
               -c githubClientId=Iv1.example -c "${only%%:*}=true" 2>&1); then
               echo "::error::Production synthesised with ${only%%:*}."

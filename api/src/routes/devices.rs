@@ -417,7 +417,7 @@ pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
             "The removal is of another device than the one removed.",
         ));
     }
-    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
+    feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
         let pk = store::pk(&account);
         let key = store::key(&pk, store::device_sk(&device));
         let registered = store::get(ctx.app, key.clone()).await?;
@@ -427,8 +427,7 @@ pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
         if registered.is_none() && statements.is_empty() {
             return Err(ApiError::not_found("There is no such device."));
         }
-        // The value is whether the write deletes a registered device.
-        let mut write = Write::new(registered.is_some());
+        let mut write = Write::new(());
         let by = if device == caller {
             registered.clone()
         } else {
@@ -444,6 +443,7 @@ pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
             store::revoked_item(&account, &device, ctx.now()),
         )?);
         if registered.is_some() {
+            write.ends.push(device);
             write.items.push(feed::delete_existing(ctx.app, key)?);
             write.meta = MetaUpdate::default()
                 .add("devices", -1)
@@ -480,10 +480,5 @@ pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
         Ok(write)
     })
     .await?;
-    // The relay's client id is the bare device id, so only a device this
-    // write deleted from the account is ended there.
-    if committed.value {
-        ctx.app.relay.end(&[device]).await;
-    }
     Ok(Response::no_content())
 }

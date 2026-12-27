@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aws_sdk_dynamodb::error::DisplayErrorContext;
+use aws_sdk_dynamodb::error::ProvideErrorMetadata;
 use aws_sdk_dynamodb::types::AttributeValue;
 use chord_account_wire::Id;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
@@ -104,6 +104,7 @@ impl Keys {
     pub fn of_issuer(issuer: &str) -> Self {
         let http = reqwest::Client::builder()
             .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(FETCH_TIMEOUT)
             .build()
             .ok();
@@ -143,9 +144,9 @@ impl Keys {
                     cache.keys = keys;
                     cache.readable = true;
                 }
-                Err(error) => {
+                Err(_) => {
                     cache.readable = false;
-                    tracing::warn!(%error, "the issuer's key set was not read");
+                    tracing::warn!(reason = "jwks_read", "the issuer's key set was not read");
                 }
             }
         }
@@ -187,9 +188,95 @@ pub struct Allowed<'a> {
     pub settings: &'a RelaySettings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Broker {
+    Iot,
+    Own,
+}
+
+/// A single request can share one strong switch read across all of its checks.
+#[derive(Clone, Copy)]
+pub struct Assignment {
+    relay: Broker,
+    destination: Option<Broker>,
+}
+
+impl From<Broker> for Assignment {
+    fn from(relay: Broker) -> Self {
+        Self {
+            relay,
+            destination: None,
+        }
+    }
+}
+
+impl Assignment {
+    pub(crate) async fn own(app: &App) -> Result<(Self, u64), Failure> {
+        let (broker, revision) = bounded_read(switch(app)).await?;
+        Ok((
+            Self {
+                relay: Broker::Own,
+                destination: Some(broker),
+            },
+            revision,
+        ))
+    }
+
+    pub(crate) fn moved(self) -> bool {
+        self.destination.is_some_and(|broker| broker != self.relay)
+    }
+
+    async fn check(self, app: &App) -> Result<(), Failure> {
+        let assigned = match self.destination {
+            Some(broker) => broker,
+            None => destination(app).await?.0,
+        };
+        if assigned != self.relay {
+            return Err(Refused("the account is assigned to the other relay"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn destination(app: &App) -> Result<(Broker, &str), Failure> {
+    let settings = &app.config.relay;
+    let Some(own) = settings.own_host.as_deref() else {
+        return Ok((Broker::Iot, &settings.host));
+    };
+    let (broker, _) = switch(app).await?;
+    Ok((
+        broker,
+        match broker {
+            Broker::Own => own,
+            Broker::Iot => &settings.host,
+        },
+    ))
+}
+
+async fn switch(app: &App) -> Result<(Broker, u64), Failure> {
+    let Some(item) = get(app, "RELAY", "SWITCH", &["destination", "revision"]).await? else {
+        return Ok((Broker::Iot, 0));
+    };
+    let revision = item
+        .get("revision")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse().ok())
+        .ok_or(Unavailable("the relay revision is malformed"))?;
+    match item
+        .get("destination")
+        .and_then(|v| v.as_s().ok())
+        .map(String::as_str)
+    {
+        Some("iot") => Ok((Broker::Iot, revision)),
+        Some("own") => Ok((Broker::Own, revision)),
+        _ => Err(Unavailable("the relay destination is malformed")),
+    }
+}
+
 /// Check a decoded access token against the CONNECT client id and version.
 pub async fn admit<'a>(
     app: &'a App,
+    relay: impl Into<Assignment>,
     token: &str,
     client_id: Option<&str>,
     chord_version: Option<&str>,
@@ -261,7 +348,7 @@ pub async fn admit<'a>(
         return Err(Refused("the Chord version is below the relay's minimum"));
     }
 
-    check_account(app, account, device, auth_time, now).await?;
+    check_account(app, relay, account, device, auth_time, now).await?;
     Ok(Allowed {
         account,
         device,
@@ -276,6 +363,7 @@ pub async fn admit<'a>(
 /// Use the same timestamp for credential expiry and revocation on admission.
 pub async fn check_account(
     app: &App,
+    relay: impl Into<Assignment>,
     account: Id,
     device: Id,
     auth_time: u64,
@@ -289,12 +377,47 @@ pub async fn check_account(
     // 5. The account, the sign-out, the removal and the registration.
     let pk = store::pk(&account);
     let (revoked_sk, device_sk) = (store::revoked_sk(&device), store::device_sk(&device));
-    let (meta, revoked, registered) = tokio::join!(
-        get(app, &pk, META, &["signed_out_at", "relay_blocked"]),
-        get(app, &pk, &revoked_sk, &["ttl"]),
-        get(app, &pk, &device_sk, &[]),
+    let relay = relay.into();
+    let read = async |sk: &str, attributes: &[&str]| {
+        let request = get(app, &pk, sk, attributes);
+        if relay.destination.is_some() {
+            bounded_read(request).await
+        } else {
+            request.await
+        }
+    };
+    let (assigned, meta, revoked, registered) = tokio::join!(
+        relay.check(app),
+        read(META, &["signed_out_at", "relay_blocked"]),
+        read(&revoked_sk, &["ttl"]),
+        read(&device_sk, &[]),
     );
-    let (meta, revoked, registered) = (meta?, revoked?, registered?);
+    let checks = [
+        meta.and_then(|item| check_meta(item, auth_time)),
+        revoked.and_then(|item| check_revocation(item, now)),
+        registered.and_then(|item| {
+            item.map(|_| ())
+                .ok_or(Refused("the device is not registered"))
+        }),
+        assigned,
+    ];
+    // A definite refusal closes the connection even when another read failed.
+    if let Some(error) = checks.iter().find(|r| matches!(r, Err(Refused(_)))) {
+        return *error;
+    }
+    checks.into_iter().collect()
+}
+
+async fn bounded_read<T>(read: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
+    tokio::time::timeout(Duration::from_millis(500), read)
+        .await
+        .map_err(|_| {
+            tracing::warn!(reason = "table_timeout");
+            Unavailable("the account table read timed out")
+        })?
+}
+
+fn check_meta(meta: Option<Item>, auth_time: u64) -> Result<(), Failure> {
     let meta = meta.ok_or(Refused("the account does not exist"))?;
     let signed_out_at = match meta.get("signed_out_at") {
         None => 0,
@@ -308,6 +431,13 @@ pub async fn check_account(
             "the account was signed out everywhere after the sign-in",
         ));
     }
+    if store::relay_blocked(&meta) {
+        return Err(Refused("the account is blocked from the relay"));
+    }
+    Ok(())
+}
+
+fn check_revocation(revoked: Option<Item>, now: u64) -> Result<(), Failure> {
     if let Some(revoked) = revoked {
         let ttl = match revoked.get("ttl") {
             None => None,
@@ -317,14 +447,6 @@ pub async fn check_account(
         if ttl.is_none_or(|ttl| ttl > now) {
             return Err(Refused("the device was removed"));
         }
-    }
-    if registered.is_none() {
-        return Err(Refused("the device is not registered"));
-    }
-
-    // 6. The block.
-    if store::relay_blocked(&meta) {
-        return Err(Refused("the account is blocked from the relay"));
     }
     Ok(())
 }
@@ -350,7 +472,8 @@ async fn get(app: &App, pk: &str, sk: &str, attributes: &[&str]) -> Result<Optio
         .map(|output| output.item)
         .map_err(|error| {
             tracing::error!(
-                error = %DisplayErrorContext(error),
+                reason = "table_read",
+                code = error.code().unwrap_or("transport"),
                 "the account table was not read"
             );
             Unavailable("the account table was not read")
@@ -369,6 +492,14 @@ fn has_scope(scope: Option<&Value>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_read_deadline() {
+        let start = tokio::time::Instant::now();
+        let result = bounded_read::<()>(std::future::pending()).await;
+        assert!(matches!(result, Err(Unavailable(_))));
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+    }
 
     #[tokio::test]
     async fn issuer_and_google_offer_only_http_1_1() {

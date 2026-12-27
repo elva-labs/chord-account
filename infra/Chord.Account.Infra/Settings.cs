@@ -33,6 +33,7 @@ internal sealed partial record Settings(
     int RelayBudget,
     string? AlarmEmail,
     string GitHubSubject,
+    bool OwnRelay,
     bool RelayProbe,
     bool PushProof,
     string? DeployRole,
@@ -67,6 +68,12 @@ internal sealed partial record Settings(
 
         var minChordVersion = Version(app, "minChordVersion");
         var minRelayChordVersion = Version(app, "minRelayChordVersion");
+
+        var ownRelay = Flag(app, "ownRelay");
+        if (ownRelay && stage == Production)
+        {
+            throw new InvalidOperationException("The ownRelay setting is for a stage other than production.");
+        }
 
         var relayProbe = Flag(app, "relayProbe");
         if (relayProbe && stage == Production)
@@ -126,6 +133,7 @@ internal sealed partial record Settings(
             relayBudget,
             Context(app, "alarmEmail"),
             gitHubSubject,
+            ownRelay,
             relayProbe,
             pushProof,
             deployRole,

@@ -30,7 +30,7 @@ concurrency:
 
 jobs:
   block:
-    name: ${{ inputs.action }} ${{ inputs.account }} on ${{ inputs.stage }}
+    name: ${{ inputs.action }} on ${{ inputs.stage }}
     runs-on: ubuntu-26.04
     environment: ${{ inputs.stage }}
     permissions:
@@ -49,6 +49,8 @@ jobs:
           allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
       - name: ${{ inputs.action }}
         env:
-          ACCOUNT: ${{ inputs.account }}
+          ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
           ACTION: ${{ inputs.action }}
-        run: ops/relay-block.sh "$STACK" "$ACCOUNT" "$ACTION"
+        run: |
+          account=$(jq -er '.inputs.account' "$GITHUB_EVENT_PATH")
+          ops/relay-block.sh "$STACK" "$account" "$ACTION"

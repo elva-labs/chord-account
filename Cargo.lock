@@ -346,6 +346,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-ssm"
+version = "1.144.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46490c3a73c9b532e6a3fbe2df40d93d2611c04a4fa38e97542014adc1989853"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-sso"
 version = "1.127.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -815,12 +838,14 @@ dependencies = [
  "aws-sdk-s3",
  "aws-sdk-secretsmanager",
  "aws-sdk-sqs",
+ "aws-sdk-ssm",
  "aws-sigv4",
  "aws-smithy-types",
  "base64 0.23.1",
  "chord-account-wire",
  "chord-version",
  "ed25519-dalek",
+ "futures-util",
  "getrandom 0.4.4",
  "h2",
  "http",
@@ -833,6 +858,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tokio",
  "tracing",
  "tracing-subscriber",

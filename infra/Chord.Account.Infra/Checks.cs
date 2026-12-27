@@ -297,7 +297,8 @@ internal static partial class Checks
                 }),
             "the push proof is given the dev stage's Firebase project, provider and service account, and nothing else");
         Require(
-            !main.OfType("AWS::Lambda::Url").Any()
+            main.OfType("AWS::Lambda::Url").All(url =>
+                    IsFunctionOtherThan(main, "PushProofSenderFunction", url.Resource["Properties"]!["TargetFunctionArn"]))
                 && main.OfType("AWS::Lambda::EventSourceMapping").All(mapping =>
                     Render(mapping.Resource["Properties"]!["FunctionName"]) == "NotificationsSenderFunction")
                 && main.OfType("AWS::Lambda::Permission").All(permission =>
@@ -585,16 +586,31 @@ internal static partial class Checks
         // The sender's role, which the push proof shares, holds what both are given.
         var senderGrants = SenderGrants.Concat(settings.PushProof ? PushProofGrants : Array.Empty<string>())
             .Concat(settings.Apple.Select(apple => $"secretsmanager:GetSecretValue {apple.SecretArn}")).ToArray();
-        var apiGrants = ApiGrants.Concat(queueing)
+        var apiGrants = ApiGrants.Concat(queueing).Concat(CommandGrants(settings))
             .Concat(settings.Apple.Select(apple => $"secretsmanager:DescribeSecret {apple.SecretArn}")).ToArray();
         var expected = new (string Name, string[] Grants, int Timeout, int? Reserved, string Role)[]
         {
             ("Issuer", IssuerGrants, 29, 20, "IssuerRole"), ("Api", apiGrants, 29, 50, "ApiRole"),
-            ("Sweeper", SweeperGrants, 300, 1, "SweeperRole"),
+            ("Sweeper", SweeperGrants.Concat(CommandGrants(settings)).ToArray(), 300, 1, "SweeperRole"),
             ("RelayAuthorizer", AuthorizerGrants, 5, 10, "RelayAuthorizerRole"),
             ("DeviceCodePrune", DeviceCodePruneGrants, 60, null, "DeviceCodePruneRole"),
             ("InboxWorker", InboxWorkerGrants.Concat(queueing).ToArray(), 60, null, "InboxWorkerRole"),
         };
+        Require(main.OfType("AWS::Lambda::Url").Count() == (settings.OwnRelay ? 1 : 0),
+            "only the relay check has a function URL");
+        if (settings.OwnRelay)
+        {
+            var parameter = $"/chord-account/{settings.Stage}/relay/check";
+            var grants = Grants(
+                ("logs:CreateLogStream logs:PutLogEvents", "RelayCheckLogs"),
+                ("dynamodb:GetItem", "StorageAccountTableV2"),
+                ("ssm:GetParameter", $"arn:AWS::Partition:ssm:AWS::Region:AWS::AccountId:parameter{parameter}"));
+            expected = expected.Append(("RelayCheck", grants, 4, 10, "RelayCheckRole")).ToArray();
+            var url = main.Single("AWS::Lambda::Url");
+            Require(Render(url["TargetFunctionArn"]) == "RelayCheckFunction" && Text(url["AuthType"]) == "NONE"
+                    && Text(Variables("RelayCheck")["CHORD_RELAY_CHECK_PARAMETER"]) == parameter,
+                "the relay check authenticates calls to its URL with the stage parameter");
+        }
         if (sender)
         {
             expected = expected.Append(("NotificationsSender", senderGrants, 30, null, "PushProofSenderRole")).ToArray();
@@ -610,12 +626,13 @@ internal static partial class Checks
         foreach (var (name, grants, timeout, reserved, roleName) in expected)
         {
             var function = main.Named($"{name}Function")["Properties"]!;
+            var concurrency = settings.ReserveConcurrency || name == "RelayCheck" ? reserved : null;
             Require(
                 Text(function["Runtime"]) == "provided.al2023"
                     && function["Architectures"]!.ToJsonString() == """["arm64"]"""
-                    && function["ReservedConcurrentExecutions"]?.GetValue<int>() == (reserved is { } count ? settings.Reserved(count) : null),
+                    && function["ReservedConcurrentExecutions"]?.GetValue<int>() == concurrency,
                 $"{name} runs on provided.al2023 and arm64 "
-                    + (settings.ReserveConcurrency && reserved is not null ? $"with {reserved} reserved" : "with no reserved concurrency"));
+                    + (concurrency is null ? "with no reserved concurrency" : $"with {concurrency} reserved"));
             Require(function["Timeout"]!.GetValue<int>() == timeout, $"{name} times out after {timeout} seconds");
 
             var role = main.Named(roleName)["Properties"]!;
@@ -631,6 +648,24 @@ internal static partial class Checks
                     Text(statement["Effect"]) == "Allow" && statement["NotAction"] is null
                     && statement["NotResource"] is null),
                 $"{name}'s statements only allow what they name");
+            if (settings.OwnRelay && name is "Api" or "RelayAuthorizer" or "RelayCheck")
+            {
+                var condition = Quoted("{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['RELAY']},"
+                    + "'ForAllValues:StringEquals':{'dynamodb:Attributes':['pk','sk','destination','revision']},"
+                    + "'Null':{'dynamodb:LeadingKeys':'false','dynamodb:Attributes':'false'}}");
+                var read = statements.Single(statement => statement["Condition"]?.ToJsonString() == condition);
+                Require(Text(read["Action"]) == "dynamodb:GetItem" && Render(read["Resource"]) == "StorageAccountTableV2",
+                    $"{name} can only get the relay switch");
+                statements.Remove(read);
+            }
+            if (name is "Api" or "Sweeper")
+            {
+                var outsideRelay = Quoted("{'ForAllValues:StringNotEquals':{'dynamodb:LeadingKeys':['RELAY']},"
+                    + "'Null':{'dynamodb:LeadingKeys':'false'}}");
+                Require(statements.Where(statement => Many(statement["Resource"]).Any(r => Render(r) == "StorageAccountTableV2"))
+                        .All(statement => statement["Condition"]?.ToJsonString() == (settings.OwnRelay ? outsideRelay : null)),
+                    "the general account table grant excludes RELAY only when the switch is enabled");
+            }
             var found = statements.SelectMany(statement =>
                 from action in Many(statement["Action"])
                 from resource in Many(statement["Resource"])
@@ -728,7 +763,7 @@ internal static partial class Checks
                 Require(Condition("s3:ListBucket", "StorageBucketV2") == """{"StringLike":{"s3:prefix":["a/*","m/*","t/*"]}}""",
                     "listing is held to the account prefixes");
             }
-            else if (name == "RelayAuthorizer")
+            else if (name is "RelayAuthorizer" or "RelayCheck")
             {
                 Require(
                     Condition("dynamodb:GetItem", "StorageAccountTableV2")
@@ -744,7 +779,11 @@ internal static partial class Checks
             main.Named($"{name}Function")["Properties"]!["Environment"]!["Variables"]!.AsObject();
         var api = Variables("Api");
 
+        Require(api["CHORD_RELAY_COMMAND_HOST"]?.ToString() == (settings.OwnRelay ? $"link-1.{settings.Domain}" : null)
+                && api["CHORD_RELAY_COMMAND_PARAMETER"]?.ToString() == (settings.OwnRelay ? $"/chord-account/{settings.Stage}/relay/command" : null),
+            "only stages with their own relay send commands");
         var shared = api.DeepClone().AsObject();
+        shared.Remove("CHORD_RELAY_OWN_HOST");
         foreach (var apple in settings.Apple)
         {
             Require(Text(api[apple.SecretVariable]) == apple.SecretArn && api[apple.TopicVariable] is null,
@@ -752,7 +791,7 @@ internal static partial class Checks
             shared.Remove(apple.SecretVariable);
         }
 
-        Require(JsonNode.DeepEquals(shared, Variables("Sweeper")), "the sweep shares the API settings except APNs");
+        Require(JsonNode.DeepEquals(shared, Variables("Sweeper")), "the sweep shares the API settings except APNs and the relay switch");
         Require(
             api["CHORD_NOTIFICATIONS_ACCOUNTS"]?.ToString() == (settings.NotificationAccounts.Length > 0 ? settings.NotificationAccounts : null)
                 && api["CHORD_NOTIFICATIONS_ENVIRONMENT"]?.ToString() == settings.Firebase?.Environment
@@ -762,15 +801,24 @@ internal static partial class Checks
             api["CHORD_MESSAGES_ACCOUNTS"]?.ToString() == (settings.MessageAccounts.Length > 0 ? settings.MessageAccounts : null),
             "the API is given the accounts the mailbox is on for, and none when none are listed");
         var authorizer = Variables("RelayAuthorizer");
+        if (settings.OwnRelay)
+        {
+            var check = Variables("RelayCheck");
+            Require(authorizer.Where(pair => pair.Key is not ("RUST_LOG" or "CHORD_RELAY_IOT_ARN"))
+                    .All(pair => JsonNode.DeepEquals(pair.Value, check[pair.Key]))
+                    && check.Count == authorizer.Count && Text(check["RUST_LOG"]) == "off,chord_account_api=warn",
+                "the check shares the authorizer's relay settings and logs no request data");
+        }
         var relayAccounts = settings.RelayAccounts.Length > 0 ? settings.RelayAccounts : null;
-        Require(Text(api["CHORD_RELAY_HOST"]) == settings.RelayDomain
+        Require(api["CHORD_RELAY_OWN_HOST"]?.ToString() == (settings.OwnRelay ? $"link-1.{settings.Domain}" : null)
+                && Text(api["CHORD_RELAY_HOST"]) == settings.RelayDomain
                 && Text(api["CHORD_RELAY_MIN_VERSION"]) == settings.MinRelayChordVersion
                 && api["CHORD_RELAY_ACCOUNTS"]?.ToString() == relayAccounts
                 && api["CHORD_RELAY_AUTHORIZER"] is null
                 && Render(api["CHORD_RELAY_DATA_ENDPOINT"]) == "RelayEndpoint",
             $"the API names {settings.RelayDomain}, the relay's minimum, its accounts and the data endpoint");
         Require(
-            new[] { "CHORD_RELAY_HOST", "CHORD_RELAY_MIN_VERSION", "CHORD_RELAY_ACCOUNTS", "CHORD_ACCOUNT_TABLE" }
+            new[] { "CHORD_RELAY_HOST", "CHORD_RELAY_OWN_HOST", "CHORD_RELAY_MIN_VERSION", "CHORD_RELAY_ACCOUNTS", "CHORD_ACCOUNT_TABLE" }
                 .All(variable => api[variable]?.ToJsonString() == authorizer[variable]?.ToJsonString()),
             "the authorizer is given the relay settings and the table the API is given");
         Require(
@@ -778,7 +826,8 @@ internal static partial class Checks
             {
                 "CHORD_ACCOUNT_TABLE", "CHORD_ISSUER", "CHORD_RELAY_HOST", "CHORD_RELAY_IOT_ARN",
                 "CHORD_RELAY_MIN_VERSION", "RUST_LOG",
-            }.Concat(relayAccounts is null ? Array.Empty<string>() : new[] { "CHORD_RELAY_ACCOUNTS" }).Order())
+            }.Concat(settings.OwnRelay ? new[] { "CHORD_RELAY_OWN_HOST" } : Array.Empty<string>())
+                .Concat(relayAccounts is null ? Array.Empty<string>() : new[] { "CHORD_RELAY_ACCOUNTS" }).Order())
                 && Text(authorizer["CHORD_ISSUER"]) == $"https://{settings.Domain}/",
             "the authorizer is given what it checks with and nothing else");
 
@@ -1083,7 +1132,7 @@ internal static partial class Checks
             $"dynamodb:UpdateItem StorageAccountTableV2 {Attributes("'pk','sk','relay_blocked'")}",
             $"dynamodb:Query StorageAccountTableV2 {Attributes("'pk','sk'")}",
             $"iot:DeleteConnection {IotClients}",
-        });
+        }.Concat(CommandGrants(settings)).ToArray());
 
         GitHubRole("NotificationsStopRole", settings.Staged("chord-account-push-stop"), new[]
         {
@@ -1130,6 +1179,10 @@ internal static partial class Checks
             throw new InvalidOperationException($"Check failed: {what}.");
         }
     }
+
+    private static string[] CommandGrants(Settings settings) => settings.OwnRelay
+        ? new[] { $"ssm:GetParameter arn:AWS::Partition:ssm:AWS::Region:AWS::AccountId:parameter/chord-account/{settings.Stage}/relay/command" }
+        : Array.Empty<string>();
 
     private static string[] Grants(params (string Actions, string Resource)[] grants) =>
         grants.SelectMany(grant => grant.Actions.Split(' ').Select(action => $"{action} {grant.Resource}")).ToArray();

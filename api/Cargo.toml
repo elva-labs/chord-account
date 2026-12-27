@@ -29,11 +29,13 @@ aws-sdk-iotdataplane = "1.128.0"
 aws-sdk-s3 = "1.167.0"
 aws-sdk-secretsmanager = "1.134.0"
 aws-sdk-sqs = "1.127.0"
+aws-sdk-ssm = "1.144.0"
 aws-sigv4 = "1.7.2"
 aws-smithy-types = "1.10.1"
 base64.workspace = true
 chord-account-wire.workspace = true
 ed25519-dalek = "3.0.0"
+futures-util = "0.3.34"
 getrandom = "0.4.4"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto", "use_pem"] }
 lambda_runtime = "1.5.1"
@@ -43,11 +45,13 @@ reqwest = { version = "0.13.5", default-features = false, features = ["http2", "
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11.3"
+subtle = "2.6.1"
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "time"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "env-filter"] }
 
 [dev-dependencies]
+tokio = { version = "1.55.0", features = ["test-util"] }
 h2 = "0.4.21"
 http = "1.6.0"
 p256 = { version = "0.14.0", features = ["pem"] }

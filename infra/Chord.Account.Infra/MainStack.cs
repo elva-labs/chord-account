@@ -88,6 +88,10 @@ internal sealed class MainStack : Stack
             this, "Notifications", settings, storage, notificationAlarms, CodePath(settings, "api"));
         var syncEnvironment = SyncEnvironment(settings, storage, originSecret, relay, notifications);
         var api = SyncApi(settings, storage, syncEnvironment);
+        if (settings.OwnRelay)
+        {
+            relay.AllowSwitchReads(api, storage, settings);
+        }
         Relay.AllowEndingConnections(api);
         Relay.AllowHints(api);
         notifications.AllowQueueing(api);
@@ -98,6 +102,24 @@ internal sealed class MainStack : Stack
         }
 
         var sweeper = Sweeper(settings, storage, syncEnvironment);
+        if (settings.OwnRelay)
+        {
+            var host = $"link-1.{settings.Domain}";
+            var parameter = $"/chord-account/{settings.Stage}/relay/command";
+            var resource = $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}";
+            foreach (var sender in new[] { api, sweeper })
+            {
+                sender.Function.AddEnvironment("CHORD_RELAY_COMMAND_HOST", host);
+                sender.Function.AddEnvironment("CHORD_RELAY_COMMAND_PARAMETER", parameter);
+                sender.Allow(new[] { "ssm:GetParameter" }, new[] { resource });
+            }
+            relay.BlockRole.AddToPrincipalPolicy(new PolicyStatement(new PolicyStatementProps
+            {
+                Actions = new[] { "ssm:GetParameter" },
+                Resources = new[] { resource },
+            }));
+            _ = new CfnOutput(this, "RelayCommandParameter", new CfnOutputProps { Value = parameter });
+        }
         var inbox = InboxWorker(settings, storage, notifications);
         InboxAlarms(settings, inbox, notificationAlarms);
         var prune = DeviceCodePrune(settings, storage, issuerUrl);
@@ -509,7 +531,8 @@ internal sealed class MainStack : Stack
                 "dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query",
                 "dynamodb:UpdateItem",
             },
-            new[] { storage.AccountTable.TableArn });
+            new[] { storage.AccountTable.TableArn },
+            OutsideRelay(settings));
         // The index holds an account's transcripts in the order the limit removes them.
         api.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
         // Reads an account's events and their count, and the stop switch.
@@ -538,6 +561,16 @@ internal sealed class MainStack : Stack
         return api;
     }
 
+    private static Dictionary<string, object>? OutsideRelay(Settings settings) =>
+            settings.OwnRelay ? new Dictionary<string, object>
+            {
+                ["ForAllValues:StringNotEquals"] = new Dictionary<string, object>
+                {
+                    ["dynamodb:LeadingKeys"] = new[] { "RELAY" },
+                },
+                ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
+            } : null;
+
     private ServiceFunction Sweeper(Settings settings, Storage storage, Dictionary<string, string> environment)
     {
         // The schedule is the only caller. With reserved concurrency on, one run goes at a time.
@@ -556,7 +589,7 @@ internal sealed class MainStack : Stack
                 "dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query",
                 "dynamodb:UpdateItem",
             },
-            new[] { storage.AccountTable.TableArn });
+            new[] { storage.AccountTable.TableArn }, OutsideRelay(settings));
         sweeper.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
         // Deletes the events and the messages of a deleted account.
         sweeper.Allow(

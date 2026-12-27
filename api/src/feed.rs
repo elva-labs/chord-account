@@ -165,6 +165,8 @@ pub struct Write<T> {
     /// Whether the write is a reset, whose items belong to the generation
     /// it begins.
     pub resets: bool,
+    /// Devices to disconnect only once this attempt commits.
+    pub ends: Vec<Id>,
     pub value: T,
 }
 
@@ -177,6 +179,7 @@ impl<T> Write<T> {
             refusals: Vec::new(),
             stale: Vec::new(),
             resets: false,
+            ends: Vec::new(),
             value,
         }
     }
@@ -190,6 +193,7 @@ impl<T> Write<T> {
             refusals: self.refusals,
             stale: self.stale,
             resets: self.resets,
+            ends: self.ends,
             value,
         }
     }
@@ -315,9 +319,9 @@ pub async fn write<T>(
         match result {
             Ok(_) => {
                 let nudges = write.changes.iter().any(FeedChange::nudges);
-                if nudges && app.config.relay.on_for(account) && !meta.relay_blocked {
-                    app.relay.feed(account, next).await;
-                }
+                let hint = (nudges && app.config.relay.on_for(account) && !meta.relay_blocked)
+                    .then_some(next);
+                app.relay.committed(account, &write.ends, hint).await;
                 return Ok(Committed {
                     value: write.value,
                     feed: next,

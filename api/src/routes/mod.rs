@@ -399,7 +399,7 @@ async fn answer(app: &App, request: &Request) -> Result<Response> {
         CommitAsset => assets::commit(&context, parse_id(path[1])?).await,
         GetAsset => assets::get(&context, parse_id(path[1])?).await,
         DeleteAsset => assets::delete(&context, parse_id(path[1])?).await,
-        GetRelay => relay::get(&context),
+        GetRelay => relay::get(&context).await,
         PutPushRegistration => push::register(&context).await,
         DeletePushRegistration => push::unregister(&context).await,
         CreateNotification => notifications::create(&context).await,
