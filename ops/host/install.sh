@@ -14,17 +14,12 @@ activate() {
 }
 case "$1" in
   rollback)
-    test -L previous
-    if test -d /etc/chord/backup; then
-        cp /etc/chord/backup/{cert,key,environment} /etc/chord/
-    fi
-    activate "$(readlink previous)"
+    package=$(readlink verified)
+    cp /etc/chord/"$package"/{cert,key,environment} /etc/chord/
+    activate "$package"
     ;;
   install)
     test -f /etc/chord/ready
-    if test -L current; then
-        ln -sfn "$(readlink current)" previous
-    fi
     package=$(mktemp -d release.XXXXXXXX)
     tar -xf - -C "$package" --no-same-owner
     (cd "$package"
@@ -34,10 +29,17 @@ case "$1" in
     activate "$package"
     ;;
   prune)
-    rm -rf /etc/chord/backup
+    package=$(readlink current)
+    install -d -m 700 "/etc/chord/$package"
+    cp /etc/chord/{cert,key,environment} "/etc/chord/$package/"
+    if test -L verified; then
+        ln -sfn "$(readlink verified)" previous
+    fi
+    ln -sfn "$package" next
+    mv -Tf next verified
     for dir in release.*; do
         if ! [ "$dir" -ef current ] && ! [ "$dir" -ef previous ]; then
-            rm -rf -- "$dir"
+            rm -rf -- "$dir" "/etc/chord/$dir"
         fi
     done
     ;;

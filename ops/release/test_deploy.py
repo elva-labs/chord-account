@@ -72,3 +72,13 @@ class Deployment(unittest.TestCase):
         remote.assert_called_with("bash /etc/chord/installer rollback")
         self.assertNotIn("192.0.2.3", log.getvalue())
         self.assertNotIn("planted-secret", log.getvalue())
+
+    @patch.dict(deploy.os.environ, GITHUB_EVENT_NAME="schedule")
+    @patch("deploy.time.sleep")
+    def test_reboot_waits_for_new_boot(self, sleep):
+        old = Mock(side_effect=[None, b"before", b"yes", None])
+        fresh = Mock(side_effect=[b"before", b"after"])
+        connect = Mock(return_value=fresh)
+        self.assertIs(deploy.maintenance(old, connect), fresh)
+        self.assertEqual(connect.call_count, 2)
+        sleep.assert_called_once()

@@ -1,4 +1,5 @@
 """CI owns both directions. No secret goes through argv or the environment."""
+import base64
 import json
 import secrets
 import subprocess
@@ -31,7 +32,7 @@ def read(ssm, name):
     try:
         p = ssm.get_parameter(Name=PREFIX + name, WithDecryption=True)["Parameter"]
     except ssm.exceptions.ParameterNotFound:
-        key = secrets.token_hex(32)
+        key = ticket_key() if name == "ticket" else secrets.token_hex(32)
         put(ssm, name, key, overwrite=False)
         return {"current": key}
     if p["Type"] != "SecureString":
@@ -57,3 +58,24 @@ def provision(ssm, install, rotate=False):
     install(check["current"], [command])
     if rotating:
         put(ssm, "check", check["current"])
+
+def ticket_key():
+    return base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+
+
+def ticket(ssm, rotate=False):
+    keys = read(ssm, "ticket")
+    if not rotate:
+        return
+    old = keys["current"]
+    if "previous" in keys:
+        # Either phase could have been interrupted. Retire the other key safely first.
+        time.sleep(30 * 60)
+        put(ssm, "ticket", old)
+        raise RuntimeError("Overlap cleared. Request rotation again.")
+    new = ticket_key()
+    put(ssm, "ticket", old, new)
+    time.sleep(15 * 60)
+    put(ssm, "ticket", new, old)
+    time.sleep(30 * 60)
+    put(ssm, "ticket", new)

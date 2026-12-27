@@ -55,3 +55,22 @@ class TestMaterial(unittest.TestCase):
         result = material.certificate(ACM(), "test")
         self.assertTrue(result["key"].startswith(b"-----BEGIN PRIVATE KEY-----"))
         self.assertEqual(result["cert"], b"leaf\nissuer")
+
+    @patch("material.time.sleep")
+    def test_ticket_only_waits_for_explicit_rotation(self, sleep):
+        import base64
+
+        store = Store()
+        material.ticket(store)
+        old = material.read(store, "ticket")["current"]
+        self.assertEqual(len(base64.b64decode(old, validate=True)), 32)
+        material.ticket(store)
+        sleep.assert_not_called()
+        overlaps = []
+        sleep.side_effect = lambda seconds: overlaps.append((seconds, material.read(store, "ticket")))
+        material.ticket(store, True)
+        new = material.read(store, "ticket")["current"]
+        self.assertNotEqual(old, new)
+        self.assertEqual(overlaps, [(900, dict(current=old, previous=new)),
+                                    (1800, dict(current=new, previous=old))])
+        self.assertEqual(material.read(store, "ticket"), {"current": new})

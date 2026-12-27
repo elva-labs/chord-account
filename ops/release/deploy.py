@@ -19,6 +19,10 @@ from urllib.parse import urlsplit
 import material
 
 
+def step(name):
+    print("Relay step: " + name, flush=True)
+
+
 def retry(action, attempts, delay=3):
     for attempt in range(attempts):
         try:
@@ -64,13 +68,43 @@ def ssh(api, name, directory):
     (directory / "key-cert.pub").write_text(access["certKey"].strip() + "\n")
     known.write_text("\n".join(pins) + "\n")
 
-    def remote(command, data=b""):
-        subprocess.run(["ssh", "-F", "/dev/null", "-oBatchMode=yes", "-oIdentitiesOnly=yes",
+    def remote(command, data=b"", timeout=45):
+        return subprocess.run(["ssh", "-F", "/dev/null", "-oBatchMode=yes", "-oIdentitiesOnly=yes",
             "-oConnectTimeout=6", "-oStrictHostKeyChecking=yes", "-oGlobalKnownHostsFile=/dev/null",
             f"-oUserKnownHostsFile={known}", "-i", str(key), f"ubuntu@{address}", "sudo -n " + command],
-            input=data, capture_output=True, timeout=45, check=True)
+            input=data, capture_output=True, timeout=timeout, check=True).stdout.strip()
     remote("test -f /etc/chord/ready")
     return remote
+
+
+def maintenance(remote, connect):
+    step("OS security updates")
+    remote("bash -ec 'test -f /etc/chord/patched || { "
+           "apt-get -o DPkg::Lock::Timeout=300 update && "
+           "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 -y install unattended-upgrades && "
+           "systemctl enable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades && "
+           "unattended-upgrade && touch /etc/chord/patched; }'", timeout=360)
+    if os.getenv("GITHUB_EVENT_NAME") != "schedule":
+        return remote
+    boot = "cat /proc/sys/kernel/random/boot_id"
+    before = remote(boot)
+    if remote("bash -c 'if test -f /var/run/reboot-required; then echo yes; fi'") != b"yes":
+        return remote
+    step("planned reboot and pinned SSH reconnect")
+    remote("systemd-run --on-active=3s systemctl reboot")
+
+    def reconnect():
+        fresh = connect()
+        if fresh(boot) == before:
+            raise RuntimeError()
+        return fresh
+    return retry(reconnect, 30, 5)
+
+
+def carriers():
+    for transport in ("tcp", "websockets"):
+        step("MQTT refusal over " + transport)
+        carrier("link-1." + os.environ["ACCOUNT_DOMAIN"], transport)
 
 
 def carrier(host, transport):
@@ -87,7 +121,7 @@ def carrier(host, transport):
     else:
         client.ws_set_options(path="/mqtt")
     client.tls_set_context(context)
-    client.username_pw_set("?v=1.0.0", "invalid")
+    client.username_pw_set("?v=" + (os.getenv("MIN_RELAY_CHORD_VERSION") or "1.0.0"), "invalid")
     client.will_set(f"chord/v1/{account}/all/{device}", b"\x01\x06" + bytes(23) + b"\x01", qos=1)
     props = mqtt.Properties(mqtt.PacketTypes.CONNECT)
     props.MaximumPacketSize = 245760
@@ -142,12 +176,11 @@ def release(remote, outputs, tls, ssm, rotate):
                  installer=Path("ops/host/install.sh").read_bytes())
     installer = "bash /etc/chord/installer "
     first = True
-    remote("bash -c 'set -e; cd /etc/chord; if test -e /opt/chord/current/relay; then "
-           "install -d -m 700 backup; cp cert key environment backup/; fi'")
 
     def install(check, commands):
         nonlocal first
         data = archive(dict(files, check=check.encode(), command="\n".join(commands).encode()))
+        step("install configuration and package")
         remote("tar -xf - -C /etc/chord --no-same-owner", data)
         try:
             if first:
@@ -155,11 +188,12 @@ def release(remote, outputs, tls, ssm, rotate):
                 first = False
             else:
                 remote("systemctl restart relay")
+            step("public DNS, certificate and health")
             retry(lambda: status(host, 443, "/health"), 12, 4)
+            step("command port")
             for key in commands:
                 status(host, 8443, "/command", key)
-            for transport in ("tcp", "websockets"):
-                carrier(host, transport)
+            carriers()
         except BaseException:
             print("Install or verification failed. Attempting package rollback.", flush=True)
             remote(installer + "rollback")
@@ -167,6 +201,7 @@ def release(remote, outputs, tls, ssm, rotate):
             print("Previous package healthy.", flush=True)
             raise
     material.provision(ssm, install, rotate)
+    step("mark verified package")
     remote(installer + "prune")
 
 
@@ -184,9 +219,12 @@ def check_url(api, name):
 
 
 def main(action):
+    if action == "carriers":
+        return carriers()
     import boto3
     if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("AWS_REGION") != "eu-north-1":
         raise RuntimeError()
+    step("read stack outputs")
     stack = boto3.client("cloudformation").describe_stacks(StackName="ChordAccount-dev")["Stacks"][0]
     outputs = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
     name = outputs["RelayInstance"]
@@ -194,17 +232,31 @@ def main(action):
     if action == "close":
         firewall(api, name)
         return
+    step("require a confirmed alarm subscription")
+    attrs = boto3.client("sns").get_topic_attributes(TopicArn=outputs["RelayAlarmTopic"])["Attributes"]
+    if int(attrs["SubscriptionsConfirmed"]) < 1:
+        sys.exit("Confirm the relay alarm subscription before releasing.")
+    ssm = boto3.client("ssm")
+    if action == "rotate-ticket":
+        step("rotate ticket key or clear interrupted overlap")
+        return material.ticket(ssm, True)
+    step("provision ticket key")
+    material.ticket(ssm)
+    step("read check endpoint and export certificate")
     outputs["RelayCheckUrl"] = check_url(boto3.client("lambda"), outputs["RelayCheckName"])
     tls = material.certificate(boto3.client("acm"), outputs["RelayCertificateArn"])
     ip = subprocess.run(["curl", "-q", "-4fsS", "--max-time", "10", "https://checkip.amazonaws.com"],
                         check=True, capture_output=True).stdout.decode().strip()
-    ssm = boto3.client("ssm")
+    step("lease SSH to runner")
     ssm.put_parameter(Name=material.PREFIX + "ssh-until", Type="String",
                       Value=str(int(time.time()) + 600), Overwrite=True)
     try:
         firewall(api, name, ip)
         with tempfile.TemporaryDirectory() as directory:
-            remote = retry(lambda: ssh(api, name, Path(directory)), 36, 5)
+            step("verify SSH and instance readiness")
+            def connect():
+                return ssh(api, name, Path(directory))
+            remote = maintenance(retry(connect, 60, 5), connect)
             release(remote, outputs, tls, ssm, action == "rotate")
     finally:
         firewall(api, name)
@@ -215,4 +267,4 @@ if __name__ == "__main__":
     try:
         main(sys.argv[1])
     except Exception:
-        sys.exit("Relay operation failed. Check stack readiness, access, service and TLS health.")
+        sys.exit("Relay operation failed at the last named step.")
