@@ -2,6 +2,9 @@ name: Release dev relay
 
 on:
   workflow_call:
+    outputs:
+      unconfirmed:
+        value: ${{ jobs.install.outputs.unconfirmed }}
     secrets:
       AWS_ACCOUNT_ID:
         required: true
@@ -88,6 +91,8 @@ jobs:
           retention-days: 1
 
   install:
+    outputs:
+      unconfirmed: ${{ steps.subscription.outputs.unconfirmed }}
     needs: [package, dependencies]
     if: >-
       !cancelled() && needs.dependencies.result == 'success' &&
@@ -144,3 +149,14 @@ jobs:
         env:
           PYTHONPATH: out/vendor
         run: python3 ops/release/deploy.py rotate-ticket
+      - name: Check relay alarm confirmation
+        id: subscription
+        if: success() && !inputs.replace_ticket
+        env:
+          PYTHONPATH: out/vendor
+        run: python3 ops/release/deploy.py subscription
+      - name: Require confirmed relay mail
+        if: steps.subscription.outputs.unconfirmed == 'true' && github.workflow != 'Deploy dev'
+        run: |
+          echo "::error::Installation verified. Confirm the relay alarm subscription by email."
+          exit 1

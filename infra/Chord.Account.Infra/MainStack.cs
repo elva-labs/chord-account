@@ -142,7 +142,9 @@ internal sealed class MainStack : Stack
         var inbox = InboxWorker(settings, storage, notifications);
         InboxAlarms(settings, inbox, notificationAlarms);
         var prune = DeviceCodePrune(settings, storage, issuerUrl);
-        UnknownCodeAlarm(settings, issuer);
+        var issuerAlarms = Relay.AlarmTopic(this, "IssuerAlarms", settings, "Chord account: the issuer's alarms");
+        UnknownCodeAlarm(settings, issuer, issuerAlarms);
+        AlarmMail(settings, issuerAlarms, notificationAlarms, relay.Alarms);
 
         var issuerHttp = NewHttpApi("IssuerHttpApi", "Chord account: the issuer");
         issuerHttp.AddRoutes(new AddRoutesOptions
@@ -423,7 +425,7 @@ internal sealed class MainStack : Stack
     }
 
     /// <summary>An alarm when more than 1,000 codes the issuer does not know are entered in an hour.</summary>
-    private void UnknownCodeAlarm(Settings settings, ServiceFunction issuer)
+    private void UnknownCodeAlarm(Settings settings, ServiceFunction issuer, Topic topic)
     {
         var filter = new MetricFilter(this, "UnknownUserCodes", new MetricFilterProps
         {
@@ -443,7 +445,35 @@ internal sealed class MainStack : Stack
             EvaluationPeriods = 1,
             TreatMissingData = TreatMissingData.NOT_BREACHING,
         });
-        alarm.AddAlarmAction(new SnsAction(Relay.AlarmTopic(this, "IssuerAlarms", settings, "Chord account: the issuer's alarms")));
+        alarm.AddAlarmAction(new SnsAction(topic));
+    }
+
+    private void AlarmMail(Settings settings, params Topic[] topics)
+    {
+        var arns = topics.Select(topic => topic.TopicArn).ToArray();
+        _ = new CfnOutput(this, "AlarmTopics", new CfnOutputProps { Value = Fn.Join(",", arns) });
+        var role = new Role(this, "AlarmMail", new RoleProps
+        {
+            RoleName = settings.Staged("chord-account-alarm-mail"),
+            AssumedBy = Relay.GitHub(settings),
+        });
+        role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
+        {
+            Actions = new[] { "cloudformation:DescribeStacks" },
+            Resources = new[] { $"arn:{Aws.PARTITION}:cloudformation:{Aws.REGION}:{Aws.ACCOUNT_ID}:stack/{settings.MainStackName}/*" },
+        }));
+        role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
+        {
+            Actions = new[] { "sns:GetTopicAttributes" }, Resources = arns,
+        }));
+        role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
+        {
+            Actions = new[] { "sns:Subscribe" }, Resources = arns,
+            Conditions = new Dictionary<string, object>
+            {
+                ["StringEquals"] = new Dictionary<string, string> { ["sns:Protocol"] = "email" },
+            },
+        }));
     }
 
     /// <summary>

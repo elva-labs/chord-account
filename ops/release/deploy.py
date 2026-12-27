@@ -236,10 +236,12 @@ def main(action):
     if action == "close":
         firewall(api, name)
         return
-    step("require a confirmed alarm subscription")
-    attrs = boto3.client("sns").get_topic_attributes(TopicArn=outputs["RelayAlarmTopic"])["Attributes"]
-    if int(attrs["SubscriptionsConfirmed"]) < 1:
-        sys.exit("Confirm the relay alarm subscription before releasing.")
+    if action == "subscription":
+        attrs = boto3.client("sns").get_topic_attributes(TopicArn=outputs["RelayAlarmTopic"])["Attributes"]
+        if int(attrs["SubscriptionsConfirmed"]) < 1:
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print("unconfirmed=true", file=output)
+        return
     ssm = boto3.client("ssm")
     if action == "rotate-ticket":
         step("rotate ticket key or clear interrupted overlap")

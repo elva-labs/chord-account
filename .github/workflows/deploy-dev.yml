@@ -259,3 +259,24 @@ jobs:
     secrets:
       AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
       RELAY_ACCOUNTS: ${{ secrets.RELAY_ACCOUNTS }}
+
+  confirmation:
+    needs: release-relay
+    if: needs.release-relay.outputs.unconfirmed == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - run: |
+          echo "::error::Installation verified. Confirm the relay alarm subscription by email."
+          exit 1
+
+  alarm-mail:
+    needs: deploy
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/alarm-mail.yml
+    with:
+      stage: dev
+    secrets:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}

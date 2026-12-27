@@ -1207,6 +1207,13 @@ internal static partial class Checks
         }
 
         var stack = $"arn:AWS::Partition:cloudformation:AWS::Region:AWS::AccountId:stack/{settings.MainStackName}/*";
+        var topics = new[] { "IssuerAlarms", "NotificationAlarms", "RelayAlarms" };
+        GitHubRole("AlarmMail", settings.Staged("chord-account-alarm-mail"),
+            topics.SelectMany(topic => new[]
+            {
+                $"sns:GetTopicAttributes {topic}",
+                $"sns:Subscribe {topic} " + Quoted("{'StringEquals':{'sns:Protocol':'email'}}"),
+            }).Append($"cloudformation:DescribeStacks {stack}").ToArray());
         string Attributes(string attributes) => Quoted(
             "{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['ACCOUNT#*']},"
             + $"'ForAllValues:StringEquals':{{'dynamodb:Attributes':[{attributes}]}},"

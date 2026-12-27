@@ -95,6 +95,14 @@ GitHub includes job variables in public logs. On both stages move any account li
 
 The CDK app receives the domain, the hosted zone and the client id as context values named `domain`, `hostedZone` and `githubClientId`. A fourth, `reserveConcurrency`, is `true` or `false` and is `false` when not given. A fifth, `minChordVersion`, sets the oldest Chord that may sync. `cdk.json` sets it to `1.0.0-beta.20`, the first Chord built with wire 0.2.1, and the workflow does not pass it; it is `0.0.0` when given nowhere. A sixth, `stage`, names the deployment and is `prod` when not given; [the dev stage](#the-dev-stage) says what it changes. [The relay](#the-relay) has context values of its own. Without `domain`, `npx cdk synth` uses a placeholder domain and stand-ins for the functions, so it needs nothing built. The client secret never passes through the CDK or CloudFormation. The main stack creates an empty Secrets Manager secret named `chord-account/github-app-client-secret`, and after each deploy the workflow writes the environment secret into it. When that secret does not exist yet, the step is skipped.
 
+### Alarm mail
+
+Amazon SNS sends a separate subscription confirmation email to `ALARM_EMAIL` for each topic. Open **Confirm subscription** in each message within 48 hours. Until you confirm, warnings for that topic cannot reach you. An expired request can disappear even while the stack still lists the subscription.
+
+**Check alarm mail** checks the issuer, notifications and relay topics after each deployment of that stage. It also runs for both stages every Monday and on demand from `main`. For each topic with no confirmed subscriber, including one still pending, it asks SNS to send another confirmation. The deployment check warns with a count. The weekly run fails while any remain unconfirmed, so enable GitHub email notifications for failed Actions runs. Run the workflow by hand to check again after confirmation.
+
+Each stage’s alarm mail role trusts only that GitHub environment. It reads the stage’s main stack outputs and can read topic attributes and request email subscriptions only on those three topics. Both budgets also publish through SNS. Their separate topics in us-east-1 need confirmation too and are outside this check.
+
 ### Reserved concurrency
 
 With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent executions, the sync API 50, the sweep 1 and the relay's authorizer 10. The device code prune and the inbox worker reserve none. A reservation is a ceiling for the function and is taken out of the account's pool for the others, so a flood on one function cannot starve the rest, and the cost of a flood is bounded. Without it these functions share the account's concurrency limit, and a flood on one can use it up and throttle the others. Turning the variable on or off changes the functions at the next deploy. To turn it on, the account's limit has to be at least 181, because AWS keeps 100 unreserved; a deploy with a lower limit fails when Lambda rejects the reservation.
@@ -132,7 +140,7 @@ The dev environment variable `OWN_RELAY=true` sets the CDK context value `ownRel
 4. Leave `RESERVE_RELAY_CHECK` unset or false on dev. The regional account limit is ten, so every function shares that pool.
 5. Merge to `main`, let production deploy successfully, then set the variable `OWN_RELAY=true` on dev.
 6. Run Deploy dev on `main` with rebuild off. Leave the switch on IoT Core.
-7. Confirm new alarm and budget subscriptions within 48 hours. Release dev relay fails without a confirmed relay subscriber. After confirmation rerun failed jobs so the package checks and [external probe](#the-relay-probe) finish.
+7. Confirm [alarm mail](#alarm-mail). Release dev relay checks the subscription after installing and verifying the package and closing SSH. A missing confirmation fails the run. Deploy dev still runs the [external probe](#the-relay-probe) in that case. Once confirmed, run Release dev relay again. Both manual and automatic moves to `own` require a confirmed relay subscriber.
 8. Activate the [cost allocation tag](#the-budget) `chord-cost` in dev Billing. Check the minute runs, certificate and firewall. Only TCP 443 and 8443 should be open.
 9. For the drill run Relay switch on `main` with dev and `own`, then Relay probe. Verify mail, both carriers, disconnection of removed devices, automatic fallback, return and both drain passes. Check alarms, log privacy, rollback, rotation and a clean rebuild.
 
