@@ -10,7 +10,7 @@
 # of the 2023 tag and the current commit, and replace the values together with the hash of the new script.
 set -euo pipefail
 
-image=public.ecr.aws/amazonlinux/amazonlinux@sha256:9de81335e303741c2ec502a073ab4a4f8c81f0fca8c9e69331c60f93960d9072
+image=public.ecr.aws/amazonlinux/amazonlinux@sha256:9e9af0f7601231ecd771b27e649d6a6e857f3b527d269950c648cc5eaf4cfa1f
 install_script_commit=ee83f9c42135205be4e0503bd472b6f99c9b7d51
 install_script_sha256=082f7685e156738a1b2e2ed8381a621870d4ce8e8c59278034556f05c186eb2e
 
