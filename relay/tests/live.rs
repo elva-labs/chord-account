@@ -131,6 +131,17 @@ async fn open(lab: &Lab, d: Id) -> TlsStream<TcpStream> {
     io
 }
 #[tokio::test]
+async fn command_contract() {
+    let lab = Lab::new().await;
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../api/tests/vectors/relay/command.json")).unwrap();
+    for case in cases {
+        let response = lab.command(SECRET, &case["request"].to_string()).await;
+        assert!(response.starts_with(&format!("HTTP/1.1 {} ", case["status"])));
+    }
+}
+
+#[tokio::test]
 async fn refusal_and_command_secret() {
     let lab = Lab::new().await;
     for (d, token, code) in [(A, "offline", 0x88), (Fixed([4; 16]), "bad", 0x87)] {
@@ -377,6 +388,7 @@ async fn backlog_is_paced_and_a_stalled_socket_does_not_block_a_peer() {
                 sender.write_all(&packet).await.unwrap()
             }
             sender.write_all(&[192, 0]).await.unwrap();
+            sender.flush().await.unwrap();
             expect(&mut sender, &[208, 0]).await;
         };
         let read = async {

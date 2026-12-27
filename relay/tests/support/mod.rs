@@ -16,13 +16,11 @@ pub const SECRET: &str = "01234567890123456789012345678901";
 pub struct Lab {
     pub port: u16,
     pub command_port: u16,
-    roots: RootCertStore,
+    pub cert: rustls::pki_types::CertificateDer<'static>,
 }
 impl Lab {
     pub async fn start(check: impl Check) -> Self {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let mut roots = RootCertStore::empty();
-        roots.add(cert.cert.der().clone()).unwrap();
         let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into();
         let server = Server::new(
             check,
@@ -39,17 +37,19 @@ impl Lab {
         tokio::spawn(server.serve(listener, commands));
         Self {
             port,
-            roots,
+            cert: cert.cert.der().clone(),
             command_port,
         }
     }
     pub fn config(&self, raw: bool) -> Arc<ClientConfig> {
+        let mut roots = RootCertStore::empty();
+        roots.add(self.cert.clone()).unwrap();
         let mut c = ClientConfig::builder_with_provider(
             rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
-        .with_root_certificates(self.roots.clone())
+        .with_root_certificates(roots)
         .with_no_client_auth();
         if raw {
             c.alpn_protocols.push(b"mqtt".to_vec())
