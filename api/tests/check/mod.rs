@@ -1,0 +1,153 @@
+//! Function URL events against the same table and signing keys as IoT.
+use super::*;
+use chord_account_api::check::Secrets;
+
+pub(super) async fn select(app: &App, destination: &str) {
+    app.db
+        .put_item()
+        .table_name(&app.config.table)
+        .item("pk", AttributeValue::S("RELAY".into()))
+        .item("sk", AttributeValue::S("SWITCH".into()))
+        .item("destination", AttributeValue::S(destination.into()))
+        .item("revision", AttributeValue::N("7".into()))
+        .send()
+        .await
+        .unwrap();
+}
+
+async fn post(app: &App, body: &Value, status: u16) -> Value {
+    let secret = "s".repeat(32);
+    let keys = Secrets::parse(&json!({"current":secret}).to_string()).unwrap();
+    let event = json!({"requestContext":{"http":{"method":"POST"}},"headers":{"x-relay-secret":secret},"body":body.to_string(),"isBase64Encoded":false});
+    let (log, guard) = Captured::start();
+    let response = keys.handle(app, event).await;
+    drop(guard);
+    let log = log.text();
+    for field in [
+        Some(secret.as_str()),
+        body["password"].as_str(),
+        body["device"].as_str(),
+        Some(&Id::from([0xa0; 16]).to_string()),
+        Some("auth_time"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_empty())
+    {
+        assert!(!log.contains(field), "sensitive check log");
+    }
+    assert_eq!(response["statusCode"], status);
+    if status != 200 {
+        assert_eq!(response["body"], "");
+        return Value::Null;
+    }
+    assert_eq!(response["headers"]["cache-control"], "no-store");
+    serde_json::from_str(response["body"].as_str().unwrap()).unwrap()
+}
+
+pub(super) async fn admission(
+    app: &App,
+    device: &str,
+    version: &str,
+    password: &str,
+    expected: Option<bool>,
+) {
+    let body = json!({"op":"admit","device":device,"version":version,"password":password});
+    let answer = post(app, &body, if expected.is_none() { 503 } else { 200 }).await;
+    if let Some(allowed) = expected {
+        assert_eq!(answer["revision"], 7);
+        assert_eq!(!answer.get("grant").unwrap().is_null(), allowed);
+    }
+}
+
+#[tokio::test]
+async fn relay_check_contract() {
+    let Some(account) =
+        relay_account(&[("CHORD_RELAY_OWN_HOST", "link-1.account.example.com")]).await
+    else {
+        return;
+    };
+    account.first_machine(device(1)).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let intercepted = |fail| {
+        let reads = RelayReads {
+            seen: seen.clone(),
+            fail,
+        };
+        let db = account.app.db.config().to_builder().interceptor(reads);
+        App {
+            db: aws_sdk_dynamodb::Client::from_conf(db.build()),
+            ..account.app.clone()
+        }
+    };
+    let vectors: Vec<Value> =
+        serde_json::from_str(include_str!("../vectors/relay/check.json")).unwrap();
+    let admit = &vectors[0]["request"];
+    let mixed = &vectors[2]["request"];
+    let empty = &vectors[3]["request"];
+    let app = intercepted(Some(format!("DEVICE#{}", device(3))));
+    let reads = || std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(post(&app, empty, 200).await["revision"], 0);
+    assert_eq!(reads(), ["SWITCH"]);
+    select(&account.app, "iot").await;
+    assert_eq!(post(&app, admit, 200).await, vectors[1]["answer"]);
+    assert_eq!(
+        post(&app, mixed, 200).await["decisions"],
+        json!([false, false, false])
+    );
+    assert_eq!(reads(), ["SWITCH", "SWITCH"]);
+    select(&account.app, "own").await;
+    for (vector, count) in vectors.iter().zip([4, 1, 10, 1]) {
+        let start = std::time::Instant::now();
+        let response = post(&app, &vector["request"], 200).await;
+        eprintln!("check with {count} reads took {:?}", start.elapsed());
+        assert_eq!(response, vector["answer"]);
+        assert_eq!(reads().len(), count);
+    }
+    let failed = intercepted(Some("SWITCH".into()));
+    for request in [admit, mixed, empty] {
+        post(&failed, request, 503).await;
+        assert_eq!(reads(), ["SWITCH"]);
+    }
+    post(&intercepted(Some("META".into())), admit, 503).await;
+    assert_eq!(reads().len(), 4);
+    let entries: Vec<_> = (1..=100)
+        .map(|n| {
+            json!({
+                "account":account.id, "device":device(n), "auth_time":NOW-3600
+            })
+        })
+        .collect();
+    let mut batch = json!({"op":"recheck","entries":entries});
+    let start = std::time::Instant::now();
+    let response = post(&app, &batch, 200).await;
+    eprintln!("100 entries took {:?}", start.elapsed());
+    let mut expected = vec![Some(false); 100];
+    expected[0] = Some(true);
+    expected[2] = None;
+    assert_eq!(response["decisions"], json!(expected));
+    let calls = reads();
+    assert_eq!(calls.len(), 301);
+    assert_eq!(calls.iter().filter(|s| *s == "SWITCH").count(), 1);
+    batch["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(mixed["entries"][0].clone());
+    post(&app, &batch, 400).await;
+    assert!(reads().is_empty());
+    account
+        .app
+        .db
+        .delete_item()
+        .table_name(&account.app.config.table)
+        .key("pk", AttributeValue::S(account.pk()))
+        .key("sk", AttributeValue::S("META".into()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post(&app, admit, 200).await, vectors[1]["answer"]);
+    assert_eq!(
+        post(&app, mixed, 200).await["decisions"],
+        json!([false, false, null])
+    );
+}

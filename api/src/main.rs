@@ -100,6 +100,18 @@ async fn serve() -> Result<(), Error> {
         config,
         clock: Clock::System,
     };
+    if let Some(name) = std::env::var_os("CHORD_RELAY_CHECK_PARAMETER") {
+        let check = chord_account_api::check::Check::new(
+            aws_sdk_ssm::Client::new(&aws),
+            name.into_string()
+                .map_err(|_| "invalid check parameter name")?,
+        );
+        let (app, check) = (&app, &check);
+        return lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| async move {
+            Ok::<Value, Error>(check.handle(app, event.payload).await)
+        }))
+        .await;
+    }
     // Take a consistent sender list for each invocation. No lock is held
     // while the request runs.
     let state = tokio::sync::Mutex::new((Arc::new(app), pending));

@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_dynamodb::types::AttributeValue;
 use chord_account_wire::Id;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
@@ -104,6 +103,7 @@ impl Keys {
     pub fn of_issuer(issuer: &str) -> Self {
         let http = reqwest::Client::builder()
             .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(FETCH_TIMEOUT)
             .build()
             .ok();
@@ -193,26 +193,81 @@ pub enum Broker {
     Own,
 }
 
-/// The stage chooses the destination only for accounts eligible for the relay.
+/// A single request can share one strong switch read across all of its checks.
+#[derive(Clone, Copy)]
+pub struct Assignment {
+    relay: Broker,
+    destination: Option<Broker>,
+}
+
+impl From<Broker> for Assignment {
+    fn from(relay: Broker) -> Self {
+        Self {
+            relay,
+            destination: None,
+        }
+    }
+}
+
+impl Assignment {
+    pub(crate) async fn own(app: &App) -> Result<(Self, u64), Failure> {
+        let (broker, revision) = switch(app).await?;
+        Ok((
+            Self {
+                relay: Broker::Own,
+                destination: Some(broker),
+            },
+            revision,
+        ))
+    }
+
+    pub(crate) fn moved(self) -> bool {
+        self.destination.is_some_and(|broker| broker != self.relay)
+    }
+
+    async fn check(self, app: &App) -> Result<(), Failure> {
+        let assigned = match self.destination {
+            Some(broker) => broker,
+            None => destination(app).await?.0,
+        };
+        if assigned != self.relay {
+            return Err(Refused("the account is assigned to the other relay"));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn destination(app: &App) -> Result<(Broker, &str), Failure> {
     let settings = &app.config.relay;
-    let iot = (Broker::Iot, settings.host.as_str());
     let Some(own) = settings.own_host.as_deref() else {
-        return Ok(iot);
+        return Ok((Broker::Iot, &settings.host));
     };
+    let (broker, _) = switch(app).await?;
+    Ok((
+        broker,
+        match broker {
+            Broker::Own => own,
+            Broker::Iot => &settings.host,
+        },
+    ))
+}
+
+async fn switch(app: &App) -> Result<(Broker, u64), Failure> {
     let Some(item) = get(app, "RELAY", "SWITCH", &["destination", "revision"]).await? else {
-        return Ok(iot);
+        return Ok((Broker::Iot, 0));
     };
-    if !matches!(item.get("revision"), Some(AttributeValue::N(n)) if n.parse::<u64>().is_ok()) {
-        return Err(Unavailable("the relay revision is malformed"));
-    }
+    let revision = item
+        .get("revision")
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse().ok())
+        .ok_or(Unavailable("the relay revision is malformed"))?;
     match item
         .get("destination")
         .and_then(|v| v.as_s().ok())
         .map(String::as_str)
     {
-        Some("iot") => Ok(iot),
-        Some("own") => Ok((Broker::Own, own)),
+        Some("iot") => Ok((Broker::Iot, revision)),
+        Some("own") => Ok((Broker::Own, revision)),
         _ => Err(Unavailable("the relay destination is malformed")),
     }
 }
@@ -220,7 +275,7 @@ pub(crate) async fn destination(app: &App) -> Result<(Broker, &str), Failure> {
 /// Check a decoded access token against the CONNECT client id and version.
 pub async fn admit<'a>(
     app: &'a App,
-    relay: Broker,
+    relay: impl Into<Assignment>,
     token: &str,
     client_id: Option<&str>,
     chord_version: Option<&str>,
@@ -307,7 +362,7 @@ pub async fn admit<'a>(
 /// Use the same timestamp for credential expiry and revocation on admission.
 pub async fn check_account(
     app: &App,
-    relay: Broker,
+    relay: impl Into<Assignment>,
     account: Id,
     device: Id,
     auth_time: u64,
@@ -322,7 +377,7 @@ pub async fn check_account(
     let pk = store::pk(&account);
     let (revoked_sk, device_sk) = (store::revoked_sk(&device), store::device_sk(&device));
     let (assigned, meta, revoked, registered) = tokio::join!(
-        destination(app),
+        relay.into().check(app),
         get(app, &pk, META, &["signed_out_at", "relay_blocked"]),
         get(app, &pk, &revoked_sk, &["ttl"]),
         get(app, &pk, &device_sk, &[]),
@@ -359,11 +414,7 @@ pub async fn check_account(
     if store::relay_blocked(&meta) {
         return Err(Refused("the account is blocked from the relay"));
     }
-    let (destination, _) = assigned?;
-    if destination != relay {
-        return Err(Refused("the account is assigned to the other relay"));
-    }
-    Ok(())
+    assigned
 }
 
 /// A strongly consistent read of one item's `pk` and `attributes`, the
@@ -385,11 +436,8 @@ async fn get(app: &App, pk: &str, sk: &str, attributes: &[&str]) -> Result<Optio
         .send()
         .await
         .map(|output| output.item)
-        .map_err(|error| {
-            tracing::error!(
-                error = %DisplayErrorContext(error),
-                "the account table was not read"
-            );
+        .map_err(|_| {
+            tracing::error!("the account table was not read");
             Unavailable("the account table was not read")
         })
 }

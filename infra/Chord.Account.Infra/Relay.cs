@@ -83,26 +83,30 @@ internal sealed class Relay : Construct
             ReservedConcurrency: settings.Reserved(10),
             authorizerEnvironment));
         // META, DEVICE and REVOKED, and of them only the attributes it checks.
-        Authorizer.Allow(
-            new[] { "dynamodb:GetItem" },
-            new[] { storage.AccountTable.TableArn },
-            new Dictionary<string, object>
+        Authorizer.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
+            Attributes("ACCOUNT#*", AuthorizerAttributes));
+
+        if (settings.OwnRelay)
+        {
+            var parameter = $"/chord-account/{settings.Stage}/relay/check";
+            var environment = new Dictionary<string, string>(Environment)
             {
-                ["ForAllValues:StringLike"] = new Dictionary<string, object>
-                {
-                    ["dynamodb:LeadingKeys"] = new[] { "ACCOUNT#*" },
-                },
-                ["ForAllValues:StringEquals"] = new Dictionary<string, object>
-                {
-                    ["dynamodb:Attributes"] = AuthorizerAttributes,
-                },
-                // ForAllValues holds for a request that names no key or no attribute at all.
-                ["Null"] = new Dictionary<string, object>
-                {
-                    ["dynamodb:LeadingKeys"] = "false",
-                    ["dynamodb:Attributes"] = "false",
-                },
-            });
+                ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
+                ["CHORD_ISSUER"] = issuerUrl,
+                ["CHORD_RELAY_CHECK_PARAMETER"] = parameter,
+                ["RUST_LOG"] = "off",
+            };
+            var check = new ServiceFunction(this, "Check", new ServiceFunctionProps(
+                "Chord account relay check", codePath, MemorySize: 256, Timeout: Duration.Seconds(4),
+                ReservedConcurrency: 10, environment));
+            check.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
+                Attributes("ACCOUNT#*", AuthorizerAttributes));
+            AllowSwitchRead(check, storage, settings);
+            check.Allow(new[] { "ssm:GetParameter" },
+                new[] { $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}" });
+            var url = check.Function.AddFunctionUrl(new FunctionUrlOptions { AuthType = FunctionUrlAuthType.NONE });
+            _ = new CfnOutput(this, "CheckUrl", new CfnOutputProps { Value = url.Url });
+        }
 
         var authorizer = new CfnAuthorizer(this, "IotAuthorizer", new CfnAuthorizerProps
         {
@@ -301,12 +305,15 @@ internal sealed class Relay : Construct
 
     public void AllowSwitchReads(ServiceFunction api, Storage storage, Settings settings)
     {
-        foreach (var reader in new[] { api, Authorizer })
-        {
-            reader.Function.AddEnvironment("CHORD_RELAY_OWN_HOST", $"link-1.{settings.Domain}");
-            reader.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
-                Attributes("RELAY", new[] { "pk", "sk", "destination", "revision" }));
-        }
+        AllowSwitchRead(api, storage, settings);
+        AllowSwitchRead(Authorizer, storage, settings);
+    }
+
+    private static void AllowSwitchRead(ServiceFunction reader, Storage storage, Settings settings)
+    {
+        reader.Function.AddEnvironment("CHORD_RELAY_OWN_HOST", $"link-1.{settings.Domain}");
+        reader.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
+            Attributes("RELAY", new[] { "pk", "sk", "destination", "revision" }));
     }
 
     private static Dictionary<string, object> Attributes(string leadingKeys, string[] attributes) => new()

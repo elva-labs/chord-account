@@ -883,6 +883,15 @@ The policy for account `A` and device `D`, in the AWS account and region the rel
 
 IoT refuses a publish or a subscription outside it with the reason "not authorized" and keeps the connection open. The refresh every 300 seconds is what takes a removal, a sign-out everywhere or a block to a connection that was not closed otherwise. IoT's first refresh comes between 300 and 570 seconds after the connect and then about every 300 seconds, so a connection that nothing else closes is closed within about ten minutes; see [Removal](#removal).
 
+### The check for Chord’s own relay
+
+A stage with the relay switch enabled has a separate Lambda function built from the API program. It reserves ten concurrent executions even when the stage shares concurrency elsewhere. Its role can write its own log, make the same table reads as the IoT authorizer and read one Parameter Store SecureString, `/chord-account/<stage>/relay/check`. The stage supplies a JSON object with `current` and an optional `previous`, each a secret of at least 32 bytes. Each instance caches their digests for a minute. Rotation keeps both values valid while the relay changes over, allowing a minute for the cache to refresh before using the new secret and another after removing the old one.
+
+The relay posts JSON to the HTTPS function URL without following redirects. The function checks `X-Relay-Secret` against both digests in constant time before parsing the body, which is limited to 16 KiB. A bad secret costs no table reads. Each valid request reads the switch once, even an empty recheck. An absent switch means IoT at revision zero. An unreadable switch makes the whole request unavailable. Each successful response gives the revision from that read. A destination of IoT refuses every device.
+
+* `admit` takes the raw CONNECT password, device id and version. It applies the [authorizer checks](#the-authorizer) with the destination set to Chord’s own relay. The grant holds the account id, sign-in time and expiry in Unix seconds. A refusal gives a null grant without a reason. An unavailable check gives HTTP 503.
+* `recheck` takes up to 100 account id, device id and sign-in time triples. The function repeats the rollout and account checks for up to ten entries at once, with three parallel strong reads per eligible entry. It returns the minimum version for the relay to apply and one decision per entry in request order. True allows, false refuses and null means a read failed or the entry was still pending after two seconds. Only true extends authorization.
+
 ### Frames
 
 Every MQTT payload is one frame:

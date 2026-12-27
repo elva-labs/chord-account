@@ -2,6 +2,7 @@
 //! makes a table of its own. Without `AWS_ENDPOINT_URL_DYNAMODB` the tests
 //! do nothing, and fail where `CI` is set.
 
+mod check;
 mod fake_google;
 mod messages;
 mod notifications;
@@ -1682,9 +1683,18 @@ async fn the_relay_authorizer_refuses() {
     let (a, b, c) = (device(1), device(2), device(3));
     account.first_machine(a).await;
     account.register(b).await;
+    check::select(&account.app, "own").await;
     let good = access_token(account.id, a, |_| {});
     let id = a.to_string();
     let ask = async |client: &str, username: &str, token: &str, reason: &str, label: &str| {
+        check::admission(
+            &account.app,
+            client,
+            username.strip_prefix("?v=").unwrap_or(""),
+            token,
+            Some(false),
+        )
+        .await;
         iot(
             &account.app,
             connect(client, username, token),
@@ -1878,6 +1888,7 @@ async fn a_relay_block_refuses_the_relay_and_nothing_else() {
     };
     let a = device(1);
     account.first_machine(a).await;
+    check::select(&account.app, "own").await;
     let token = access_token(account.id, a, |_| {});
     let block = |value: AttributeValue| {
         account
@@ -1907,6 +1918,14 @@ async fn a_relay_block_refuses_the_relay_and_nothing_else() {
             .await
             .expect("relay_blocked is written");
         let label = format!("block {value:?}");
+        check::admission(
+            &account.app,
+            &a.to_string(),
+            VERSION,
+            &token,
+            Some(!blocked),
+        )
+        .await;
         let answer = iot(
             &account.app,
             connect(&a.to_string(), "?v=1.4.0", &token),
@@ -1935,9 +1954,15 @@ async fn the_relay_authorizer_fails_closed() {
     };
     let a = device(1);
     account.first_machine(a).await;
+    check::select(&account.app, "own").await;
     let id = a.to_string();
     let token = access_token(account.id, a, |_| {});
     let check = async |app: &App, token: &str, reason: Option<&str>, label: &str| {
+        let expected = match label {
+            "unreadable key set" | "no table" => None,
+            _ => Some(reason.is_none()),
+        };
+        check::admission(app, &id, VERSION, token, expected).await;
         let answer = iot(app, connect(&id, "?v=1.4.0", token), reason, label).await;
         assert_iot_answer(
             answer,

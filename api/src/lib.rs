@@ -4,6 +4,7 @@
 
 pub mod admission;
 pub mod authorizer;
+pub mod check;
 pub mod clock;
 pub mod config;
 pub mod error;
