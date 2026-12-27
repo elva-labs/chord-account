@@ -15,7 +15,7 @@ pub mod relay;
 pub mod relay_ticket;
 pub mod signing;
 pub mod storage;
-pub mod version;
+pub use chord_version as version;
 
 mod auth;
 mod feed;

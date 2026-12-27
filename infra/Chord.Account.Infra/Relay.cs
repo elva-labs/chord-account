@@ -158,7 +158,7 @@ internal sealed class Relay : Construct
             Ttl = Duration.Minutes(5),
         });
 
-        var alarms = AlarmTopic(this, "Alarms", settings, "Chord account: the relay's alarms");
+        Alarms = AlarmTopic(this, "Alarms", settings, "Chord account: the relay's alarms");
 
         Metric Iot(string name, string protocol) => new(new MetricProps
         {
@@ -199,7 +199,7 @@ internal sealed class Relay : Construct
                 DatapointsToAlarm = 2,
                 TreatMissingData = TreatMissingData.NOT_BREACHING,
             });
-            alarm.AddAlarmAction(new SnsAction(alarms));
+            alarm.AddAlarmAction(new SnsAction(Alarms));
         }
 
         // What the workflow that blocks or clears an account runs as.
@@ -275,6 +275,8 @@ internal sealed class Relay : Construct
         function.Allow(new[] { "ssm:GetParameter" },
             new[] { $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}" });
     }
+
+    public Topic Alarms { get; }
 
     public ServiceFunction Authorizer { get; }
 

@@ -29,6 +29,17 @@ impl<T: Clone> Cache<T> {
         }
     }
 
+    /// Disconnections can retry a missing value during the read backoff.
+    pub fn retry_missing(&mut self) {
+        if self
+            .value
+            .as_ref()
+            .is_none_or(|(until, _)| Instant::now() >= *until)
+        {
+            self.next = Instant::now();
+        }
+    }
+
     pub async fn get(&mut self, read: impl Future<Output = Option<T>>) -> Option<T> {
         if Instant::now() >= self.next {
             let budget = match &self.value {

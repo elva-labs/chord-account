@@ -50,7 +50,7 @@ impl SigningKeys {
                 let t = data.claims;
                 return (data.header.kid.is_none()
                     && t.aud == AUDIENCE
-                    && t.iat <= now
+                    && t.iat <= now.saturating_add(5)
                     && now < t.exp
                     && t.iat.checked_add(LIFE) == Some(t.exp))
                 .then_some(t);
@@ -173,6 +173,27 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn relay_ticket_rotation_signs_only_with_current() {
+        let parameter =
+            json!({"current":STANDARD.encode([1;32]),"previous":STANDARD.encode([2;32])});
+        let tickets = Tickets::fixed(&parameter.to_string(), true).unwrap();
+        let claims = Claims {
+            sub: Id::from([1; 16]),
+            did: Id::from([2; 16]),
+            auth_time: 50,
+            client: crate::http::Client::Desktop,
+        };
+        let password = tickets.issue(&claims, 100).await.unwrap();
+        for n in [1, 2] {
+            let keys = SigningKeys {
+                current: [n; 32],
+                previous: None,
+            };
+            assert_eq!(keys.verify(&password, 100).is_some(), n == 1);
+        }
+    }
+
     #[test]
     fn only_dedicated_keys_and_exact_lifetimes_verify() {
         let parameter =
@@ -194,7 +215,9 @@ mod tests {
         for n in 1..=3 {
             let password = sign(&header, &claims, &[n; 32]);
             assert_eq!(keys.verify(&password, 100).is_some(), n <= 2);
-            assert!(keys.verify(&password, 99).is_none());
+            assert_eq!(keys.verify(&password, 95).is_some(), n <= 2);
+            assert!(keys.verify(&password, 94).is_none());
+            assert_eq!(keys.verify(&password, 999).is_some(), n <= 2);
             assert!(keys.verify(&password, 1000).is_none());
         }
         for (field, bad) in [

@@ -17,6 +17,7 @@ case "$1 $2" in
       | to_entries | map({OutputKey:.key, OutputValue:.value})' ;;
   'dynamodb update-item') ;;
   'dynamodb query')
+    if [[ $scenario == list_failure ]]; then echo 'private-error' >&2; exit 1; fi
     echo '{"Items":[{"sk":{"S":"DEVICE#AQEBAQEBAQEBAQEBAQEBAQ"}},{"sk":{"S":"DEVICE#AgICAgICAgICAgICAgICAg"}}]}' ;;
   'ssm get-parameter')
     [[ $* == *"--name /command --with-decryption"* ]]
@@ -36,12 +37,13 @@ set -eu
 [[ $(cat) == "X-Relay-Secret: $(printf 'dummy%.0s' {1..8})" ]]
 while [[ $1 != --data ]]; do shift; done
 echo "$2" >"$RUNNER_TEMP/body"
-echo "$status"
+echo attempt >>"$RUNNER_TEMP/tries"
+if [[ $scenario == retry && $(wc -l <"$RUNNER_TEMP/tries") -eq 1 ]]; then echo 503; else echo "$status"; fi
 CURL
 chmod +x "$RUNNER_TEMP/aws" "$RUNNER_TEMP/curl"
 export ACCOUNT_DOMAIN=example.com
 export enabled status iot_status scenario
-for scenario in off clear block refused unavailable iot_failure; do
+for scenario in off clear block list_failure retry refused unavailable iot_failure; do
   enabled=yes action=block status=200 iot_status=0
   case $scenario in
     off) enabled=no ;;
@@ -49,8 +51,19 @@ for scenario in off clear block refused unavailable iot_failure; do
     refused) status=403 ;;
     iot_failure) iot_status=1 ;;
   esac
-  for file in body calls iot; do : >"$RUNNER_TEMP/$file"; done
-  result=$(bash "$(dirname "$0")/relay-block.sh" stack oKCgoKCgoKCgoKCgoKCgoA "$action" 2>&1)
+  for file in body calls iot tries; do : >"$RUNNER_TEMP/$file"; done
+  rc=0
+  result=$(bash "$(dirname "$0")/relay-block.sh" stack oKCgoKCgoKCgoKCgoKCgoA "$action" 2>&1) || rc=$?
+  if [[ $scenario == list_failure ]]; then
+    [[ $rc == 1 && $result == *"block is in place"* && $result != *private-error* ]]
+    [[ ! -s "$RUNNER_TEMP/iot" && ! -s "$RUNNER_TEMP/body" ]]
+    continue
+  fi
+  [[ $rc == 0 ]]
+  if [[ $scenario == retry ]]; then [[ $(wc -l <"$RUNNER_TEMP/tries") -eq 2 ]]; fi
+  if [[ $scenario == refused ]]; then
+    [[ $(wc -l <"$RUNNER_TEMP/tries") -eq 3 && $result == *"five minutes"* ]]
+  fi
   [[ $result != *dummy* && $result != *iot.example.com* && $result != *link-1* && $result != *oKCgoKCgoKCgoKCgoKCgoA* ]]
   [[ $(sed -n 2p "$RUNNER_TEMP/calls") == "dynamodb update-item" ]]
   if [[ $action == clear ]]; then

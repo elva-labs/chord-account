@@ -26,7 +26,10 @@ case $action in
     ;;
 esac
 
-outputs=$(aws cloudformation describe-stacks --stack-name "$stack" --query 'Stacks[0].Outputs' --output json)
+if ! outputs=$(aws cloudformation describe-stacks --stack-name "$stack" --query 'Stacks[0].Outputs' --output json 2>/dev/null); then
+  echo "::error::Could not read the stack outputs."
+  exit 1
+fi
 output() {
   jq -r --arg name "$1" '.[] | select(.OutputKey == $name) | .OutputValue' <<<"$outputs"
 }
@@ -65,28 +68,36 @@ query=(--table-name "$table")
 if [ -n "$host" ]; then
   query+=(--consistent-read)
 fi
-devices=$(aws dynamodb query "${query[@]}" \
+if ! devices=$(aws dynamodb query "${query[@]}" \
   --key-condition-expression '#pk = :pk AND begins_with(#sk, :device)' \
   --expression-attribute-names '{"#pk":"pk","#sk":"sk"}' \
   --expression-attribute-values "$(jq -nc --arg pk "ACCOUNT#$account" '{":pk": {S: $pk}, ":device": {S: "DEVICE#"}}')" \
-  --projection-expression '#sk' --output json 2>/dev/null | jq -r '.Items[].sk.S | sub("^DEVICE#"; "")')
+  --projection-expression '#sk' --output json 2>/dev/null | jq -r '.Items[].sk.S | sub("^DEVICE#"; "")' 2>/dev/null); then
+  echo "::error::The block is in place, but the device list could not be read. No disconnections were requested. Run the block again."
+  exit 1
+fi
 
 # Keep the secret out of arguments, diagnostics and the workflow log.
-end_own() {
-  set +x
-  local header batches body
-  header=$(AWS_MAX_ATTEMPTS=1 aws ssm get-parameter --name "$parameter" --with-decryption \
-    --cli-connect-timeout 1 --cli-read-timeout 1 --output json |
+send_batch() {
+  local header
+  header=$(AWS_MAX_ATTEMPTS=3 aws ssm get-parameter --name "$parameter" --with-decryption \
+    --cli-connect-timeout 5 --cli-read-timeout 5 --output json |
     jq -er '.Parameter | select(.Type == "SecureString") | .Value | fromjson | .current |
       select(type == "string" and length >= 32 and (test("[^!-~]") | not)) | "X-Relay-Secret: " + .') || return 1
+  printf '%s\n' "$header" | curl -q --silent --max-time 5 --header @- \
+    --header 'Content-Type: application/json' --data "$1" --output /dev/null \
+    --write-out '%{http_code}' "https://$host:8443/command" | grep -x 200 >/dev/null
+}
+
+end_own() {
+  set +x
+  local batches body
   batches=$(jq -Rsc --arg account "$account" '
     split("\n") | map(select(length > 0)) |
     range(0;length;24) as $i | {op:"end",account:$account,devices:.[$i:$i+24]}' <<<"$devices") || return 1
   local failed=0
   while read -r body; do
-    if ! printf '%s\n' "$header" | curl -q --silent --max-time 1 --header @- \
-      --header 'Content-Type: application/json' --data "$body" --output /dev/null \
-      --write-out '%{http_code}' "https://$host:8443/command" | grep -x 200 >/dev/null; then
+    if ! send_batch "$body" && ! (sleep 1 && send_batch "$body") && ! (sleep 2 && send_batch "$body"); then
       failed=1
     fi
   done <<<"$batches"
@@ -101,7 +112,7 @@ fi
 
 ended=0 failed=0
 for device in $devices; do
-  if aws iot-data delete-connection --endpoint-url "https://$endpoint" --client-id "$device" \
+  if AWS_MAX_ATTEMPTS=4 aws iot-data delete-connection --endpoint-url "https://$endpoint" --client-id "$device" \
     2>"${RUNNER_TEMP:-/tmp}/delete.err"; then
     ended=$((ended + 1))
   elif grep -q ResourceNotFoundException "${RUNNER_TEMP:-/tmp}/delete.err"; then
@@ -111,9 +122,9 @@ for device in $devices; do
   fi
 done
 if [ -n "$own" ] && ! wait "$own"; then
-  echo "::warning::Could not confirm all disconnections at Chord's relay."
+  echo "::warning::Could not confirm all disconnections at Chord's relay. Rechecks close remaining connections within about a minute. If checks are down, connections close five minutes after the last good check or at credential expiry, whichever comes first."
 fi
 echo "The account is blocked from the relay. Connections ended: $ended. Failed: $failed."
 if [ "$failed" -gt 0 ]; then
-  echo "::warning::$failed connections were not ended; the authorizer refuses them at their next refresh."
+  echo "::warning::$failed connections were not ended; the authorizer refuses them at their next refresh within about ten minutes."
 fi

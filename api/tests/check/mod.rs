@@ -214,6 +214,28 @@ pub(super) fn tickets(required: bool) -> Option<Arc<chord_account_api::relay_tic
 }
 
 #[tokio::test]
+async fn required_tickets_keep_the_own_host_out_of_old_clients_discovery() {
+    let own = "link-1.account.example.com";
+    let Some(mut account) = relay_account(&[("CHORD_RELAY_OWN_HOST", own)]).await else {
+        return;
+    };
+    account.app.tickets = tickets(true);
+    let a = device(1);
+    account.first_machine(a).await;
+    select(&account.app, "own").await;
+    let old = relay(&account, a, "1.2.9").await;
+    assert!(!old.body.to_string().contains(own));
+    let config: RelayConfig = old.ok(200);
+    assert_eq!(config.state, RelayState::UpgradeRequired);
+    assert_eq!(config.host, "relay.account.example.com");
+    assert_eq!(config.min_chord_version, "1.3.0");
+    assert!(config.ticket.is_none());
+    let current: RelayConfig = relay(&account, a, "1.3.0").await.ok(200);
+    assert_eq!(current.host, own);
+    assert!(current.ticket.is_some());
+}
+
+#[tokio::test]
 async fn relay_tickets_at_both_brokers_and_the_api() {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let Some(mut account) =
@@ -239,7 +261,9 @@ async fn relay_tickets_at_both_brokers_and_the_api() {
             .get("ticket")
             .is_none()
     );
-    let request = account.event(a, "GET", "/v1/relay", None);
+    let mut request = account.event(a, "GET", "/v1/relay", None);
+    request["requestContext"]["authorizer"]["jwt"]["claims"]["auth_time"] =
+        json!((NOW - 600).to_string());
     let (log, guard) = Captured::start();
     let response = handle(&account.app, request.clone()).await;
     drop(guard);
@@ -253,7 +277,7 @@ async fn relay_tickets_at_both_brokers_and_the_api() {
     let claims: Value = serde_json::from_slice(&payload).unwrap();
     assert_eq!(
         claims,
-        json!({"aud":"chord-relay","sub":account.id,"did":a,"auth_time":NOW,"iat":NOW,"exp":NOW+900})
+        json!({"aud":"chord-relay","sub":account.id,"did":a,"auth_time":NOW-600,"iat":NOW,"exp":NOW+900})
     );
     let mut misuse = request;
     misuse["headers"]["authorization"] = json!(format!("Bearer {ticket}"));
@@ -281,11 +305,32 @@ async fn relay_tickets_at_both_brokers_and_the_api() {
             .await;
         }
     }
+    // Both devices are registered. Only the CONNECT id differs from the grant.
+    let other = device(2);
+    account.register(other).await;
+    admission(
+        &account.app,
+        &other.to_string(),
+        VERSION,
+        &ticket,
+        Some(false),
+    )
+    .await;
+    select(&account.app, "iot").await;
+    assert_eq!(
+        handle(
+            &account.app,
+            connect(&other.to_string(), "?v=1.4.0", &ticket)
+        )
+        .await["isAuthenticated"],
+        false
+    );
+    select(&account.app, "own").await;
     account.app.keys = Keys::default();
     let admit = json!({"op":"admit","device":a,"version":VERSION,"password":ticket});
     assert_eq!(
         post(&account.app, &admit, 200).await["grant"],
-        json!({"account":account.id,"auth_time":NOW,"expiry":NOW+900})
+        json!({"account":account.id,"auth_time":NOW-600,"expiry":NOW+900})
     );
     select(&account.app, "iot").await;
     for (advance, left) in [
@@ -381,6 +426,9 @@ async fn relay_discovery_retries_an_unusable_ticket_parameter() {
     select(&account.app, "own").await;
     let access = access_token(account.id, a, |_| {});
     let request = account.event(a, "GET", "/v1/relay", None);
+    account.app.tickets = tickets(true);
+    let issued: RelayConfig = relay(&account, a, VERSION).await.ok(200);
+    let password = issued.ticket.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = aws_sdk_ssm::Config::builder()
         .behavior_version_latest()
@@ -416,7 +464,14 @@ async fn relay_discovery_retries_an_unusable_ticket_parameter() {
             "ticket".into(),
             required,
         )));
+        let (log, guard) = Captured::start();
         let response = handle(&account.app, request.clone()).await;
+        drop(guard);
+        assert_eq!(
+            log.text().contains("chord_relay_ticket_fallback"),
+            !required
+        );
+        admission(&account.app, &a.to_string(), VERSION, &password, None).await;
         assert_eq!(response["headers"]["cache-control"], "no-store");
         let body: Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
         assert!(body.get("ticket").is_none());
@@ -454,3 +509,8 @@ async fn relay_discovery_retries_an_unusable_ticket_parameter() {
     )
     .await;
 }
+
+#[path = "../../../relay/tests/support/mod.rs"]
+mod lab;
+
+mod live;

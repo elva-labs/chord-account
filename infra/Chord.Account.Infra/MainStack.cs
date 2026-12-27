@@ -93,6 +93,27 @@ internal sealed class MainStack : Stack
             relay.AllowSwitchReads(api, storage, settings);
         }
         Relay.AllowTickets(api, settings);
+        if (settings.RelayTickets && !settings.RequireRelayTickets)
+        {
+            var filter = new MetricFilter(this, "RelayTicketFallback", new MetricFilterProps
+            {
+                LogGroup = api.Logs,
+                FilterPattern = FilterPattern.AllTerms("chord_relay_ticket_fallback"),
+                MetricNamespace = settings.Staged("chord-account"),
+                MetricName = "RelayTicketFallback",
+                MetricValue = "1",
+            });
+            var alarm = new Alarm(this, "RelayTicketFallbackAlarm", new AlarmProps
+            {
+                AlarmDescription = "The API could not issue a relay ticket. Devices may send access tokens to the relay.",
+                Metric = filter.Metric(new MetricOptions { Statistic = "Sum", Period = Duration.Minutes(1) }),
+                Threshold = 0,
+                ComparisonOperator = ComparisonOperator.GREATER_THAN_THRESHOLD,
+                EvaluationPeriods = 1,
+                TreatMissingData = TreatMissingData.NOT_BREACHING,
+            });
+            alarm.AddAlarmAction(new SnsAction(relay.Alarms));
+        }
         Relay.AllowEndingConnections(api);
         Relay.AllowHints(api);
         notifications.AllowQueueing(api);
@@ -108,12 +129,9 @@ internal sealed class MainStack : Stack
             var host = $"link-1.{settings.Domain}";
             var parameter = $"/chord-account/{settings.Stage}/relay/command";
             var resource = $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}";
-            foreach (var sender in new[] { api, sweeper })
-            {
-                sender.Function.AddEnvironment("CHORD_RELAY_COMMAND_HOST", host);
-                sender.Function.AddEnvironment("CHORD_RELAY_COMMAND_PARAMETER", parameter);
-                sender.Allow(new[] { "ssm:GetParameter" }, new[] { resource });
-            }
+            api.Function.AddEnvironment("CHORD_RELAY_COMMAND_HOST", host);
+            api.Function.AddEnvironment("CHORD_RELAY_COMMAND_PARAMETER", parameter);
+            api.Allow(new[] { "ssm:GetParameter" }, new[] { resource });
             relay.BlockRole.AddToPrincipalPolicy(new PolicyStatement(new PolicyStatementProps
             {
                 Actions = new[] { "ssm:GetParameter" },

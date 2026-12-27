@@ -41,6 +41,9 @@ pub async fn get(ctx: &Context<'_>) -> Result<Response> {
                 error.body.retry_after = Some(crate::relay_secret::RETRY_SECONDS);
                 return Err(error);
             }
+            if ticket.is_none() {
+                tracing::warn!("chord_relay_ticket_fallback");
+            }
             ticket
         }
         _ => None,

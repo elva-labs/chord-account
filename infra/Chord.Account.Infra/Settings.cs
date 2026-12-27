@@ -128,6 +128,11 @@ internal sealed partial record Settings(
             throw new InvalidOperationException("Requiring relay tickets needs relayTickets enabled.");
         }
 
+        if (requireTickets && !minRelayChordVersion.Split('-', '+')[0].Any(c => c is >= '1' and <= '9'))
+        {
+            throw new InvalidOperationException("Requiring relay tickets needs a nonzero minRelayChordVersion.");
+        }
+
         return new Settings(
             stage,
             domain,

@@ -2028,6 +2028,22 @@ async fn the_relay_authorizer_fails_closed() {
     )
     .await;
 
+    // The signing key and the different key named in the header are both published.
+    let mut jwks: Value = serde_json::from_str(include_str!("vectors/relay/jwks.json")).unwrap();
+    let mut second = jwks["keys"][0].clone();
+    second["kid"] = json!("another-key");
+    second["e"] = json!("Aw");
+    jwks["keys"].as_array_mut().unwrap().push(second);
+    let mut two = account.app.clone();
+    two.keys = Keys::fixed(&jwks.to_string());
+    check(
+        &two,
+        &unknown,
+        Some("the token does not verify"),
+        "signed by a different known key",
+    )
+    .await;
+
     let mut broken = account.app.clone();
     broken.keys = Keys::fixed("invalid");
     let reason = "the token's key is unknown";
