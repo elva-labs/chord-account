@@ -1,4 +1,5 @@
 """Lambda entry points. Never include a request or an SDK exception in a log."""
+import base64
 import http.client
 import json
 import os
@@ -13,12 +14,22 @@ ENV = os.environ
 KEY = {"pk": {"S": "RELAY"}, "sk": {"S": "SWITCH"}}
 
 
-
 def client(name, **options):
     import boto3
     from botocore.config import Config
     return boto3.client(name, config=Config(connect_timeout=2, read_timeout=4,
                         retries={"total_max_attempts": 1}), **options)
+
+
+def binary(value):
+    # A damaged DynamoDB attribute can contain binary values. Lambda uses JSON.
+    return {"_bytes": base64.b64encode(value).decode("ascii")}
+
+
+def restore(value):
+    if list(value) == ["_bytes"] and isinstance(value["_bytes"], str):
+        return base64.b64decode(value["_bytes"], validate=True)
+    return value
 
 
 def read(db):
@@ -29,6 +40,10 @@ def read(db):
         return dict(destination="iot", revision=0, sequence=0)
     try:
         state = json.loads(item.get("monitor", {"S": "{}"})["S"])
+        if ("serialNo" in item and int(item["serialNo"]["N"]) <= 0
+                or "repair" in state or not isinstance(state.get("mail", []), list)
+                or not isinstance(state.get("automatic", False), bool)):
+            raise ValueError()
         state.update(destination=item["destination"]["S"], revision=int(item["revision"]["N"]),
                      sequence=int(item.get("serialNo", {"N": "0"})["N"]))
         if state["destination"] not in ("iot", "own") or min(state["revision"], state["sequence"]) < 0:
@@ -37,7 +52,7 @@ def read(db):
         # Only the operator can repair this. Compare the observed fields again in the writer.
         raw = item.get("revision", {}).get("N", "")
         return dict(destination="invalid", revision=int(raw) if raw.isdecimal() else 0,
-                    sequence=0, repair=item)
+                    sequence=0, repair=json.dumps(item, default=binary))
     return state
 
 
@@ -50,7 +65,9 @@ def writer(event, context):
     destination = state.pop("destination")
     revision = state.pop("revision")
     repair = state.pop("repair", None)
-    if destination not in ("iot", "own") or revision < old or repair and destination != "iot":
+    if (destination not in ("iot", "own") or revision < old
+            or repair and (destination != "iot" or revision == old)
+            or old and not repair and revision > old + 1):
         raise ValueError()
     names = {"#rev": "revision", "#state": "monitor"}
     condition = "#rev = :old AND serialNo = :seq"
@@ -70,6 +87,7 @@ def writer(event, context):
     elif not sequence and not old:
         condition = "#rev = :old AND attribute_not_exists(serialNo)"
     if repair:
+        repair = json.loads(repair, object_hook=restore)
         clauses = ["attribute_exists(pk)"]
         for field in ("destination", "revision", "monitor", "serialNo"):
             name = "#was" + field
@@ -136,7 +154,8 @@ def monitor(event, context):
     try:
         samples = {}
         result = run(event, samples)
-        if samples.get("MailPending") or samples.get("TelemetryFailed"):
+        # A committed operator move succeeded even when the next minute must retry mail.
+        if not event.get("destination") and (samples.get("MailPending") or samples.get("TelemetryFailed")):
             raise RuntimeError()
         return result
     except Exception:

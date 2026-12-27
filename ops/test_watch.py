@@ -133,6 +133,18 @@ class Probe(unittest.TestCase):
         self.assertEqual(events, [1])
 
 
+class SwitchReader(unittest.TestCase):
+    @patch.dict(handlers.ENV, TABLE="table")
+    def test_bad_field_is_compared_without_logging_or_losing_its_type(self):
+        db = Mock()
+        item = {"destination": {"B": b"invalid"}, "revision": {"N": "8"}}
+        db.get_item.return_value = {"Item": item}
+        state = handlers.read(db)
+        self.assertEqual(state["destination"], "invalid")
+        self.assertEqual(state["revision"], 8)
+        self.assertEqual(json.loads(state["repair"], object_hook=handlers.restore), item)
+
+
 class Monitor(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
@@ -199,6 +211,16 @@ class Monitor(unittest.TestCase):
         handlers.health.return_value = ""
         self.assertFalse(handlers.run(dict(destination="own", revision=3), {}))
 
+    def test_manual_iot_succeeds_while_subscription_is_pending(self):
+        sns = self.api["sns"]
+        sns.get_topic_attributes.return_value["Attributes"]["SubscriptionsConfirmed"] = "0"
+        executor = self.api["lambda"]
+        executor.invoke.return_value = {"Payload": io.BytesIO(b"true")}
+        self.assertTrue(handlers.monitor(dict(destination="iot", revision=3), None))
+        saved = json.loads(executor.invoke.call_args.kwargs["Payload"])["state"]
+        self.assertEqual(saved["mail"][0][0], "iot")
+        sns.publish.assert_not_called()
+
     def test_missing_after_service_and_repair(self):
         self.clock.state.update(destination="iot", revision=0)
         handlers.health.return_value = ""
@@ -207,7 +229,7 @@ class Monitor(unittest.TestCase):
         with patch.object(handlers, "served", return_value=True):
             handlers.run({}, {})
         self.assertIn("switch missing", self.api["sns"].publish.call_args.kwargs["Message"])
-        self.clock.state.update(destination="invalid", revision=8, repair={"revision":{"N":"8"}})
+        self.clock.state.update(destination="invalid", revision=8, repair=json.dumps({"revision":{"N":"8"}}))
         handlers.run(dict(destination="iot", revision=8), {})
         write = json.loads(executor.invoke.call_args_list[-2].kwargs["Payload"])
         self.assertGreater(write["state"]["revision"], 8)
