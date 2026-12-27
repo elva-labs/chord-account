@@ -12,7 +12,7 @@ internal sealed class OwnRelay : Construct
     public string Instance { get; }
     public string InstanceArn { get; }
 
-    public OwnRelay(Construct scope, Settings settings, IHostedZone zone, Amazon.CDK.AWS.Lambda.Function check) : base(scope, "Own")
+    public OwnRelay(Construct scope, Settings settings, IHostedZone zone, Amazon.CDK.AWS.Lambda.Function check, Amazon.CDK.AWS.SNS.Topic topic) : base(scope, "Own")
     {
         if (settings.Stage != "dev")
         {
@@ -66,7 +66,9 @@ internal sealed class OwnRelay : Construct
         var region = $"arn:{Aws.PARTITION}";
         var account = $"{Aws.REGION}:{Aws.ACCOUNT_ID}";
         var parameter = $"{region}:ssm:{account}:parameter/chord-account/{settings.Stage}/relay";
-        Grant("ssm:GetParameter ssm:PutParameter", $"{parameter}/check", $"{parameter}/command");
+        Grant("ssm:GetParameter ssm:PutParameter", $"{parameter}/check", $"{parameter}/command", $"{parameter}/ticket");
+        Grant("sns:GetTopicAttributes", topic.TopicArn);
+        _ = new CfnOutput(Stack.Of(this), "RelayAlarmTopic", new CfnOutputProps { Value = topic.TopicArn });
         Grant("ssm:PutParameter", $"{parameter}/ssh-until");
         Grant("lambda:GetFunctionUrlConfig", check.FunctionArn);
         _ = new CfnOutput(Stack.Of(this), "RelayCheckName", new CfnOutputProps { Value = check.FunctionName });

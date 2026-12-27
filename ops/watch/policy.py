@@ -31,7 +31,7 @@ def decide(original, now, failure, clean, manual=None):
             if state.get("outage") == day:
                 state["hold"] = day
             state["outage"] = day
-        if not own and "since" in state:
+        if not own and state.get("automatic"):
             if not clean:
                 state.pop("start", None)
             else:
@@ -43,7 +43,7 @@ def decide(original, now, failure, clean, manual=None):
                     state["returned"] = day
     if target:
         state.update(destination=target, revision=state["revision"] + 1,
-                     since=now, reminded=now, drain=target == "own")
+                     automatic=target == "iot" and not manual, since=now, reminded=now, drain=target == "own")
         state.pop("start", None)
         reason = "operator" if manual else failure or "30 healthy minutes"
         state.setdefault("mail", []).append([target, now, reason])
@@ -56,6 +56,8 @@ def decide(original, now, failure, clean, manual=None):
 def message(stage, event, cost):
     target, now, reason = event
     prefix = f"{stage} {stamp(now)}"
+    if target == "warning":
+        return f"{prefix} relay warning: {reason}."
     if target == "own":
         return f"{prefix} returned to Chord's relay ({reason})."
     if target == "daily":
@@ -83,3 +85,29 @@ def drain(revision, current, pages, delete, sleep):
                     return
                 delete(device)
                 sleep(0.021)
+
+def warnings(state, now, samples, failed_over):
+    active = set(state.get("warnings", []))
+    readings = {
+        "instance or public health check down": samples["InstanceDown"],
+        "memory limit reached": samples.get("MemoryLimit", 0),
+    }
+    if "CertificateDays" in samples:
+        readings["certificate expires in under 30 days"] = samples["CertificateDays"] < 30
+    if "TransferPercent" in samples:
+        for threshold in (50, 80):
+            readings[f"monthly transfer reached {threshold}% of 2 TB"] = samples["TransferPercent"] >= threshold
+    new = []
+    for condition, triggered in readings.items():
+        if not triggered:
+            active.discard(condition)
+        elif condition not in active:
+            active.add(condition)
+            new.append(condition)
+    if active or "warnings" in state:
+        state["warnings"] = sorted(active)
+    if new:
+        if failed_over:
+            state["mail"][-1][2] += ", " + ", ".join(new)
+        else:
+            state.setdefault("mail", []).append(["warning", now, ", ".join(new)])

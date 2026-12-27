@@ -15,7 +15,6 @@ internal sealed class RelayMonitor : Construct
     internal RelayMonitor(Construct scope, Settings settings, Storage storage, OwnRelay server,
         string endpoint, Topic topic, Function check) : base(scope, "Watch")
     {
-        const string metrics = "Chord/Relay";
         var table = storage.AccountTable;
         Function Worker(string name, string handler, int seconds)
         {
@@ -28,7 +27,7 @@ internal sealed class RelayMonitor : Construct
                 AssumedBy = new ServicePrincipal("lambda.amazonaws.com"),
             });
             logs.GrantWrite(role);
-            return new Function(this, name, new FunctionProps
+            var worker = new Function(this, name, new FunctionProps
             {
                 Role = role, LogGroup = logs, Code = Code.FromAsset("../ops/watch"),
                 Runtime = new Runtime("python3.15", RuntimeFamily.PYTHON),
@@ -37,6 +36,9 @@ internal sealed class RelayMonitor : Construct
                 Environment = new Dictionary<string, string> { ["TABLE"] = table.TableName },
                 FunctionName = settings.Staged($"chord-relay-{handler}"),
             });
+            Tags.Of(worker).Add(Notifications.CostTagKey, "relay-check");
+            Tags.Of(logs).Add(Notifications.CostTagKey, "relay-check");
+            return worker;
         }
         var guard = Worker("Guard", "guard", 20);
         var writer = Worker("Writer", "writer", 8);
@@ -72,11 +74,13 @@ internal sealed class RelayMonitor : Construct
         probe.AddEnvironment("DRAIN", drain.FunctionName);
         Allow(probe, "lambda:InvokeFunction", writer.FunctionArn);
         Allow(probe, "lambda:InvokeFunction", drain.FunctionArn);
-        Allow(probe, "sns:Publish", topic.TopicArn);
-        Allow(probe, "cloudwatch:PutMetricData", "*", new()
-        {
-            ["StringEquals"] = new Dictionary<string, string> { ["cloudwatch:namespace"] = metrics },
-        });
+        Allow(probe, "sns:Publish sns:GetTopicAttributes", topic.TopicArn);
+        var served = $"/chord-account/{settings.Stage}/relay/served";
+        var marker = $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{served}";
+        writer.AddEnvironment("SERVED", served);
+        probe.AddEnvironment("SERVED", served);
+        Allow(writer, "ssm:PutParameter", marker);
+        Allow(probe, "ssm:GetParameter", marker);
         Allow(probe, "cloudwatch:GetMetricStatistics lightsail:GetInstanceState lightsail:GetInstanceMetricData", "*");
         var runner = new Role(this, "Operator", new RoleProps
         {
@@ -92,40 +96,26 @@ internal sealed class RelayMonitor : Construct
             $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter/chord-account/{settings.Stage}/relay/ssh-until");
         Allow(guard, "lightsail:PutInstancePublicPorts", server.InstanceArn);
         Allow(guard, "lightsail:GetInstancePortStates", "*");
-        var cleanup = new Rule(this, "Cleanup", new RuleProps { Schedule = Schedule.Rate(Duration.Minutes(1)) });
-        cleanup.AddTarget(new Amazon.CDK.AWS.Events.Targets.LambdaFunction(guard));
         var rule = new Rule(this, "Minute", new RuleProps { Schedule = Schedule.Rate(Duration.Minutes(1)) });
+        rule.AddTarget(new Amazon.CDK.AWS.Events.Targets.LambdaFunction(guard));
         rule.AddTarget(new Amazon.CDK.AWS.Events.Targets.LambdaFunction(probe));
         probe.ConfigureAsyncInvoke(new EventInvokeConfigOptions { RetryAttempts = 0, MaxEventAge = Duration.Minutes(1) });
 
-        void Watch(string name, double threshold = 1, bool low = false, int periods = 1, IMetric? metric = null)
+        void Watch(string name, IMetric metric, bool heartbeat = false)
         {
-            var transfer = name.StartsWith("Transfer", StringComparison.Ordinal);
             var alarm = new Alarm(this, name, new AlarmProps
             {
                 AlarmDescription = $"Chord {settings.Stage} relay {name}",
-                Metric = metric ?? new Metric(new MetricProps
-                {
-                    Namespace = metrics, MetricName = transfer ? "TransferPercent" : name,
-                    DimensionsMap = new Dictionary<string, string> { ["Stage"] = settings.Stage },
-                    Statistic = low ? "Minimum" : "Maximum", Period = Duration.Minutes(transfer ? 5 : 1),
-                }),
-                Threshold = threshold, EvaluationPeriods = periods,
-                ComparisonOperator = low ? ComparisonOperator.LESS_THAN_THRESHOLD : ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-                TreatMissingData = name == "Heartbeat" ? TreatMissingData.BREACHING : TreatMissingData.NOT_BREACHING,
+                Metric = metric, Threshold = 1, EvaluationPeriods = heartbeat ? 2 : 1,
+                ComparisonOperator = heartbeat ? ComparisonOperator.LESS_THAN_THRESHOLD : ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                TreatMissingData = heartbeat ? TreatMissingData.BREACHING : TreatMissingData.NOT_BREACHING,
             });
             alarm.AddAlarmAction(new SnsAction(topic));
         }
-        Watch("Heartbeat", low: true, periods: 2);
-        Watch("WriteFailed");
-        Watch("InstanceDown");
-        Watch("OnIoT");
-        Watch("MailPending");
-        Watch("Transfer50", 50);
-        Watch("Transfer80", 80);
-        Watch("CertificateDays", 30, low: true);
-        Watch("MemoryLimit");
         var minute = new MetricOptions { Period = Duration.Minutes(1), Statistic = "Sum" };
+        Watch("Heartbeat", probe.MetricInvocations(minute), heartbeat: true);
+        Watch("GuardHeartbeat", guard.MetricInvocations(minute), heartbeat: true);
+        Watch("WriterErrors", writer.MetricErrors(minute));
         Watch("GuardErrors", metric: guard.MetricErrors(minute));
         Watch("CheckErrors", metric: check.MetricErrors(minute));
         Watch("CheckUnavailable", metric: check.Metric("Url5xxCount", minute));

@@ -387,7 +387,7 @@ internal static partial class Checks
                     && (combined
                         ? data["CostFilters"] is null && data["Metrics"]?.ToJsonString() == """["UnblendedCost"]"""
                             && JsonNode.DeepEquals(data["FilterExpression"], JsonNode.Parse(
-                                """{"Or":[{"Dimensions":{"Key":"SERVICE","Values":["AWS IoT"]}},{"Tags":{"Key":"chord-cost","Values":["relay-check"]}}]}"""))
+                                """{"Or":[{"Dimensions":{"Key":"SERVICE","Values":["AWS IoT","Amazon Lightsail"]}},{"Tags":{"Key":"chord-cost","Values":["relay-check"]}}]}"""))
                         : data["CostFilters"]!.ToJsonString() == filters && data["FilterExpression"] is null)
                     && notifications.SequenceEqual(new[] { $"ACTUAL 80 {topic}", $"FORECASTED 100 {topic}" }),
                 $"the budget of ${amount} a month for {what} notifies at 80% spent and at all of it forecast");
@@ -618,11 +618,12 @@ internal static partial class Checks
             "only the relay check has a function URL");
         if (settings.OwnRelay)
         {
-            foreach (var resource in new[] { "RelayCheckFunction", "RelayCheckLogs" })
+            foreach (var resource in new[] { "RelayCheckFunction", "RelayCheckLogs", "WatchProbe", "WatchProbeLogs",
+                "WatchGuard", "WatchGuardLogs", "WatchWriter", "WatchWriterLogs", "WatchDrain", "WatchDrainLogs" })
             {
                 Require(main.Named(resource)["Properties"]!["Tags"]!.AsArray()
                     .Any(tag => Text(tag!["Key"]) == "chord-cost" && Text(tag["Value"]) == "relay-check"),
-                    "the relay check and its log group count towards the relay budget");
+                    "the check, monitor functions and logs count towards the relay budget");
             }
             var parameter = $"/chord-account/{settings.Stage}/relay/check";
             var grants = Grants(
@@ -871,10 +872,12 @@ internal static partial class Checks
 
         var rules = main.OfType("AWS::Events::Rule").Select(rule => rule.Resource["Properties"]!).ToList();
         JsonNode Target(JsonNode rule) => rule["Targets"]!.AsArray().Single()!;
-        Require(rules.Count == (settings.OwnRelay ? 5 : 3), "only the relay adds the monitor and firewall schedules");
+        Require(rules.Count == (settings.OwnRelay ? 4 : 3), "only the relay adds the monitor and firewall schedules");
         if (settings.OwnRelay)
         {
-            var watch = rules.Single(rule => Render(Target(rule)["Arn"]) == "WatchProbe");
+            var watch = rules.Single(rule => rule["Targets"]!.AsArray().Select(t => Render(t!["Arn"])).Order()
+                .SequenceEqual(new[] { "WatchGuard", "WatchProbe" }));
+            rules.Remove(watch);
             Require(Text(watch["ScheduleExpression"]) == "rate(1 minute)", "the probe runs every minute");
         }
         var sweep = rules.Single(rule => Render(Target(rule)["Arn"]) == "SweeperFunction");
@@ -1167,9 +1170,8 @@ internal static partial class Checks
                 "0 GreaterThanThreshold NotificationAlarms",
             }).Concat(settings.OwnRelay ? new[]
             {
-                "1 LessThanThreshold RelayAlarms", "30 LessThanThreshold RelayAlarms",
-                "50 GreaterThanOrEqualToThreshold RelayAlarms", "80 GreaterThanOrEqualToThreshold RelayAlarms",
-            }.Concat(Enumerable.Repeat("1 GreaterThanOrEqualToThreshold RelayAlarms", 10)) : Array.Empty<string>()).Order()),
+                "1 LessThanThreshold RelayAlarms", "1 LessThanThreshold RelayAlarms",
+            }.Concat(Enumerable.Repeat("1 GreaterThanOrEqualToThreshold RelayAlarms", 6)) : Array.Empty<string>()).Order()),
             "three alarms at half of each quota, one on codes the issuer does not know, three on the inbox worker, "
                 + "and where there is a sender one on its failures, one on provider refusals and one on the dead-letter "
                 + "queue, notify the operators");
@@ -1220,16 +1222,20 @@ internal static partial class Checks
                 $"cloudformation:DescribeStacks arn:AWS::Partition:cloudformation:AWS::Region:AWS::AccountId:stack/{settings.MainStackName}/*",
                 $"ssm:GetParameter {parameter}/check", $"ssm:GetParameter {parameter}/command",
                 $"ssm:PutParameter {parameter}/check", $"ssm:PutParameter {parameter}/command",
-                $"ssm:PutParameter {parameter}/ssh-until",
+                $"ssm:PutParameter {parameter}/ssh-until", "sns:GetTopicAttributes RelayAlarms",
+                $"ssm:GetParameter {parameter}/ticket", $"ssm:PutParameter {parameter}/ticket",
             });
             GitHubRole("WatchOperator", settings.Staged("chord-account-relay-switch"),
                 new[] { "lambda:InvokeFunction WatchProbe" });
             var writes = RoleGrants("WatchWriterRole").Where(g => !g.StartsWith("logs:", StringComparison.Ordinal));
             var attributes = AccountAttributes("'pk','sk','destination','revision','monitor','serialNo'")
                 .Replace("ACCOUNT#*", "RELAY", StringComparison.Ordinal);
-            Require(writes.SequenceEqual(new[] { $"dynamodb:UpdateItem StorageAccountTableV2 {attributes}" }),
+            Require(writes.SequenceEqual(new[] { $"dynamodb:UpdateItem StorageAccountTableV2 {attributes}", $"ssm:PutParameter {parameter}/served" }),
                 "the writer updates only the switch partition and its attributes");
             var probeGrants = RoleGrants("WatchProbeRole");
+            Require(probeGrants.Contains("sns:GetTopicAttributes RelayAlarms")
+                && !probeGrants.Any(g => g.StartsWith("cloudwatch:PutMetricData", StringComparison.Ordinal)),
+                "the monitor checks the subscription and writes no custom metrics");
             Require(probeGrants.Where(g => g.StartsWith("dynamodb:", StringComparison.Ordinal))
                 .SequenceEqual(new[] { $"dynamodb:GetItem StorageAccountTableV2 {attributes}" })
                 && probeGrants.Where(g => g.StartsWith("lambda:", StringComparison.Ordinal))

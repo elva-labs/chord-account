@@ -328,13 +328,29 @@ Use [Stockholm Lambda](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/A
 
 For each user allow 396 × 60 = 23,760 device rechecks and 396 × 5 = 1,980 admissions a month. Assume four strong read units per device as above and one for the switch per request. With batches of 100, that is 238 recheck requests per user on a busy server. At 256 MiB allow 200 ms per batch and 20 ms per admission. Reads cost $0.0141 per user and Lambda about $0.0007. Budget $0.015 per user. Partial batches cost more per device. Measure their duration and fill during the dev test.
 
-Allow $1 per stage for monitoring and light use. A one-second 512 MiB probe each minute costs about $0.30 over 30 days. One short check each minute at 256 MiB and 20 ms costs about $0.012 plus reads. The existing three IoT alarms cost $0.30. The balance is an estimate for DNS, metrics, parameters and logs. Verify against billing. [ACM pricing](https://aws.amazon.com/certificate-manager/pricing/) lists exportable public certificates and the first 10,000 export calls monthly at no charge. Exclude the shared hosted zone, existing account traffic, build runners, temporary replacement hosts, attacks and actual fallback hours. Before production add the extra GET requests for tickets at the account rates above, about 1,980 per user per month at five renewals an hour less any GETs already counted.
+Estimated fixed monthly cost for 30 days, before free allowances. Verify durations and log volume against the dev bill.
+
+| Item | Basis | USD |
+|---|---|---:|
+| Lightsail including IPv4 and 2 TB | $0.0094 per hour, capped at $7 | 7.00 |
+| Lambda alarms | 2 missed runs and 6 error alarms at $0.10 | 0.80 |
+| Custom metrics and metric writes | None | 0.00 |
+| Monitor | 43,200 runs at 1.5 s and 256 MiB | 0.23 |
+| Check secret key requests | 43,200 at $0.03 per 10,000 | 0.13 |
+| SSH guard | 43,200 runs at 0.6 s and 256 MiB | 0.10 |
+| Logs | About 45 MB | 0.03 |
+| Check function when idle | 43,200 runs at 20 ms | 0.01 |
+| DynamoDB reads and periodic state writes | Rounded estimate | 0.02 |
+| Certificate, exports, parameters and schedule | | 0.00 |
+| **Total idle** | **$7 host and $1.32 monitoring and light use** | **8.32** |
+
+The guard shares the minute schedule and keeps separate firewall permissions. The monitor sends warnings through SNS. The three existing IoT alarms are already counted above. [ACM pricing](https://aws.amazon.com/certificate-manager/pricing/) lists exportable public certificates and the first 10,000 export calls monthly at no charge. Exclude the shared hosted zone, existing account traffic, build runners, temporary replacement hosts, attacks and actual fallback hours. Before production add the extra GET requests for tickets at the account rates above, about 1,980 per user per month at five renewals an hour less any GETs already counted.
 
 | Users | Transfer | Host | Control and checks | Estimated monthly total |
 |---:|---:|---:|---:|---:|
-| 1 | 1.2 GB | $7 | $1.02 | $8.02 |
-| 100 | 120 GB | $7 | $2.50 | $9.50 |
-| 1,000 | 1,200 GB | $7 | $16.00 | $23.00 |
+| 1 | 1.2 GB | $7 | $1.34 | $8.34 |
+| 100 | 120 GB | $7 | $2.82 | $9.82 |
+| 1,000 | 1,200 GB | $7 | $16.32 | $23.32 |
 
 These are single-node prices conditional on passing load tests. Add $7 for another full-month instance plus its monitoring. Keeping dev running alongside production incurs its own fixed cost. At 2.28 TB on one host, up to 280 GB of chargeable excess would cost $25.20. Scale before reaching it.
 

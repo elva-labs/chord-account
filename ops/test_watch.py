@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).parent / "watch"))
 import handlers
-from policy import decide, drain, message, notify, observe
+from policy import decide, drain, message, notify, observe, warnings
 
 
 class Clock:
@@ -38,6 +38,29 @@ class Clock:
 
 
 class Probe(unittest.TestCase):
+    def test_manual_hold_even_before_first_move(self):
+        for destination, revision in (("own", 3), ("iot", 0)):
+            c = Clock()
+            c.state.update(destination=destination, revision=revision)
+            c.state = decide(c.state, c.now, "", False, "iot")
+            c.minutes(1500)
+            self.assertEqual(c.state["destination"], "iot")
+            self.assertEqual(decide(c.state, c.now, "", True, "own")["destination"], "own")
+
+    def test_one_mail_and_warning_reset(self):
+        c = Clock()
+        c.outage()
+        samples = dict(InstanceDown=1, MemoryLimit=1, TransferPercent=52, CertificateDays=29)
+        warnings(c.state, c.now, samples, True)
+        warnings(c.state, c.now, samples, False)
+        warnings(c.state, c.now, dict(InstanceDown=1, MemoryLimit=1), False)
+        self.assertEqual(len(c.state["mail"]), 1)
+        warnings(c.state, c.now, dict(InstanceDown=0), False)
+        warnings(c.state, c.now, dict(samples, TransferPercent=80), False)
+        self.assertEqual(len(c.state["mail"]), 2)
+        self.assertIn("80%", c.state["mail"][1][2])
+        self.assertNotIn("50%", c.state["mail"][1][2])
+
     def test_move(self):
         c = Clock()
         c.tick("DNS", "")
@@ -114,6 +137,7 @@ class Monitor(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
         self.api = {"dynamodb": Mock(), "lambda": Mock(), "sns": Mock()}
+        self.api["sns"].get_topic_attributes.return_value = {"Attributes": {"SubscriptionsConfirmed": "1"}}
         for substitute in [
             patch.dict(handlers.ENV, STAGE="dev", HOST="example.invalid", WRITER="write",
                        TOPIC="alarms", DRAIN="drain", TABLE="table"),
@@ -163,6 +187,33 @@ class Monitor(unittest.TestCase):
         self.assertEqual(sns.publish.call_count, 2)
         self.assertEqual(sns.publish.call_args_list[0], sns.publish.call_args_list[1])
         self.assertEqual(saved[-1]["mail"], [])
+
+    def test_unconfirmed_mail_stays_queued_and_prevents_return(self):
+        sns = self.api["sns"]
+        sns.get_topic_attributes.return_value["Attributes"]["SubscriptionsConfirmed"] = "0"
+        self.api["lambda"].invoke.return_value = {"Payload": io.BytesIO(b"true")}
+        samples = {}
+        handlers.run({}, samples)
+        self.assertEqual(samples["MailPending"], 1)
+        sns.publish.assert_not_called()
+        handlers.health.return_value = ""
+        self.assertFalse(handlers.run(dict(destination="own", revision=3), {}))
+
+    def test_missing_after_service_and_repair(self):
+        self.clock.state.update(destination="iot", revision=0)
+        handlers.health.return_value = ""
+        executor = self.api["lambda"]
+        executor.invoke.side_effect = lambda **kw: {"Payload": io.BytesIO(b"true")}
+        with patch.object(handlers, "served", return_value=True):
+            handlers.run({}, {})
+        self.assertIn("switch missing", self.api["sns"].publish.call_args.kwargs["Message"])
+        self.clock.state.update(destination="invalid", revision=8, repair={"revision":{"N":"8"}})
+        handlers.run(dict(destination="iot", revision=8), {})
+        write = json.loads(executor.invoke.call_args_list[-2].kwargs["Payload"])
+        self.assertGreater(write["state"]["revision"], 8)
+        handlers.writer(write, None)
+        update = self.api["dynamodb"].update_item.call_args.kwargs
+        self.assertIn("#wasrevision = :wasrevision", update["ConditionExpression"])
 
     def test_failed_write_metric(self):
         self.api["lambda"].invoke.side_effect = RuntimeError()

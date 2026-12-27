@@ -7,11 +7,11 @@ import ssl
 import time
 from datetime import datetime, timezone
 
-from policy import decide, drain, message, notify, observe
+from policy import decide, drain, message, notify, observe, warnings
 
 ENV = os.environ
 KEY = {"pk": {"S": "RELAY"}, "sk": {"S": "SWITCH"}}
-NAMESPACE = "Chord/Relay"
+
 
 
 def client(name, **options):
@@ -23,15 +23,21 @@ def client(name, **options):
 
 def read(db):
     item = db.get_item(TableName=ENV["TABLE"], Key=KEY, ConsistentRead=True,
-                       ProjectionExpression="#to, #rev, #state, serialNo",
+                       ProjectionExpression="pk, #to, #rev, #state, serialNo",
                        ExpressionAttributeNames={"#to":"destination", "#rev":"revision", "#state":"monitor"}).get("Item")
     if not item:
         return dict(destination="iot", revision=0, sequence=0)
-    state = json.loads(item.get("monitor", {"S": "{}"})["S"])
-    state.update(destination=item["destination"]["S"], revision=int(item["revision"]["N"]),
-                 sequence=int(item.get("serialNo", {"N": "0"})["N"]))
-    if state["destination"] not in ("iot", "own"):
-        raise ValueError()
+    try:
+        state = json.loads(item.get("monitor", {"S": "{}"})["S"])
+        state.update(destination=item["destination"]["S"], revision=int(item["revision"]["N"]),
+                     sequence=int(item.get("serialNo", {"N": "0"})["N"]))
+        if state["destination"] not in ("iot", "own") or min(state["revision"], state["sequence"]) < 0:
+            raise ValueError()
+    except (ValueError, KeyError, TypeError, AttributeError):
+        # Only the operator can repair this. Compare the observed fields again in the writer.
+        raw = item.get("revision", {}).get("N", "")
+        return dict(destination="invalid", revision=int(raw) if raw.isdecimal() else 0,
+                    sequence=0, repair=item)
     return state
 
 
@@ -43,7 +49,8 @@ def writer(event, context):
     sequence = state.pop("sequence")
     destination = state.pop("destination")
     revision = state.pop("revision")
-    if destination not in ("iot", "own") or revision not in (old, old + 1):
+    repair = state.pop("repair", None)
+    if destination not in ("iot", "own") or revision < old or repair and destination != "iot":
         raise ValueError()
     names = {"#rev": "revision", "#state": "monitor"}
     condition = "#rev = :old AND serialNo = :seq"
@@ -62,6 +69,22 @@ def writer(event, context):
         values.update({":to": {"S": destination}, ":new": {"N": str(revision)}})
     elif not sequence and not old:
         condition = "#rev = :old AND attribute_not_exists(serialNo)"
+    if repair:
+        clauses = ["attribute_exists(pk)"]
+        for field in ("destination", "revision", "monitor", "serialNo"):
+            name = "#was" + field
+            names[name] = field
+            if field in repair:
+                token = ":was" + field
+                values[token] = repair[field]
+                clauses.append(f"{name} = {token}")
+            else:
+                clauses.append(f"attribute_not_exists({name})")
+        condition = " AND ".join(clauses)
+        del values[":old"]
+    if destination == "own" and revision != old:
+        # Keep evidence outside the switch even if someone removes the item.
+        client("ssm").put_parameter(Name=ENV["SERVED"], Type="String", Value="1", Overwrite=True)
     try:
         db.update_item(TableName=ENV["TABLE"], Key=KEY, UpdateExpression=update,
                        ConditionExpression=condition, ExpressionAttributeNames=names, ExpressionAttributeValues=values)
@@ -110,16 +133,28 @@ def cost(start, end):
 
 
 def monitor(event, context):
-    metrics = dict(WriteFailed=0, MemoryLimit=0, MailPending=0)
     try:
-        return run(event, metrics)
+        samples = {}
+        result = run(event, samples)
+        if samples.get("MailPending") or samples.get("TelemetryFailed"):
+            raise RuntimeError()
+        return result
     except Exception:
-        metrics["Fault"] = 1
         raise RuntimeError("relay monitor failed") from None
-    finally:
-        client("cloudwatch").put_metric_data(Namespace=NAMESPACE, MetricData=[
-            dict(MetricName=k, Dimensions=[dict(Name="Stage", Value=ENV["STAGE"])], Value=v)
-            for k, v in metrics.items()])
+
+
+def served():
+    api = client("ssm")
+    try:
+        api.get_parameter(Name=ENV["SERVED"])
+        return True
+    except api.exceptions.ParameterNotFound:
+        return False
+
+
+def confirmed():
+    attributes = client("sns").get_topic_attributes(TopicArn=ENV["TOPIC"])["Attributes"]
+    return int(attributes["SubscriptionsConfirmed"]) > 0
 
 
 def run(event, metrics):
@@ -131,12 +166,34 @@ def run(event, metrics):
         return {key: original[key] for key in ("destination", "revision")}
     if manual and (manual not in ("iot", "own") or event["revision"] != original["revision"]):
         return False
+    if "repair" in original and manual != "iot":
+        raise RuntimeError()
     failure, clean = ("", False) if manual == "iot" else observe(
         lambda: health(ENV["HOST"], metrics), time.sleep)
     if manual == "own" and failure:
         return False
     now = int(time.time())
     state = decide(original, now, failure, clean, manual)
+
+    if state["destination"] == "own" and (manual or original["destination"] != "own") and not confirmed():
+        if manual:
+            return False
+        state = decide(original, now, failure, False)
+    absent = not original["revision"] and not original["sequence"] and "repair" not in original
+    if not manual:
+        metrics["InstanceDown"] = int(bool(failure))
+        # A slow Lightsail control plane must not delay the move or its mail.
+        if not (failure and original["destination"] == "own"):
+            try:
+                telemetry(metrics, state)
+            except Exception:
+                metrics["TelemetryFailed"] = 1
+        warnings(state, now, metrics, original["destination"] == "own" and bool(failure))
+        if absent and served():
+            state.setdefault("mail", []).append(["iot", now, "switch missing"])
+            state.update(since=now, reminded=now)
+    if (absent and state != original) or "repair" in original:
+        state["revision"] = max(original["revision"] + 1, time.time_ns() // 1000)
 
     def save(revision):
         try:
@@ -146,6 +203,7 @@ def run(event, metrics):
                 raise RuntimeError()
             if not json.load(response["Payload"]):
                 return False
+            state.pop("repair", None)
             state["sequence"] += 1
             return True
         except Exception:
@@ -154,11 +212,11 @@ def run(event, metrics):
 
     if state != original and not save(original["revision"]):
         return False
-    metrics["OnIoT"] = int(state["destination"] == "iot" and "since" in state)
-    metrics["InstanceDown"] = int(bool(failure))
 
     def publish(event):
         try:
+            if not confirmed():
+                raise RuntimeError()
             client("sns").publish(TopicArn=ENV["TOPIC"], Subject=f"Chord relay {ENV['STAGE']}",
                                   Message=message(ENV["STAGE"], event, cost))
             return True
@@ -176,10 +234,6 @@ def run(event, metrics):
         changed = True
     if changed:
         save(state["revision"])
-    if not manual:
-        metrics["Heartbeat"] = 1
-        if telemetry(metrics, state) and "since" in state:
-            save(state["revision"])
     return True
 
 

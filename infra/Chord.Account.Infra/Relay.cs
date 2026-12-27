@@ -166,7 +166,7 @@ internal sealed class Relay : Construct
 
         if (checkFunction is not null)
         {
-            var server = new OwnRelay(Stack.Of(this), settings, zone, checkFunction);
+            var server = new OwnRelay(Stack.Of(this), settings, zone, checkFunction, Alarms);
             _ = new RelayMonitor(Stack.Of(this), settings, storage, server, DataEndpoint, Alarms, checkFunction);
         }
 
@@ -428,7 +428,7 @@ internal sealed class Relay : Construct
                         {
                             Dimensions = new CfnBudget.ExpressionDimensionValuesProperty
                             {
-                                Key = "SERVICE", Values = new[] { "AWS IoT" },
+                                Key = "SERVICE", Values = new[] { "AWS IoT", "Amazon Lightsail" },
                             },
                         },
                         new CfnBudget.ExpressionProperty
