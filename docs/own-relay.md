@@ -30,11 +30,11 @@ Setup allows 30 s. Retry delays double from one to 60 s with up to half subtract
 
 ### Moving the stage
 
-Every minute a Lambda probe checks `/health` on the client listener on 443 through public DNS with certificate verification. Require a local frame delivered through a temporary subscription in the live router and a successful check function round trip within 90 s. Apply the same socket, handshake and memory limits as for clients. Send an empty recheck when idle. Retry a failed or incomplete recheck once after four seconds. A valid answer assigning IoT still proves reachability. Alert when the certificate has fewer than 30 days left. Return only status, 507 for the memory limit, 504 for a stale check and 503 for failed routing. After three failed attempts ten seconds apart, conditionally change own to iot using the observed revision. The probe can only select IoT. Preserve the enrolment list and increment the revision on every switch write. Alarm on missed runs and failed writes.
+Every minute a Lambda probe checks `/health` on the client listener on 443 through public DNS with certificate verification. Require a local frame delivered through a temporary subscription in the live router and a successful check function round trip within 90 s. Apply the same socket, handshake and memory limits as for clients. Send an empty recheck when idle. Retry a failed or incomplete recheck once after four seconds. A valid answer assigning IoT still proves reachability. Alert when the certificate has fewer than 30 days left. Return only status, 507 for the memory limit, 504 for a stale check and 503 for failed routing. After three failed attempts ten seconds apart, conditionally change own to iot using the observed revision. After a move to IoT, return automatically after 30 consecutive healthy minutes, at most once per UTC day. An unsuccessful first attempt or a missed minute resets the streak. A second outage that day stays on IoT until the next day or a manual return. An absent switch keeps the stage on IoT until an operator chooses a destination. Preserve the enrolment list and increment the revision on every destination write. A separate sequence protects the monitor's updates from concurrent runs. The probe calls a writer that fixes both keys because DynamoDB permissions can restrict only the partition. Alarm on missed runs and failed writes.
 
 A move by the probe sends an email to the address in `ALARM_EMAIL` within a minute of the switch being written. It says which stage moved, when, which check failed, and that IoT Core now charges per message. The probe publishes it itself rather than through an alarm that waits for a metric, and tries again on each run until it has been accepted. An alarm on a metric of the current destination backs it up if the publish keeps failing. A reminder follows each day while the stage is on IoT, with the time since the move and the IoT cost estimated since then, and one more message says when the stage is back. Production does not enable the relay without a confirmed subscription to that address, and the dev drill checks that the message arrives.
 
-An operator runs a stage workflow to set either destination with a revision check. Return by hand after verifying health and both carriers. First switch to own, then page through registered device keys and call IoT DeleteConnection for affected IDs at up to 50/s. Repeat the pass after ten seconds. Stop if the revision changes. Project keys only, never log IDs. A missed delete lasts until IoT refuses refresh, about ten minutes. A reachable own server learns of a move within a minute. Clients then reconnect through GET. There is no cross-broker forwarding.
+An operator runs a stage workflow to set either destination with a revision check. For a manual return verify health and both carriers. For either return first switch to own, then page through registered device keys and call IoT DeleteConnection for affected IDs at up to 50/s. Repeat the pass after ten seconds. Stop if the revision changes. Project keys only, never log IDs. A missed delete lasts until IoT refuses refresh, about ten minutes. A reachable own server learns of a move within a minute. Clients then reconnect through GET. There is no cross-broker forwarding.
 
 ## The check
 
@@ -77,7 +77,7 @@ Set `LimitNOFILE=8192`. Refuse startup below 4,096 descriptors. Wait 100 ms afte
 | DynamoDB | Discovery, both checks and switch writes fail. Own connections reach their grace deadline. IoT controls its own refresh failures. |
 | API | New discovery fails. Cached access-token renewals may continue. Ticket renewal requires GET. |
 | Issuer | Fresh access tokens stop. Credentials expire. |
-| Probe missed or mistaken | A missed run delays fallback. A false alarm moves users once and incurs IoT charges until manual return. |
+| Probe missed or mistaken | A missed run delays fallback. A false alarm moves users once and incurs IoT charges until automatic or manual return. |
 
 ## Measuring on dev
 
@@ -89,7 +89,7 @@ After owner review of dev results, add tickets in two PRs, API then Chord. GET r
 
 Chord calls GET before every renewal and uses the ticket alone as MQTT password when present. Verify ticket identity, audience, signature and lifetime directly, then run the same device, account, version and switch checks. Neither admission nor recheck requires the access token for a ticket connection. IoT refresh verifies the original ticket. Test cross-audience rejection, expiry and old clients ignoring the field. During transition both checks accept either credential. Require tickets on both brokers for enrolled accounts before production traffic and raise the relay minimum to the ticket-capable release. Enforce credential type independently of the reported version.
 
-Decide before production whether to automate return after three clean manual returns or when IoT time costs more than the server. Require 30 consecutive healthy minutes and at most one automatic return per day. Production is a separate owner-approved PR. Put its enrolment list in the switch item so GET and both checks agree. Unlisted eligible accounts stay on IoT.
+Production is a separate owner-approved PR. Put its enrolment list in the switch item so GET and both checks agree. Unlisted eligible accounts stay on IoT.
 
 ## Later changes
 

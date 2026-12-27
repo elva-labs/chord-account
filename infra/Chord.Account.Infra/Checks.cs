@@ -316,7 +316,7 @@ internal static partial class Checks
                     select $"{Render(role)} {Render(action)} {Render(resource)} {statement["Condition"]?.ToJsonString() ?? ""}".TrimEnd()))
             .ToArray();
         Require(
-            invokers.SequenceEqual(new[] { "PushProofRunnerRole lambda:InvokeFunction PushProofSenderFunction" }),
+            invokers.Where(i => !i.StartsWith("Watch", StringComparison.Ordinal)).SequenceEqual(new[] { "PushProofRunnerRole lambda:InvokeFunction PushProofSenderFunction" }),
             $"only the Push proof workflow's role may invoke the push proof, and nothing else holds a Lambda action, and has: {string.Join(", ", invokers)}");
     }
 
@@ -830,7 +830,12 @@ internal static partial class Checks
 
         var rules = main.OfType("AWS::Events::Rule").Select(rule => rule.Resource["Properties"]!).ToList();
         JsonNode Target(JsonNode rule) => rule["Targets"]!.AsArray().Single()!;
-        Require(rules.Count == 3, "there are three schedules");
+        Require(rules.Count == (settings.OwnRelay ? 4 : 3), "only the relay adds a fourth schedule");
+        if (settings.OwnRelay)
+        {
+            var watch = rules.Single(rule => Render(Target(rule)["Arn"]) == "WatchProbe");
+            Require(Text(watch["ScheduleExpression"]) == "rate(1 minute)", "the probe runs every minute");
+        }
         var sweep = rules.Single(rule => Render(Target(rule)["Arn"]) == "SweeperFunction");
         Require(
             Text(sweep["ScheduleExpression"]) == "rate(1 hour)"
@@ -1102,7 +1107,11 @@ internal static partial class Checks
                 "0 GreaterThanThreshold NotificationAlarms",
                 "0 GreaterThanThreshold NotificationAlarms",
                 "0 GreaterThanThreshold NotificationAlarms",
-            }).Order()),
+            }).Concat(settings.OwnRelay ? new[]
+            {
+                "1 LessThanThreshold RelayAlarms", "30 LessThanThreshold RelayAlarms",
+                "50 GreaterThanOrEqualToThreshold RelayAlarms", "80 GreaterThanOrEqualToThreshold RelayAlarms",
+            }.Concat(Enumerable.Repeat("1 GreaterThanOrEqualToThreshold RelayAlarms", 8)) : Array.Empty<string>()).Order()),
             "three alarms at half of each quota, one on codes the issuer does not know, three on the inbox worker, "
                 + "and where there is a sender one on its failures, one on provider refusals and one on the dead-letter "
                 + "queue, notify the operators");
@@ -1142,6 +1151,22 @@ internal static partial class Checks
             "{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['ACCOUNT#*']},"
             + $"'ForAllValues:StringEquals':{{'dynamodb:Attributes':[{attributes}]}},"
             + "'Null':{'dynamodb:LeadingKeys':'false','dynamodb:Attributes':'false'}}");
+        if (settings.OwnRelay)
+        {
+            GitHubRole("WatchOperator", settings.Staged("chord-account-relay-switch"),
+                new[] { "lambda:InvokeFunction WatchProbe" });
+            var writes = RoleGrants("WatchWriterRole").Where(g => !g.StartsWith("logs:", StringComparison.Ordinal));
+            var attributes = AccountAttributes("'pk','sk','destination','revision','monitor','serialNo'")
+                .Replace("ACCOUNT#*", "RELAY", StringComparison.Ordinal);
+            Require(writes.SequenceEqual(new[] { $"dynamodb:UpdateItem StorageAccountTableV2 {attributes}" }),
+                "the writer updates only the switch partition and its attributes");
+            var probeGrants = RoleGrants("WatchProbeRole");
+            Require(probeGrants.Where(g => g.StartsWith("dynamodb:", StringComparison.Ordinal))
+                .SequenceEqual(new[] { $"dynamodb:GetItem StorageAccountTableV2 {attributes}" })
+                && probeGrants.Where(g => g.StartsWith("lambda:", StringComparison.Ordinal))
+                .SequenceEqual(new[] { "lambda:InvokeFunction WatchDrain", "lambda:InvokeFunction WatchWriter" }),
+                "the probe reads the switch and invokes only its writer and drain");
+        }
         GitHubRole("RelayBlockRole", settings.Staged("chord-account-relay-block"), new[]
         {
             $"cloudformation:DescribeStacks {stack}",

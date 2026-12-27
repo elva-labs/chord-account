@@ -90,7 +90,6 @@ internal sealed class MainStack : Stack
         var api = SyncApi(settings, storage, syncEnvironment);
         if (settings.OwnRelay)
         {
-            _ = new OwnRelay(this, settings, zone);
             relay.AllowSwitchReads(api, storage, settings);
         }
         Relay.AllowEndingConnections(api);

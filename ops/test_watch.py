@@ -1,0 +1,93 @@
+import unittest
+from watch.policy import decide, drain, message, notify, observe
+
+
+class Clock:
+    def __init__(self):
+        self.now = 86400
+        self.state = dict(destination="own", revision=3, sequence=0)
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def tick(self, *answers, race=False):
+        original = self.state.copy()
+        attempt = iter(answers or [""])
+        failed, clean = observe(lambda: next(attempt), self.sleep, lambda: self.now)
+        result = decide(original, self.now, failed, clean)
+        if race:
+            self.state["revision"] += 1
+        if original["revision"] == self.state["revision"]:
+            self.state = result
+        self.now += 60
+
+    def outage(self, **kwargs):
+        self.tick("TLS", "TLS", "TLS", **kwargs)
+
+    def minutes(self, count):
+        for _ in range(count):
+            self.tick()
+
+
+class Probe(unittest.TestCase):
+    def test_move(self):
+        c = Clock()
+        c.tick("DNS", "")
+        self.assertEqual(c.state["revision"], 3)
+        c.outage()
+        self.assertEqual(c.state["destination"], "iot")
+        self.assertEqual(c.state["revision"], 4)
+        self.assertEqual(c.state["since"], 86490)
+        text = message("dev", c.state["mail"][0], None)
+        for word in ("dev", "TLS", "charges per message", "00:01:30"):
+            self.assertIn(word, text)
+
+    def test_return_and_second_outage(self):
+        c = Clock()
+        c.outage()
+        c.minutes(28)
+        c.tick("timeout", "")
+        c.minutes(28)
+        c.sleep(60)
+        c.minutes(30)
+        self.assertEqual(c.state["destination"], "iot")
+        c.tick()
+        self.assertTrue(c.state["drain"])
+        self.assertEqual(c.state["destination"], "own")
+        c.outage()
+        c.minutes(40)
+        self.assertEqual(c.state["destination"], "iot")
+        c.now = 2 * 86400
+        c.minutes(31)
+        self.assertEqual(c.state["destination"], "own")
+        self.assertEqual(c.state["revision"], 7)
+
+    def test_race_and_absence(self):
+        c = Clock()
+        c.outage(race=True)
+        self.assertEqual(c.state["destination"], "own")
+        c.state = dict(destination="iot", revision=0, sequence=0)
+        c.minutes(120)
+        self.assertEqual(c.state["revision"], 0)
+
+    def test_refused_mail_survives_daily_and_return(self):
+        c = Clock()
+        c.outage()
+        notify(c.state, lambda event: False)
+        c.sleep(86400)
+        c.minutes(31)
+        sent = []
+        notify(c.state, lambda event: not sent.append(event[0]))
+        self.assertEqual(sent, ["iot", "daily", "own"])
+        self.assertFalse(c.state["mail"])
+
+    def test_two_passes_and_revision_stop(self):
+        c = Clock()
+        events = []
+        pages = lambda: iter([[1, 2], [3]])
+        drain(4, lambda: 4, pages, events.append, c.sleep)
+        self.assertEqual(events, [1, 2, 3] * 2)
+        self.assertGreater(c.now, 86410.12)
+        events.clear()
+        drain(4, lambda: 4 + len(events), pages, events.append, c.sleep)
+        self.assertEqual(events, [1])

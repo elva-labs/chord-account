@@ -8,6 +8,8 @@ namespace Chord.Account.Infra;
 
 internal sealed class OwnRelay : Construct
 {
+    public string Instance { get; }
+
     public OwnRelay(Construct scope, Settings settings, IHostedZone zone) : base(scope, "Own")
     {
         if (settings.Stage != "dev")
@@ -48,6 +50,7 @@ internal sealed class OwnRelay : Construct
                 }).ToArray(),
             },
         });
+        Instance = server.Ref;
         var address = new CfnStaticIp(this, "Address", new CfnStaticIpProps
         {
             StaticIpName = settings.RelayName,

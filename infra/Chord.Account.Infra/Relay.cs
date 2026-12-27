@@ -86,6 +86,7 @@ internal sealed class Relay : Construct
         Authorizer.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
             Attributes("ACCOUNT#*", AuthorizerAttributes));
 
+        Function? checkFunction = null;
         if (settings.OwnRelay)
         {
             var parameter = $"/chord-account/{settings.Stage}/relay/check";
@@ -104,6 +105,7 @@ internal sealed class Relay : Construct
             AllowSwitchRead(check, storage, settings);
             check.Allow(new[] { "ssm:GetParameter" },
                 new[] { $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}" });
+            checkFunction = check.Function;
             var url = check.Function.AddFunctionUrl(new FunctionUrlOptions { AuthType = FunctionUrlAuthType.NONE });
             _ = new CfnOutput(Stack.Of(this), "RelayCheckUrl", new CfnOutputProps { Value = url.Url });
         }
@@ -158,6 +160,12 @@ internal sealed class Relay : Construct
         });
 
         var alarms = AlarmTopic(this, "Alarms", settings, "Chord account: the relay's alarms");
+
+        if (checkFunction is not null)
+        {
+            var server = new OwnRelay(Stack.Of(this), settings, zone);
+            _ = new RelayMonitor(Stack.Of(this), settings, storage, server.Instance, DataEndpoint, alarms, checkFunction);
+        }
 
         Metric Iot(string name, string protocol) => new(new MetricProps
         {
@@ -316,7 +324,7 @@ internal sealed class Relay : Construct
             Attributes("RELAY", new[] { "pk", "sk", "destination", "revision" }));
     }
 
-    private static Dictionary<string, object> Attributes(string leadingKeys, string[] attributes) => new()
+    internal static Dictionary<string, object> Attributes(string leadingKeys, string[] attributes) => new()
     {
         ["ForAllValues:StringLike"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { leadingKeys } },
         ["ForAllValues:StringEquals"] = new Dictionary<string, object> { ["dynamodb:Attributes"] = attributes },

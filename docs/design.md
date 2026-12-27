@@ -1967,7 +1967,7 @@ The API and the issuer share one DynamoDB table with a string partition key `pk`
 
 | `pk` | `sk` | Holds | Expires |
 |---|---|---|---|
-| `RELAY` | `SWITCH` | the only item in this partition. `destination` is a string, `iot` or `own`. `revision` is a nonnegative integer that increases on every write. | |
+| `RELAY` | `SWITCH` | the only item in this partition. `destination` is a string, `iot` or `own`. `revision` is a nonnegative integer that increases on every destination write. The relay monitor stores its own sequence and a JSON string with the move time, health streak, last automatic return day, pending notifications, drain status and transfer totals. | |
 | `GITHUB#<hash>` | `LINK` | the account id, created | |
 | `ACCOUNT#<id>` | `META` | the account; see below | |
 | `ACCOUNT#<id>` | `KEYS` | the ASPK, its Ed25519 half as `aspk` and its ML-DSA-65 half as `aspk_ml_dsa`; the keyring, the newest epoch | |
