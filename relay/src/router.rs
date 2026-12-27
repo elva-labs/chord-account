@@ -18,7 +18,7 @@ pub struct Delivery {
     pub topic: Topic,
     pub bytes: Arc<[u8]>,
     pub reliable: bool,
-    _charges: [OwnedSemaphorePermit; 3],
+    _charges: [OwnedSemaphorePermit; 4],
 }
 
 pub struct Session {
@@ -32,6 +32,7 @@ pub struct Session {
 struct Sink {
     all: bool,
     direct: bool,
+    account: Arc<Semaphore>,
     frames: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     queue: mpsc::Sender<Delivery>,
@@ -39,12 +40,13 @@ struct Sink {
     done: watch::Receiver<()>,
 }
 impl Sink {
-    fn channel(key: Key, generation: Generation) -> (Self, Session) {
+    fn channel(key: Key, generation: Generation, account: Arc<Semaphore>) -> (Self, Session) {
         let (tx, queue) = mpsc::channel(800);
         let (stop_tx, stop) = watch::channel(0);
         let (done, done_rx) = watch::channel(());
         (
             Self {
+                account,
                 all: false,
                 direct: false,
                 frames: Arc::new(Semaphore::new(800)),
@@ -76,6 +78,7 @@ impl Sink {
             && topic.from().is_some()
             && (self.frames.available_permits() <= 100
                 || self.bytes.available_permits() < bytes.len() + 256 * 1024
+                || self.account.available_permits() < bytes.len() + (2 << 20)
                 || global.available_permits() < bytes.len() + 8 * 1024 * 1024)
         {
             return None;
@@ -83,6 +86,10 @@ impl Sink {
         let charges = [
             self.frames.clone().try_acquire_owned().ok()?,
             self.bytes.clone().try_acquire_many_owned(len).ok()?,
+            self.account
+                .clone()
+                .try_acquire_many_owned(len + 192)
+                .ok()?,
             global.clone().try_acquire_many_owned(len + 192).ok()?,
         ];
         self.queue
@@ -112,7 +119,8 @@ pub struct Router {
     pub peers: BTreeMap<Key, Peer>,
     pub(crate) global: Arc<Semaphore>,
     next: Generation,
-    pending: HashMap<(Id, Generation), Id>,
+    pending: HashMap<(Id, Generation), (Id, bool)>,
+    budgets: HashMap<Id, std::sync::Weak<Semaphore>>,
     recent: HashMap<Key, Instant>,
 }
 impl Default for Router {
@@ -122,6 +130,7 @@ impl Default for Router {
             global: Arc::new(Semaphore::new(128 << 20)),
             next: 0,
             pending: HashMap::new(),
+            budgets: HashMap::new(),
             recent: HashMap::new(),
         }
     }
@@ -130,20 +139,17 @@ impl Default for Router {
 impl Router {
     // The account in a will is untrusted until admit returns. A kick for D
     // invalidates any unfinished check for D, across claimed accounts.
-    pub fn begin(&mut self, key: Key) -> Option<Generation> {
-        self.recent
-            .retain(|_, t| t.elapsed() < Duration::from_secs(1));
-        if self.recent.contains_key(&key) {
-            return None;
-        }
-        self.recent.insert(key, Instant::now());
+    pub fn begin(&mut self, key: Key) -> Generation {
         self.next += 1;
-        self.pending.retain(|&(d, _), a| (*a, d) != key);
-        self.pending.insert((key.1, self.next), key.0);
-        Some(self.next)
+        self.pending.insert((key.1, self.next), (key.0, false));
+        self.next
     }
-    pub fn pending(&self, key: Key, g: Generation) -> bool {
-        self.pending.get(&(key.1, g)) == Some(&key.0)
+    pub fn pending(&self, key: Key, g: Generation) -> Result<(), u8> {
+        match self.pending.get(&(key.1, g)) {
+            Some((a, false)) if *a == key.0 => Ok(()),
+            Some((_, true)) => Err(0x88),
+            _ => Err(0x87),
+        }
     }
     pub fn cancel(&mut self, d: Id, g: Generation) -> bool {
         self.pending.remove(&(d, g)).is_some()
@@ -154,15 +160,32 @@ impl Router {
         g: Generation,
         grant: Grant,
         will: FrameHeader,
-    ) -> Option<Session> {
-        if !self.cancel(key.1, g) {
-            return None;
+    ) -> Result<Session, u8> {
+        self.pending(key, g)?;
+        self.cancel(key.1, g);
+        self.recent
+            .retain(|_, t| t.elapsed() < Duration::from_secs(1));
+        if self.recent.contains_key(&key) {
+            return Err(0x88);
+        }
+        if !self.peers.contains_key(&key) && self.account(key.0).count() >= 24 {
+            return Err(0x87);
+        }
+        self.recent.insert(key, Instant::now());
+        for (&(d, older), (a, replaced)) in &mut self.pending {
+            if older < g && (*a, d) == key {
+                *replaced = true
+            }
         }
         self.remove(key, 0x8e, true);
-        if self.account(key.0).count() >= 24 {
-            return None;
-        }
-        let (sink, session) = Sink::channel(key, g);
+        self.budgets.retain(|_, v| v.strong_count() > 0);
+        let budget = self
+            .budgets
+            .get(&key.0)
+            .and_then(|v| v.upgrade())
+            .unwrap_or_else(|| Arc::new(Semaphore::new(32 << 20)));
+        self.budgets.insert(key.0, Arc::downgrade(&budget));
+        let (sink, session) = Sink::channel(key, g, budget);
         self.peers.insert(
             key,
             Peer {
@@ -172,7 +195,20 @@ impl Router {
                 sink,
             },
         );
-        Some(session)
+        Ok(session)
+    }
+    pub fn finish_probe(&mut self, key: Key, g: Generation) {
+        self.finish(key, g, false);
+        self.recent.remove(&key);
+    }
+    pub fn probe_key(&self) -> Option<Key> {
+        (0..=self.peers.len() + self.pending.len() + self.recent.len())
+            .map(|n| ((n as u128).to_be_bytes().into(), [0; 16].into()))
+            .find(|key| {
+                self.account(key.0).next().is_none()
+                    && !self.recent.contains_key(key)
+                    && !self.pending.values().any(|(a, _)| *a == key.0)
+            })
     }
     fn account(&self, a: Id) -> impl Iterator<Item = (&Key, &Peer)> {
         self.peers
@@ -203,6 +239,11 @@ impl Router {
     }
     pub fn remove(&mut self, key: Key, reason: u8, will: bool) -> Option<watch::Receiver<()>> {
         let peer = self.peers.remove(&key)?;
+        match reason {
+            0x87 => crate::stats::count(&crate::stats::REVOKED),
+            0x8e => crate::stats::count(&crate::stats::TAKEOVER),
+            _ => {}
+        }
         peer.sink.stop.send_replace(reason);
         if will {
             self.route(
@@ -228,8 +269,12 @@ impl Router {
                 && p.sink
                     .enqueue(&self.global, topic, &bytes, reliable)
                     .is_none()
-                && reliable
             {
+                if !reliable {
+                    crate::stats::count(&crate::stats::DROPPED);
+                    continue;
+                }
+                crate::stats::count(&crate::stats::OVERFLOW);
                 // An exhausted reader must reconnect instead of silently losing QoS 1.
                 p.sink.stop.send_replace(0x97);
             }
@@ -245,7 +290,7 @@ mod tests {
     const B: Id = Fixed([2; 16]);
     const D: Id = Fixed([3; 16]);
     fn add(r: &mut Router, k: Key) -> Session {
-        let g = r.begin(k).unwrap();
+        let g = r.begin(k);
         let s = r
             .install(
                 k,
@@ -324,5 +369,40 @@ mod tests {
         assert_eq!(target.queue.try_recv().unwrap().topic, topic);
         assert!(target.queue.try_recv().is_err());
         assert!(other.queue.try_recv().is_err());
+    }
+
+    #[test]
+    fn two_stalled_accounts_cannot_starve_a_third() {
+        let mut r = Router::default();
+        let mut held = Vec::new();
+        let payload: Arc<[u8]> = vec![0; 122880].into();
+        for a in [A, B] {
+            for d in 1..=22 {
+                held.push(add(&mut r, (a, Fixed([d; 16]))));
+            }
+            for _ in 0..40 {
+                r.route(
+                    Topic::All {
+                        account: a,
+                        from: D,
+                    },
+                    payload.clone(),
+                    false,
+                )
+            }
+        }
+        assert!((64 << 20..72 << 20).contains(&r.global.available_permits()));
+        let mut fast = add(&mut r, (D, A));
+        for _ in 0..10 {
+            r.route(
+                Topic::All {
+                    account: D,
+                    from: A,
+                },
+                payload.clone(),
+                false,
+            );
+            assert!(fast.queue.try_recv().is_ok());
+        }
     }
 }

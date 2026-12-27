@@ -6,5 +6,5 @@ mod router;
 pub mod server;
 mod session;
 pub mod stream;
-#[path = "../../api/src/version.rs"]
-mod version;
+use chord_version as version;
+mod stats;

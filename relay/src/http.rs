@@ -79,23 +79,25 @@ pub(crate) async fn command(body: &[u8], state: &Mutex<State>) -> u16 {
     200
 }
 
-// Exercise subscription, frame routing and dequeue in an isolated namespace.
-fn loopback() -> bool {
-    let mut r = Router::default();
-    let key = (NO_SESSION, NO_SESSION);
-    let Some(g) = r.begin(key) else { return false };
+// Hold the live router lock and select an unused account for the entire probe.
+fn loopback(r: &mut Router) -> bool {
+    let Some(key) = r.probe_key() else {
+        return false;
+    };
+    let g = r.begin(key);
     let grant = Grant {
         auth_time: 0,
         expiry: u64::MAX,
         checked: Instant::now(),
         version: String::new(),
     };
-    let Some(mut s) = r.install(key, g, grant, hint(FrameKind::Gone, 0)) else {
+    let Ok(mut s) = r.install(key, g, grant, hint(FrameKind::Gone, 0)) else {
         return false;
     };
     r.subscribe(key, g, true);
     let frame = hint(FrameKind::Feed, 1).to_bytes();
     r.route(Topic::Server { account: key.0 }, frame.into(), false);
+    r.finish_probe(key, g);
     s.queue.try_recv().is_ok_and(|d| *d.bytes == frame)
 }
 
@@ -181,7 +183,7 @@ fn parse(bytes: &[u8], secrets: &[String]) -> io::Result<Action> {
 
 pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut BufReader<S>,
-    secrets: &[String],
+    secrets: Option<&[String]>,
     state: &Mutex<State>,
 ) -> io::Result<bool> {
     let mut bytes = Vec::with_capacity(8192);
@@ -201,7 +203,13 @@ pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         bytes.extend_from_slice(&buf[..n]);
         io.consume(n);
     }
-    let status = match parse(&bytes, secrets)? {
+    let status = match parse(&bytes, secrets.unwrap_or_default())? {
+        Action::Upgrade(_) | Action::Status(200) if secrets.is_some() => 404,
+        Action::Status(403) if secrets.is_none() => 404,
+        Action::Status(403) => {
+            crate::stats::count(&crate::stats::COMMAND_DENIED);
+            403
+        }
         Action::Upgrade(accept) => {
             let response = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: mqtt\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
@@ -211,7 +219,9 @@ pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(true);
         }
         Action::Status(200) => {
-            if state.lock().unwrap().healthy() && loopback() {
+            let memory_ok = super::server::memory_ok();
+            let mut live = state.lock().unwrap();
+            if memory_ok && live.healthy() && loopback(&mut live.router) {
                 200
             } else {
                 503
@@ -230,4 +240,31 @@ pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     .await?;
     io.shutdown().await?;
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_ambiguous_request_framing() {
+        for header in [
+            "Content-Length: 1\r\nContent-Length: 1",
+            "Transfer-Encoding: chunked",
+            "Content-Length : 1",
+            "X-Relay-Secret: a\r\nX-Relay-Secret: b",
+            "X-Relay-Secret: a\r\n b",
+        ] {
+            let request = format!("POST /command HTTP/1.1\r\nHost: localhost\r\n{header}\r\n\r\n");
+            assert!(parse(request.as_bytes(), &[]).is_err());
+        }
+    }
+    #[test]
+    fn probe_charges_live_queue_and_removes_subscription() {
+        let mut r = Router::default();
+        let all = r.global.clone().try_acquire_many_owned(128 << 20).unwrap();
+        assert!(!loopback(&mut r));
+        drop(all);
+        assert!(loopback(&mut r));
+        assert!(r.peers.is_empty());
+    }
 }

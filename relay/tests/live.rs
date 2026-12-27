@@ -22,6 +22,9 @@ const SECRET: &str = "01234567890123456789012345678901";
 struct Fake;
 impl Check for Fake {
     async fn admit(&self, r: Admit<'_>) -> Option<Admission> {
+        if r.password == "slow" {
+            tokio::time::sleep(Duration::from_millis(5500)).await;
+        }
         (r.password != "offline").then_some(Admission {
             revision: 1,
             grant: (r.password == "valid").then_some(Identity {
@@ -41,6 +44,7 @@ impl Check for Fake {
 }
 struct Lab {
     port: u16,
+    command_port: u16,
     roots: RootCertStore,
 }
 impl Lab {
@@ -59,8 +63,14 @@ impl Lab {
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(server.serve(listener));
-        Self { port, roots }
+        let commands = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let command_port = commands.local_addr().unwrap().port();
+        tokio::spawn(server.serve(listener, commands));
+        Self {
+            port,
+            roots,
+            command_port,
+        }
     }
     fn config(&self, raw: bool) -> Arc<ClientConfig> {
         let mut c = ClientConfig::builder_with_provider(
@@ -83,7 +93,13 @@ impl Lab {
             .unwrap()
     }
     async fn command(&self, secret: &str, body: &str) -> String {
-        let mut io = self.tls(false).await;
+        let tcp = TcpStream::connect(("127.0.0.1", self.command_port))
+            .await
+            .unwrap();
+        let mut io = TlsConnector::from(self.config(false))
+            .connect("localhost".try_into().unwrap(), tcp)
+            .await
+            .unwrap();
         io.write_all(format!("POST /command HTTP/1.1\r\nHost: localhost\r\nX-Relay-Secret: {secret}\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
         let mut response = String::new();
         io.read_to_string(&mut response).await.unwrap();
@@ -198,7 +214,7 @@ fn connect(d: Id, token: &str) -> Vec<u8> {
 }
 async fn expect(io: &mut TlsStream<TcpStream>, bytes: &[u8]) {
     let mut b = vec![0; bytes.len()];
-    timeout(Duration::from_secs(2), io.read_exact(&mut b))
+    timeout(Duration::from_secs(5), io.read_exact(&mut b))
         .await
         .unwrap()
         .unwrap();
@@ -367,4 +383,170 @@ async fn status_and_hints() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn junk_tokens_cannot_spend_the_device_rate() {
+    let lab = Lab::new().await;
+    for _ in 0..4 {
+        let mut io = lab.tls(true).await;
+        io.write_all(&connect(D, "bad")).await.unwrap();
+        expect(&mut io, &packet::connack(0x87)).await;
+    }
+    let _valid = open(&lab, D).await;
+}
+
+#[tokio::test]
+async fn client_load_cannot_take_command_slots() {
+    let lab = Lab::new().await;
+    let mut held = Vec::new();
+    for _ in 0..10 {
+        held.push(TcpStream::connect(("127.0.0.1", lab.port)).await.unwrap());
+    }
+    let end = format!(r#"{{"op":"end","account":"{A}","devices":["{D}"]}}"#);
+    assert!(lab.command(SECRET, &end).await.starts_with("HTTP/1.1 200"));
+}
+
+#[tokio::test]
+async fn commands_only_on_the_command_port() {
+    let lab = Lab::new().await;
+    let mut io = open(&lab, D).await;
+    let body = format!(r#"{{"op":"end","account":"{A}","devices":["{D}"]}}"#);
+    let mut http = lab.tls(false).await;
+    http.write_all(format!("POST /command HTTP/1.1\r\nHost: localhost\r\nX-Relay-Secret: {SECRET}\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+    expect(&mut http, b"HTTP/1.1 404").await;
+    io.write_all(&[192, 0]).await.unwrap();
+    expect(&mut io, &[208, 0]).await;
+}
+
+#[tokio::test]
+async fn slow_check_after_slow_connect_returns_unavailable() {
+    let lab = Lab::new().await;
+    let mut io = lab.tls(true).await;
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    io.write_all(&connect(D, "slow")).await.unwrap();
+    let mut reply = [0; 5];
+    timeout(Duration::from_secs(5), io.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.to_vec(), packet::connack(0x88));
+}
+
+async fn subscribe(io: &mut TlsStream<TcpStream>) {
+    let filter = field(all_filter(&A).as_bytes());
+    io.write_all(&[vec![130, filter.len() as u8 + 4, 0, 9, 0], filter, vec![1]].concat())
+        .await
+        .unwrap();
+    expect(io, &[144, 4, 0, 9, 0, 1]).await;
+}
+
+#[tokio::test]
+async fn backlog_is_paced_and_a_stalled_socket_does_not_block_a_peer() {
+    let lab = Lab::new().await;
+    let mut slow = open(&lab, A).await;
+    socket2::SockRef::from(slow.get_ref().0)
+        .set_recv_buffer_size(4096)
+        .unwrap();
+    subscribe(&mut slow).await;
+    let mut fast = open(&lab, D).await;
+    subscribe(&mut fast).await;
+    let mut sender = open(&lab, Fixed([3; 16])).await;
+    for (n, len) in [(105, 200), (14, 40960), (6, 122880)] {
+        let mut body = frame(FrameKind::Data);
+        body.resize(len, 0);
+        let packet = [
+            packet::prefix(
+                Topic::All {
+                    account: A,
+                    from: Fixed([3; 16]),
+                },
+                len,
+                None,
+            ),
+            body,
+        ]
+        .concat();
+        let start = tokio::time::Instant::now();
+        let write = async {
+            for _ in 0..n {
+                sender.write_all(&packet).await.unwrap()
+            }
+            sender.write_all(&[192, 0]).await.unwrap();
+            expect(&mut sender, &[208, 0]).await;
+        };
+        let read = async {
+            for _ in 0..n {
+                expect(&mut fast, &packet).await;
+            }
+        };
+        tokio::join!(write, read);
+        assert!(start.elapsed() >= Duration::from_millis(900));
+    }
+    slow.write_all(&[224, 2, 0, 0]).await.unwrap();
+    slow.shutdown().await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(200), fast.read_u8())
+            .await
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn low_descriptor_limit_refuses_startup() {
+    let result = std::process::Command::new("sh")
+        .args([
+            "-c",
+            r#"ulimit -Sn 24 && exec "$1""#,
+            "relay",
+            env!("CARGO_BIN_EXE_relay"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(result.stderr, b"relay failure nofile_below_4096\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn accept_recovers_after_descriptor_exhaustion() {
+    // Limit only the child test process, leaving the parallel tests alone.
+    if std::env::var_os("RELAY_TEST_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "accept_recovers_after_descriptor_exhaustion"])
+            .env("RELAY_TEST_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let lab = Lab::new().await;
+            let mut active = open(&lab, A).await;
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            let (_, hard) = rlimit::Resource::NOFILE.get().unwrap();
+            rlimit::Resource::NOFILE.set(64, hard).unwrap();
+            let mut files = Vec::new();
+            while let Ok(f) = std::fs::File::open("/dev/null") {
+                files.push(f)
+            }
+            let stream = socket
+                .connect(([127, 0, 0, 1], lab.port).into())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            drop(files);
+            // The kernel may discard the connection that hit EMFILE.
+            drop(stream);
+            active.write_all(&[192, 0]).await.unwrap();
+            expect(&mut active, &[208, 0]).await;
+            let _fresh = timeout(Duration::from_secs(3), open(&lab, D))
+                .await
+                .unwrap();
+        });
 }

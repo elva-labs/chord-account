@@ -13,7 +13,7 @@ This is the server side of Chord's optional account: an OpenID Connect issuer th
 
 ## Commits
 
-- Conventional commits: `type: summary` or `type(scope): summary`, with the type one of feat, fix, docs, refactor, test, chore, ci, build or perf, and `!` after the type for a breaking change. The scopes are the parts: `wire`, `api`, `issuer`, `infra`, `pages`, `ci`.
+- Conventional commits: `type: summary` or `type(scope): summary`, with the type one of feat, fix, docs, refactor, test, chore, ci, build or perf, and `!` after the type for a breaking change. The scopes are the parts: `wire`, `api`, `relay`, `issuer`, `infra`, `pages`, `ci`.
 - A short subject, ideally under 72 characters, saying what changed and why.
 - No hard-wrapped body: one line per paragraph, blank lines between.
 - No AI attribution of any kind, no `Co-Authored-By` trailers.
@@ -32,6 +32,8 @@ The docs are read by people who know nothing of how the project came to be. When
 
 ```
 wire/          the shared request, response and record types (Rust, used by Chord)
+relay/         the MQTT relay broker (Rust)
+version/       Chord version comparison shared by the API and relay (Rust)
 api/           the sync API, one Lambda function (Rust)
 issuer/        the OpenID Connect issuer, one Lambda function (.NET)
 issuer-tests/  its tests

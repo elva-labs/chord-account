@@ -86,21 +86,25 @@ impl<C: Check> Broker<C> {
     }
     pub async fn admit(&self, c: Connect<'_>) -> Result<Session, u8> {
         let key = (c.account, c.device);
-        let g = self.state.lock().unwrap().router.begin(key).ok_or(0x88)?;
+        let g = self.state.lock().unwrap().router.begin(key);
         let _pending = Pending(&self.state, key, g);
-        let response = self
-            .check
-            .admit(Admit {
+        let checked = Instant::now();
+        let response = timeout(
+            Duration::from_secs(4),
+            self.check.admit(Admit {
                 device: c.device,
                 password: c.password,
                 version: c.version,
-            })
-            .await
-            .ok_or(0x88)?;
+            }),
+        )
+        .await;
+        crate::stats::CHECK_MS.fetch_add(
+            checked.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let response = response.ok().flatten().ok_or(0x88)?;
         let mut state = self.state.lock().unwrap();
-        if !state.router.pending(key, g) {
-            return Err(0x87);
-        }
+        state.router.pending(key, g)?;
         if !state.accept(response.revision) {
             return Err(0x88);
         }
@@ -112,9 +116,9 @@ impl<C: Check> Broker<C> {
             version: c.version.into(),
             auth_time: identity.auth_time,
             expiry: identity.expiry,
-            checked: Instant::now(),
+            checked,
         };
-        state.router.install(key, g, grant, c.will).ok_or(0x87)
+        state.router.install(key, g, grant, c.will)
     }
     fn snapshot(&self) -> Vec<(Entry, Generation)> {
         self.state
@@ -136,6 +140,16 @@ impl<C: Check> Broker<C> {
             .collect()
     }
     async fn batch(&self, batch: &[(Entry, Generation)]) {
+        if !self.attempt(batch).await {
+            crate::stats::count(&crate::stats::RECHECK_FAILED);
+            sleep(Duration::from_secs(4)).await;
+            if !self.attempt(batch).await {
+                crate::stats::count(&crate::stats::RECHECK_FAILED);
+            }
+        }
+    }
+    async fn attempt(&self, batch: &[(Entry, Generation)]) -> bool {
+        let checked = Instant::now();
         let entries: Vec<_> = batch.iter().map(|b| b.0).collect();
         let Ok(Some(result)) = timeout(
             Duration::from_secs(5),
@@ -143,12 +157,12 @@ impl<C: Check> Broker<C> {
         )
         .await
         else {
-            return;
+            return false;
         };
         if result.decisions.len() != batch.len()
             || version::parse(&result.minimum_version).is_none()
         {
-            return;
+            return false;
         }
         let mut state = self.state.lock().unwrap();
         if !batch.is_empty()
@@ -156,11 +170,12 @@ impl<C: Check> Broker<C> {
                 .iter()
                 .any(|(e, g)| state.router.current((e.account, e.device), *g))
         {
-            return;
+            return true;
         }
         if !state.accept(result.revision) {
-            return;
+            return false;
         }
+        let complete = result.decisions.iter().all(Option::is_some);
         for ((entry, g), allowed) in batch.iter().zip(result.decisions) {
             let key = (entry.account, entry.device);
             let Some(p) = state
@@ -177,9 +192,10 @@ impl<C: Check> Broker<C> {
             {
                 state.router.remove(key, 0x87, true);
             } else if allowed == Some(true) {
-                p.grant.checked = Instant::now()
+                p.grant.checked = p.grant.checked.max(checked)
             }
         }
+        complete
     }
     pub async fn maintain(self: Arc<Self>) {
         loop {
@@ -216,6 +232,12 @@ mod tests {
     }
     impl Check for Fake {
         async fn admit(&self, r: Admit<'_>) -> Option<Admission> {
+            if r.password == "junk" {
+                return Some(Admission {
+                    revision: 2,
+                    grant: None,
+                });
+            }
             if r.password == "pending" {
                 self.started.notify_one();
                 self.resume.notified().await
@@ -271,10 +293,10 @@ mod tests {
         let s = b.admit(connect("valid")).await.unwrap();
         let snapshot = b.snapshot();
         tokio::time::advance(Duration::from_secs(299)).await;
-        b.batch(&snapshot).await;
+        b.attempt(&snapshot).await;
         assert!(!b.state.lock().unwrap().healthy());
         answer(&b, 2, None, "1.0.0-beta.1");
-        b.batch(&snapshot).await;
+        b.attempt(&snapshot).await;
         assert_eq!(*s.stop.borrow(), 0);
         tokio::time::advance(Duration::from_secs(1)).await;
         deadline(&b.state, s.key, s.generation).await;
@@ -289,13 +311,13 @@ mod tests {
         let new = b.admit(connect("valid")).await.unwrap();
         assert_eq!(*old.stop.borrow(), 0x8e);
         answer(&b, 2, Some(false), "0");
-        b.batch(&snapshot).await;
+        b.attempt(&snapshot).await;
         let current = b.snapshot();
         answer(&b, 1, Some(false), "0");
-        b.batch(&current).await;
+        b.attempt(&current).await;
         assert_eq!(*new.stop.borrow(), 0);
         answer(&b, 3, Some(true), "1.0.0-beta.4");
-        b.batch(&current).await;
+        b.attempt(&current).await;
         assert_eq!(*new.stop.borrow(), 0x87);
     }
     #[tokio::test]
@@ -305,7 +327,7 @@ mod tests {
             let s = b.admit(connect("valid")).await.unwrap();
             if deny {
                 answer(&b, 2, Some(false), "0");
-                b.batch(&b.snapshot()).await;
+                b.attempt(&b.snapshot()).await;
             } else {
                 b.state
                     .lock()
@@ -320,5 +342,165 @@ mod tests {
             }
             assert_eq!(*s.stop.borrow(), 0x87);
         }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn health_after_one_failed_recheck() {
+        struct Once(std::sync::atomic::AtomicUsize);
+        impl Check for Once {
+            async fn admit(&self, _: Admit<'_>) -> Option<Admission> {
+                None
+            }
+            async fn recheck(&self, r: Recheck<'_>) -> Option<Decisions> {
+                let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (n != 2).then(|| Decisions {
+                    revision: 1,
+                    minimum_version: "1".into(),
+                    decisions: vec![Some(true); r.entries.len()],
+                })
+            }
+        }
+        let b = Broker::new(Once(0.into()));
+        tokio::spawn(b.clone().maintain());
+        let mut bad = vec![];
+        for t in 0..300 {
+            sleep(Duration::from_secs(1)).await;
+            if !b.state.lock().unwrap().healthy() {
+                bad.push(t)
+            }
+        }
+        assert!(bad.is_empty());
+    }
+    // The check reads the removal, waits, then answers from what it read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn end_races_admission() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        struct Table(Vec<AtomicBool>);
+        impl Check for Table {
+            async fn admit(&self, r: Admit<'_>) -> Option<Admission> {
+                let n = u16::from_be_bytes([r.device.0[0], r.device.0[1]]) as usize;
+                let gone = self.0[n].load(SeqCst);
+                for _ in 0..n % 7 {
+                    tokio::task::yield_now().await
+                }
+                Some(Admission {
+                    revision: 1,
+                    grant: (!gone).then_some(Identity {
+                        account: A,
+                        auth_time: 1,
+                        expiry: u64::MAX,
+                    }),
+                })
+            }
+            async fn recheck(&self, _: Recheck<'_>) -> Option<Decisions> {
+                None
+            }
+        }
+        let mut left = 0;
+        for round in 0..200 {
+            let b = Broker::new(Table((0..20).map(|_| false.into()).collect()));
+            let mut tasks = vec![];
+            for n in 0..20u16 {
+                let mut d = [9; 16];
+                d[..2].copy_from_slice(&n.to_be_bytes());
+                let d: Id = Fixed(d);
+                let c = b.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut c0 = connect("x");
+                    c0.device = d;
+                    c.admit(c0).await.is_ok()
+                }));
+                let e = b.clone();
+                tasks.push(tokio::spawn(async move {
+                    for _ in 0..(n + round) % 9 {
+                        tokio::task::yield_now().await
+                    }
+                    e.check.0[n as usize].store(true, SeqCst);
+                    e.state.lock().unwrap().router.end((A, d));
+                    false
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+            left += b.snapshot().len();
+        }
+
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn newer_grant_supersedes_only_older_pending_admissions() {
+        let b = Broker::new(Fake::default());
+        let c = b.clone();
+        let pending = tokio::spawn(async move { c.admit(connect("pending")).await });
+        b.check.started.notified().await;
+        let s = b.admit(connect("valid")).await.unwrap();
+        b.check.resume.notify_one();
+        assert!(matches!(pending.await.unwrap(), Err(0x88)));
+        assert!(matches!(b.admit(connect("valid")).await, Err(0x88)));
+        assert_eq!(*s.stop.borrow(), 0);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn admission_latency_counts_against_grace() {
+        let b = Broker::new(Fake::default());
+        let c = b.clone();
+        let start = Instant::now();
+        let pending = tokio::spawn(async move { c.admit(connect("pending")).await });
+        b.check.started.notified().await;
+        tokio::time::advance(Duration::from_secs(3)).await;
+        b.check.resume.notify_one();
+        let s = pending.await.unwrap().unwrap();
+        deadline(&b.state, s.key, s.generation).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(300));
+    }
+
+    #[tokio::test]
+    async fn end_never_inserts_disconnect_inside_a_publish() {
+        use tokio::io::AsyncReadExt;
+        use tokio::sync::{Semaphore, mpsc};
+        let b = Broker::new(Fake::default());
+        let s = b.admit(connect("valid")).await.unwrap();
+        let topic = chord_account_wire::Topic::All {
+            account: A,
+            from: D,
+        };
+        {
+            let mut state = b.state.lock().unwrap();
+            state.router.subscribe(s.key, s.generation, true);
+            state.router.route(topic, vec![42; 8192].into(), false);
+        }
+        let (w, mut output) = tokio::io::duplex(128);
+        let (reader, _client) = tokio::io::duplex(128);
+        let (tx, rx) = mpsc::channel(100);
+        let budget = Arc::new(Semaphore::new(65536));
+        let input = crate::stream::Input::new(reader, false, tx, budget.clone(), budget);
+        let c = b.clone();
+        let task =
+            tokio::spawn(async move { crate::session::run(input, w, rx, s, &c.state).await });
+        let mut bytes = vec![0; 128];
+        output.read_exact(&mut bytes).await.unwrap();
+        b.state.lock().unwrap().router.end((A, D));
+        output.read_to_end(&mut bytes).await.unwrap();
+        task.await.unwrap();
+        let expected = [
+            crate::packet::connack(0),
+            crate::packet::prefix(topic, 8192, None),
+            vec![42; 8192],
+        ]
+        .concat();
+        assert!(bytes.len() < expected.len() && expected.starts_with(&bytes));
+    }
+
+    #[tokio::test]
+    async fn junk_does_not_cancel_an_in_progress_admission() {
+        let b = Broker::new(Fake::default());
+        let c = b.clone();
+        let pending = tokio::spawn(async move { c.admit(connect("pending")).await });
+        b.check.started.notified().await;
+        for _ in 0..5 {
+            assert!(matches!(b.admit(connect("junk")).await, Err(0x87)));
+        }
+        b.check.resume.notify_one();
+        assert!(pending.await.unwrap().is_ok());
     }
 }

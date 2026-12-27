@@ -7,7 +7,10 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     io,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -36,11 +39,19 @@ pub async fn send<W: AsyncWrite + Unpin>(
     prefix: &[u8],
     body: &[u8],
 ) -> io::Result<()> {
-    if ws {
-        write(w, &stream::header(op, prefix.len() + body.len())).await?;
+    let mut packet = if ws {
+        stream::header(op, prefix.len() + body.len())
+    } else {
+        Vec::new()
+    };
+    packet.extend_from_slice(prefix);
+    if body.len() <= 4096 {
+        packet.extend_from_slice(body);
+        write(w, &packet).await?;
+    } else {
+        write(w, &packet).await?;
+        write(w, body).await?;
     }
-    write(w, prefix).await?;
-    write(w, body).await?;
     timeout(STALL, w.flush()).await??;
     Ok(())
 }
@@ -62,6 +73,24 @@ impl Reader<'_> {
                 timeout(Duration::from_secs(90), input.packet(packet::LIMIT)).await??;
             let (a, d) = self.key;
             let p = packet::decode(first, &body, a, d).ok_or_else(invalid)?;
+            if let Packet::Publish { frame, .. } = &p {
+                loop {
+                    let now = Instant::now();
+                    while recent
+                        .front()
+                        .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(1))
+                    {
+                        bytes -= recent.pop_front().unwrap().1;
+                    }
+                    if recent.len() < 100 && bytes + frame.len() <= 512 * 1024 {
+                        bytes += frame.len();
+                        recent.push_back((now, frame.len()));
+                        break;
+                    }
+                    crate::stats::count(&crate::stats::PACED);
+                    tokio::time::sleep_until(recent[0].0 + Duration::from_secs(1)).await;
+                }
+            }
             let mut state = self.state.lock().unwrap();
             let router = &mut state.router;
             if !router.current(self.key, self.generation) {
@@ -80,18 +109,6 @@ impl Reader<'_> {
                     packet::ack(0x90, id, if granted { 1 } else { 0x87 })
                 }
                 Packet::Publish { id, topic, frame } => {
-                    let now = Instant::now();
-                    while recent
-                        .front()
-                        .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(1))
-                    {
-                        bytes -= recent.pop_front().unwrap().1;
-                    }
-                    bytes += frame.len();
-                    if recent.len() >= 100 || bytes > 512 * 1024 {
-                        return Err(invalid());
-                    }
-                    recent.push_back((now, frame.len()));
                     if let Some(id) = id {
                         let mut inbound = self.inbound.lock().unwrap();
                         if inbound.contains(&id) && first & 8 != 0 {
@@ -123,6 +140,7 @@ async fn writer<W: AsyncWrite + Unpin>(
     mut controls: mpsc::Receiver<Control>,
     mut acks: mpsc::Receiver<u16>,
     inbound: &Mutex<HashSet<u16>>,
+    writing: &AtomicBool,
 ) -> io::Result<()> {
     let mut outstanding = HashMap::new();
     let mut next = 0u16;
@@ -139,7 +157,9 @@ async fn writer<W: AsyncWrite + Unpin>(
             }
             Some(control) = controls.recv() => {
                 let (op,data)=(control.op,&control.bytes);
+                writing.store(true,Ordering::Relaxed);
                 send(w,ws,op,data,&[]).await?;
+                writing.store(false,Ordering::Relaxed);
                 if let (2,[0x40,_,a,b,_]) = (op,data.as_slice()) {
                     inbound.lock().unwrap().remove(&u16::from_be_bytes([*a,*b]));
                 }
@@ -150,7 +170,9 @@ async fn writer<W: AsyncWrite + Unpin>(
                     if !outstanding.contains_key(&next) { break next }
                 });
                 let prefix = packet::prefix(d.topic,d.bytes.len(),id);
+                writing.store(true,Ordering::Relaxed);
                 send(w,ws,2,&prefix,&d.bytes).await?;
+                writing.store(false,Ordering::Relaxed);
                 if let Some(id) = id {
                     if outstanding.is_empty() { progress = Instant::now() }
                     outstanding.insert(id,d);
@@ -178,11 +200,23 @@ pub async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     };
     let mut close_ws = false;
     let mut reason = None;
+    let writing = AtomicBool::new(false);
     let traffic = async {
+        writing.store(true, Ordering::Relaxed);
         send(&mut w, ws, 2, &packet::connack(0), &[]).await?;
+        writing.store(false, Ordering::Relaxed);
+        let read = reader.run(&mut input);
+        tokio::pin!(read);
         tokio::select! {
-            result = reader.run(&mut input) => result,
-            result = writer(&mut w,ws,&mut session.queue,controls,rx,&reader.inbound) => result.map(|_|true),
+            biased;
+            result = &mut read => result,
+            result = writer(&mut w,ws,&mut session.queue,controls,rx,&reader.inbound,&writing) => {
+                // Preserve a clean DISCONNECT already buffered by TLS.
+                match timeout(Duration::from_millis(10),&mut read).await{
+                    Ok(Ok(will))=>Ok(will),
+                    _=>result.map(|_|true),
+                }
+            }
         }
     };
     let will = tokio::select! {
@@ -198,6 +232,7 @@ pub async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         result = traffic => match result {
             Ok(will) => { close_ws = ws; will }
             Err(e) => {
+                crate::stats::count(&crate::stats::LOSS);
                 close_ws = ws && e.kind() == io::ErrorKind::ConnectionAborted;
                 true
             }
@@ -209,6 +244,9 @@ pub async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .router
         .finish(session.key, session.generation, will);
     let _ = timeout(Duration::from_millis(300), async {
+        if writing.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if let Some(code) = reason {
             send(&mut w, ws, 2, &[0xe0, 2, code, 0], &[]).await?;
         }
@@ -249,7 +287,7 @@ mod tests {
     async fn qos_window_waits_for_matching_acks() {
         let mut router = Router::default();
         let key = (NO_SESSION, NO_SESSION);
-        let g = router.begin(key).unwrap();
+        let g = router.begin(key);
         let header = FrameHeader {
             kind: FrameKind::Gone,
             session: NO_SESSION,
@@ -280,7 +318,16 @@ mod tests {
         let (_controls, rx) = mpsc::channel(100);
         let (acks, ack_rx) = mpsc::channel(100);
         let task = tokio::spawn(async move {
-            writer(&mut w, false, &mut s.queue, rx, ack_rx, &Mutex::default()).await
+            writer(
+                &mut w,
+                false,
+                &mut s.queue,
+                rx,
+                ack_rx,
+                &Mutex::default(),
+                &AtomicBool::new(false),
+            )
+            .await
         });
         for id in 1..=101 {
             if id == 101 {
@@ -300,5 +347,151 @@ mod tests {
             task.await.unwrap().unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
+    }
+    #[tokio::test]
+    async fn packet_ids_wrap_over_one_held() {
+        let mut router = Router::default();
+        let key = (NO_SESSION, NO_SESSION);
+        let g = router.begin(key);
+        let header = FrameHeader {
+            kind: FrameKind::Gone,
+            session: NO_SESSION,
+            counter: 1,
+        };
+        let mut s = router
+            .install(
+                key,
+                g,
+                Grant {
+                    auth_time: 0,
+                    expiry: u64::MAX,
+                    version: "1".into(),
+                    checked: Instant::now(),
+                },
+                header,
+            )
+            .unwrap();
+        router.subscribe(key, g, true);
+        let topic = Topic::All {
+            account: key.0,
+            from: key.1,
+        };
+        let (mut w, mut r) = tokio::io::duplex(65536);
+        let (_c, rx) = mpsc::channel(100);
+        let (acks, ack_rx) = mpsc::channel(100);
+        tokio::spawn(async move {
+            let _ = writer(
+                &mut w,
+                false,
+                &mut s.queue,
+                rx,
+                ack_rx,
+                &Mutex::default(),
+                &AtomicBool::new(false),
+            )
+            .await;
+        });
+        let n = packet::prefix(topic, 26, Some(1)).len();
+        for i in 0..70000u32 {
+            router.route(topic, header.to_bytes().into(), true);
+            let mut b = vec![0; n + 26];
+            r.read_exact(&mut b).await.unwrap();
+            let id = u16::from_be_bytes([b[n - 3], b[n - 2]]);
+            if i != 4 {
+                acks.send(id).await.unwrap()
+            }
+            assert_ne!(id, 0);
+            if i > 4 {
+                assert_ne!(id, 5)
+            }
+            if i == 65535 {
+                assert_eq!(id, 1)
+            }
+        }
+    }
+    #[test]
+    fn reliable_overflow_disconnects_the_reader() {
+        let mut router = Router::default();
+        let key = (NO_SESSION, NO_SESSION);
+        let g = router.begin(key);
+        let header = FrameHeader {
+            kind: FrameKind::Gone,
+            session: NO_SESSION,
+            counter: 1,
+        };
+        let s = router
+            .install(
+                key,
+                g,
+                Grant {
+                    auth_time: 0,
+                    expiry: u64::MAX,
+                    version: "1".into(),
+                    checked: Instant::now(),
+                },
+                header,
+            )
+            .unwrap();
+        router.subscribe(key, g, true);
+        let mut n = 0;
+        while *s.stop.borrow() == 0 && n < 802 {
+            router.route(
+                Topic::All {
+                    account: key.0,
+                    from: key.1,
+                },
+                header.to_bytes().into(),
+                true,
+            );
+            n += 1
+        }
+        assert_eq!(n, 801);
+        assert_eq!(*s.stop.borrow(), 0x97);
+    }
+
+    #[tokio::test]
+    async fn small_frames_use_one_write_on_each_carrier() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+        #[derive(Default)]
+        struct Recorder(Vec<Vec<u8>>);
+        impl AsyncWrite for Recorder {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.0.push(bytes.to_vec());
+                Poll::Ready(Ok(bytes.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        for ws in [false, true] {
+            let mut w = Recorder::default();
+            let prefix = packet::prefix(
+                Topic::All {
+                    account: NO_SESSION,
+                    from: NO_SESSION,
+                },
+                100,
+                None,
+            );
+            send(&mut w, ws, 2, &prefix, &[42; 100]).await.unwrap();
+            let mut expected = if ws {
+                stream::header(2, prefix.len() + 100)
+            } else {
+                Vec::new()
+            };
+            expected.extend(prefix);
+            expected.extend([42; 100]);
+            assert_eq!(w.0, [expected]);
+        }
     }
 }

@@ -12,7 +12,7 @@ pub mod queue;
 pub mod relay;
 pub mod signing;
 pub mod storage;
-pub mod version;
+pub use chord_version as version;
 
 mod auth;
 mod feed;
