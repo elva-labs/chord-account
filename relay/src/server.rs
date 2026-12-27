@@ -54,6 +54,18 @@ impl Rate {
     }
 }
 
+/// What a cgroup holds that the kernel cannot simply take back. Only a
+/// cgroup with a memory limit is this service's own.
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_bytes(max: &str, current: &str, stat: &str) -> Option<u64> {
+    max.trim().parse::<u64>().ok()?;
+    let cache = stat
+        .lines()
+        .find_map(|l| l.strip_prefix("inactive_file ")?.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    Some(current.trim().parse::<u64>().ok()?.saturating_sub(cache))
+}
+
 #[cfg(target_os = "linux")]
 fn memory_bytes() -> Option<u64> {
     // Unified cgroup v2 accounts for the service including socket memory.
@@ -63,10 +75,16 @@ fn memory_bytes() -> Option<u64> {
             s.lines()
                 .find_map(|l| l.strip_prefix("0::").map(str::to_owned))
         });
-    if let Some(path) = path.filter(|p| p.ends_with(".service")) {
-        return std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.current"))
-            .ok()
-            .and_then(|n| n.trim().parse::<u64>().ok());
+    if let Some(path) = path {
+        let read = |name| std::fs::read_to_string(format!("/sys/fs/cgroup{path}/{name}")).ok();
+        if let (Some(max), Some(current), Some(stat)) = (
+            read("memory.max"),
+            read("memory.current"),
+            read("memory.stat"),
+        ) && let Some(bytes) = cgroup_bytes(&max, &current, &stat)
+        {
+            return Some(bytes);
+        }
     }
     // Outside a dedicated service the cgroup can include unrelated processes.
     std::fs::read_to_string("/proc/self/status")
@@ -389,6 +407,14 @@ mod tests {
             assert_eq!(limits.acquire(ip).is_some(), n <= 5);
         }
         assert!(limits.acquire("2001:db8:0:2::1".parse().unwrap()).is_some());
+    }
+
+    #[test]
+    fn only_a_limited_cgroup_counts_and_without_its_file_cache() {
+        let stat = "anon 5\ninactive_file 300\nactive_file 20\n";
+        assert_eq!(cgroup_bytes("734003200\n", "1000\n", stat), Some(700));
+        assert_eq!(cgroup_bytes("734003200\n", "1000\n", ""), Some(1000));
+        assert_eq!(cgroup_bytes("max\n", "1000\n", stat), None);
     }
 
     #[tokio::test(start_paused = true)]
