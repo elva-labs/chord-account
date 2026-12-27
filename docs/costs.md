@@ -303,6 +303,45 @@ The relay has no cap per account. Chord keeps a connection to 409,600 bytes a se
 
 Three CloudWatch alarms on IoT's publish and connect rates are $0.10 each, $0.30 a month, from when the relay is deployed, whether or not it is on for any account; the fixed totals above do not include them. The budget in AWS Budgets has no actions and costs nothing, and the SNS topics cost nothing at the volume of alarms. An idle authorizer and a certificate from ACM cost nothing. The IoT domain configuration's price was not looked up.
 
+## A relay on Lightsail
+
+The [proposed relay](own-relay.md) keeps IoT Core as backup. These estimates cover dev before tickets.
+
+Prices checked 27 December 2026. Use USD before tax, a full month, one stage and no promotional credits. [Lightsail pricing](https://aws.amazon.com/lightsail/pricing/), the [CPU tables](https://docs.aws.amazon.com/lightsail/latest/userguide/baseline-cpu-performance.html) and the [transfer examples](https://docs.aws.amazon.com/lightsail/latest/userguide/amazon-lightsail-faq-data-transfer-allowance.html) give these public IPv4 Linux bundles in [Stockholm](https://docs.aws.amazon.com/lightsail/latest/userguide/understanding-regions-and-availability-zones-in-amazon-lightsail.html).
+
+| Bundle | Monthly | RAM | SSD | Transfer | Two vCPUs, sustained average |
+|---|---:|---:|---:|---:|---:|
+| nano_3_0 | $5 | 512 MB | 20 GB | 1 TB | 5% |
+| micro_3_0 | $7 | 1 GB | 40 GB | 2 TB | 10% |
+
+The $5 machine cannot fit the proposed memory ceiling. Even the $7 machine can sustain only about 0.2 CPU cores across both vCPUs without drawing on burst capacity. No MQTT throughput follows from that number. [Regional defaults](https://docs.aws.amazon.com/general/latest/gr/lightsail.html) are 20 instance vCPUs and five static IPs. Reserve room for replacement. An [attached static IPv4](https://docs.aws.amazon.com/lightsail/latest/userguide/understanding-static-ip-addresses-in-amazon-lightsail.html) costs nothing extra. Both directions consume transfer. Allowances pool by region and bundle. Only chargeable outbound traffic beyond the pool costs extra, $0.09/GB here. A rebuild does not reset usage. Use decimal GB and TB for planning.
+
+### Traffic on Lightsail
+
+The [Chord 1166](https://github.com/elva-labs/chord/issues/1166) local 60 s experiments at `0c1dfca6e` with drain measured 144,120 IoT units per visible receiver-hour, 142,320 hidden, 14,400 watch-only and zero idle publishes after discovery. A lost receiver still generated 35,160 units/h of undelivered traffic. A matched stream is about 20 incoming publishes/s including repair ACKs and 20 deliveries/s. A unit is a started 5 KiB per leg. It does not reveal wire bytes. The reported aggregate 3.4 units/s and the historical runaway are unsuitable as per-user averages.
+
+Use the [Developer](#the-relay) example of 396 connected device-hours and 15 driving hours per user per month. Model every driving hour as a stream with one recipient. Assume 500 bytes per leg on average including MQTT, TLS and network overhead, and another 120 MB/month for idle traffic, handshakes, authorization, retries and discovery. That gives 15 × 3,600 × 40 × 500 + 120,000,000 = 1.20 GB per user. At 1,000 bytes per leg it becomes 2.28 GB. At 60 hours and 500 bytes it is 4.44 GB before increasing the idle allowance. Measure both directions and size percentiles including bulk transfers before extrapolating.
+
+### Estimated bill
+
+Use [Stockholm Lambda](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSLambda/current/eu-north-1/index.json) at $0.20 per million requests and $0.0000133334 per arm64 GB-second, and [DynamoDB](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonDynamoDB/current/eu-north-1/index.json) at $0.1345/$0.67 per million standard read/write units.
+
+For each user allow 396 × 60 = 23,760 device rechecks and 396 × 5 = 1,980 admissions a month. Assume four strong read units per device as above and one for the switch per request. With batches of 100, that is 238 recheck requests per user on a busy server. At 256 MiB allow 200 ms per batch and 20 ms per admission. Reads cost $0.0141 per user and Lambda about $0.0007. Budget $0.015 per user. Partial batches cost more per device. Measure their duration and fill during the dev test.
+
+Allow $1 per stage for monitoring and light use. A one-second 512 MiB probe each minute costs about $0.30 over 30 days. One short check each minute at 256 MiB and 20 ms costs about $0.012 plus reads. The existing three IoT alarms cost $0.30. The balance is an estimate for DNS, metrics, parameters and logs. Verify against billing. [ACM pricing](https://aws.amazon.com/certificate-manager/pricing/) lists exportable public certificates and the first 10,000 export calls monthly at no charge. Exclude the shared hosted zone, existing account traffic, build runners, temporary replacement hosts, attacks and actual fallback hours. Before production add the extra GET requests for tickets at the account rates above, about 1,980 per user per month at five renewals an hour less any GETs already counted.
+
+| Users | Transfer | Host | Control and checks | Estimated monthly total |
+|---:|---:|---:|---:|---:|
+| 1 | 1.2 GB | $7 | $1.02 | $8.02 |
+| 100 | 120 GB | $7 | $2.50 | $9.50 |
+| 1,000 | 1,200 GB | $7 | $16.00 | $23.00 |
+
+These are single-node prices conditional on passing load tests. Add $7 for another full-month instance plus its monitoring. Keeping dev running alongside production incurs its own fixed cost. At 2.28 TB on one host, up to 280 GB of chargeable excess would cost $25.20. Scale before reaching it.
+
+During fallback [IoT metering](https://aws.amazon.com/iot-core/pricing/) and [Stockholm prices](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSIoT/current/eu-north-1/index.json) add $1.20 per million message units for the first billion, about $0.173 per visible stream-hour ($4.15 per continuous day) or $17.29 for 100 streams for an hour, plus connection minutes, authorization, extra discovery and ticket renewal. Budget alarms do not stop spending. At 100 simultaneous streams the [Stockholm defaults](https://docs.aws.amazon.com/general/latest/gr/iot-core.html) of 2,000 publishes/s each way are already full. CONNECT and DeleteConnection each allow 100/s per AWS account and one/s per client ID. Verify headroom for reconnects, API limits and authorizer concurrency (currently ten when reserved) and obtain quota increases before expanding rollout.
+
+At 1,000 users over 720 hours the model averages 550 connected sockets and about 21 streams. A single sender at 409,600 bytes/s with one receiver for 30 days accounts for 2.12 TB before overhead. The first version has no monthly cutoff.
+
 ## Free tier
 
 | Service | Free each month | What it covers |
