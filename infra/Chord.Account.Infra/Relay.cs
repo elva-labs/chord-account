@@ -100,7 +100,7 @@ internal sealed class Relay : Construct
             };
             var check = new ServiceFunction(this, "Check", new ServiceFunctionProps(
                 "Chord account relay check", codePath, MemorySize: 256, Timeout: Duration.Seconds(4),
-                ReservedConcurrency: 10, environment));
+                ReservedConcurrency: settings.ReserveRelayCheck ? 10 : null, environment));
             check.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
                 Attributes("ACCOUNT#*", AuthorizerAttributes));
             AllowTickets(check, settings);

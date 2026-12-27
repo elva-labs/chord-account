@@ -8,16 +8,17 @@ import ssl
 import time
 from datetime import datetime, timezone
 
-from policy import decide, drain, message, notify, observe, warnings
+import boto3
+from botocore.config import Config
+
+from policy import decide, drain, message, observe, warnings
 
 ENV = os.environ
 KEY = {"pk": {"S": "RELAY"}, "sk": {"S": "SWITCH"}}
 
 
 def client(name, **options):
-    import boto3
-    from botocore.config import Config
-    return boto3.client(name, config=Config(connect_timeout=2, read_timeout=4,
+    return boto3.client(name, config=Config(connect_timeout=2, read_timeout=10 if name == "lambda" else 4,
                         retries={"total_max_attempts": 1}), **options)
 
 
@@ -46,12 +47,13 @@ def read(db):
             raise ValueError()
         state.update(destination=item["destination"]["S"], revision=int(item["revision"]["N"]),
                      sequence=int(item.get("serialNo", {"N": "0"})["N"]))
-        if state["destination"] not in ("iot", "own") or min(state["revision"], state["sequence"]) < 0:
+        if (state["destination"] not in ("iot", "own") or state["sequence"] < 0
+                or not 0 <= state["revision"] < 2**53):
             raise ValueError()
     except (ValueError, KeyError, TypeError, AttributeError):
         # Only the operator can repair this. Compare the observed fields again in the writer.
         raw = item.get("revision", {}).get("N", "")
-        return dict(destination="invalid", revision=int(raw) if raw.isdecimal() else 0,
+        return dict(destination="invalid", revision=int(raw) if raw.isdecimal() and int(raw) < 2**53 else 0,
                     sequence=0, repair=json.dumps(item, default=binary))
     return state
 
@@ -155,7 +157,7 @@ def monitor(event, context):
         samples = {}
         result = run(event, samples)
         # A committed operator move succeeded even when the next minute must retry mail.
-        if not event.get("destination") and (samples.get("MailPending") or samples.get("TelemetryFailed")):
+        if not event.get("destination") and samples.get("MailPending"):
             raise RuntimeError()
         return result
     except Exception:
@@ -229,23 +231,33 @@ def run(event, metrics):
             metrics["WriteFailed"] = 1
             raise
 
+    # Persist a claim in the same conditional write as a move. A lost
+    # acknowledgement cannot cause a publish on every subsequent run.
+    mail = state.get("mail", [])
+    due = [entry for entry in mail if len(entry) == 3 or now - entry[3] >= 900]
+    for entry in due:
+        entry[3:] = [now]
     if state != original and not save(original["revision"]):
         return False
 
-    def publish(event):
+    changed = False
+    if due:
         try:
-            if not confirmed():
-                raise RuntimeError()
-            client("sns").publish(TopicArn=ENV["TOPIC"], Subject=f"Chord relay {ENV['STAGE']}",
-                                  Message=message(ENV["STAGE"], event, cost))
-            return True
+            if confirmed():
+                for entry in due:
+                    client("sns").publish(TopicArn=ENV["TOPIC"], Subject=f"Chord relay {ENV['STAGE']}",
+                                          Message=message(ENV["STAGE"], entry[:3], cost))
+                    mail.remove(entry)
+                    changed = True
+            else:
+                # No publish was attempted. Check for confirmation next minute.
+                for entry in due:
+                    del entry[3:]
+                changed = True
         except Exception:
-            metrics["MailPending"] = 1
-            return False
-
-    before = len(state.get("mail", []))
-    notify(state, publish)
-    changed = before != len(state.get("mail", []))
+            pass
+    if mail:
+        metrics["MailPending"] = 1
     if state.get("drain"):
         executor.invoke(FunctionName=ENV["DRAIN"], InvocationType="Event",
                         Payload=json.dumps({"revision": state["revision"]}).encode())

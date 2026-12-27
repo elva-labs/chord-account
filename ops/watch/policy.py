@@ -66,13 +66,6 @@ def message(stage, event, cost):
     return f"{prefix} moved to IoT Core ({reason}). IoT Core now charges per message."
 
 
-def notify(state, send):
-    while state.get("mail"):
-        if not send(state["mail"][0]):
-            return
-        state["mail"].pop(0)
-
-
 def drain(revision, current, pages, delete, sleep):
     for index in range(2):
         if index:
@@ -86,9 +79,12 @@ def drain(revision, current, pages, delete, sleep):
                 delete(device)
                 sleep(0.021)
 
+
 def warnings(state, now, samples, failed_over):
     active = set(state.get("warnings", []))
+    last = state.get("warned", {})
     readings = {
+        "instance telemetry unavailable": samples.get("TelemetryFailed", 0),
         "instance or public health check down": samples["InstanceDown"],
         "memory limit reached": samples.get("MemoryLimit", 0),
     }
@@ -103,7 +99,11 @@ def warnings(state, now, samples, failed_over):
             active.discard(condition)
         elif condition not in active:
             active.add(condition)
-            new.append(condition)
+            if now - last.get(condition, -3600) >= 3600:
+                last[condition] = now
+                new.append(condition)
+    if last:
+        state["warned"] = last
     if active or "warnings" in state:
         state["warnings"] = sorted(active)
     if new:

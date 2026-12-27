@@ -58,6 +58,8 @@ pub trait Check: Send + Sync + 'static {
 }
 
 pub struct Https {
+    admissions: tokio::sync::Semaphore,
+    resume: std::sync::Mutex<tokio::time::Instant>,
     client: reqwest::Client,
     url: reqwest::Url,
     secret: reqwest::header::HeaderValue,
@@ -85,9 +87,21 @@ impl Https {
             .ok()?;
         Some(Self {
             url,
+            admissions: tokio::sync::Semaphore::new(4),
+            resume: std::sync::Mutex::new(tokio::time::Instant::now()),
             client,
             secret,
         })
+    }
+    fn throttled(&self) {
+        *self.resume.lock().unwrap() = tokio::time::Instant::now() + Duration::from_secs(1);
+    }
+    // Leave room for rechecks and the monitor during reconnect bursts.
+    fn admission(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        if tokio::time::Instant::now() < *self.resume.lock().unwrap() {
+            return None;
+        }
+        self.admissions.try_acquire().ok()
     }
     async fn post<T: DeserializeOwned>(&self, r: Request<'_>) -> Option<T> {
         let mut response = self
@@ -98,6 +112,9 @@ impl Https {
             .send()
             .await
             .ok()?;
+        if response.status() == 429 {
+            self.throttled();
+        }
         if response.status() != 200 {
             return None;
         }
@@ -113,6 +130,7 @@ impl Https {
 }
 impl Check for Https {
     async fn admit(&self, r: Admit<'_>) -> Option<Admission> {
+        let _permit = self.admission()?;
         self.post(Request::Admit(r)).await
     }
     async fn recheck(&self, r: Recheck<'_>) -> Option<Decisions> {
@@ -124,6 +142,18 @@ impl Check for Https {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_pressure_and_throttling_are_temporary() {
+        let check = Https::new("https://example.invalid/", &"x".repeat(32)).unwrap();
+        let held: Vec<_> = (0..4).map(|_| check.admission().unwrap()).collect();
+        assert!(check.admission().is_none());
+        drop(held);
+        check.throttled();
+        assert!(check.admission().is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(check.admission().is_some());
+    }
 
     #[test]
     fn check_contract() {

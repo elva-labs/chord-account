@@ -6,8 +6,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).parent / "watch"))
-import handlers
-from policy import decide, drain, message, notify, observe, warnings
+with patch.dict(sys.modules, {"boto3": Mock(), "botocore": Mock(), "botocore.config": Mock()}):
+    import handlers
+from policy import decide, drain, message, observe, warnings
 
 
 class Clock:
@@ -113,13 +114,19 @@ class Probe(unittest.TestCase):
     def test_refused_mail_survives_daily_and_return(self):
         c = Clock()
         c.outage()
-        notify(c.state, lambda event: False)
         c.sleep(86400)
         c.minutes(31)
-        sent = []
-        notify(c.state, lambda event: not sent.append(event[0]))
-        self.assertEqual(sent, ["iot", "daily", "own"])
-        self.assertFalse(c.state["mail"])
+        self.assertEqual([entry[0] for entry in c.state["mail"]], ["iot", "daily", "own"])
+
+    def test_alternating_warnings_are_limited(self):
+        state = {}
+        for minute in range(60):
+            warnings(state, minute * 60, dict(InstanceDown=minute % 2, MemoryLimit=minute % 2,
+                                              TelemetryFailed=minute % 2), False)
+        self.assertEqual(len(state["mail"]), 1)
+        warnings(state, 3600, dict(InstanceDown=0), False)
+        warnings(state, 3660, dict(InstanceDown=1), False)
+        self.assertEqual(len(state["mail"]), 2)
 
     def test_two_passes_and_revision_stop(self):
         c = Clock()
@@ -134,6 +141,14 @@ class Probe(unittest.TestCase):
 
 
 class SwitchReader(unittest.TestCase):
+    @patch.dict(handlers.ENV, TABLE="table")
+    def test_oversized_revision_does_not_seed_repair(self):
+        db = Mock()
+        db.get_item.return_value = {"Item": {"destination":{"S":"own"}, "revision":{"N":str(2**65)}}}
+        state = handlers.read(db)
+        self.assertEqual((state["destination"], state["revision"]), ("invalid", 0))
+        self.assertIn(str(2**65), state["repair"])
+
     @patch.dict(handlers.ENV, TABLE="table")
     def test_bad_field_is_compared_without_logging_or_losing_its_type(self):
         db = Mock()
@@ -196,14 +211,31 @@ class Monitor(unittest.TestCase):
         self.clock.sleep(60)
         self.clock.state.update(saved[0])
         self.assertTrue(handlers.run({}, metrics))
+        self.assertEqual(sns.publish.call_count, 1)
+        self.clock.sleep(840)
+        self.assertTrue(handlers.run({}, {}))
         self.assertEqual(sns.publish.call_count, 2)
         self.assertEqual(sns.publish.call_args_list[0], sns.publish.call_args_list[1])
         self.assertEqual(saved[-1]["mail"], [])
 
+    def test_failed_acknowledgement_does_not_resend_each_minute(self):
+        executor = self.api["lambda"]
+        executor.invoke.side_effect = [{"Payload": io.BytesIO(b"true")}, RuntimeError()]
+        with self.assertRaises(RuntimeError):
+            handlers.run({}, {})
+        self.clock.state.update(json.loads(executor.invoke.call_args_list[0].kwargs["Payload"])["state"])
+        handlers.health.return_value = ""
+        executor.invoke.side_effect = RuntimeError()
+        for _ in range(14):
+            self.clock.sleep(60)
+            with self.assertRaises(RuntimeError):
+                handlers.run({}, {})
+        self.api["sns"].publish.assert_called_once()
+
     def test_unconfirmed_mail_stays_queued_and_prevents_return(self):
         sns = self.api["sns"]
         sns.get_topic_attributes.return_value["Attributes"]["SubscriptionsConfirmed"] = "0"
-        self.api["lambda"].invoke.return_value = {"Payload": io.BytesIO(b"true")}
+        self.api["lambda"].invoke.side_effect = lambda **kw: {"Payload": io.BytesIO(b"true")}
         samples = {}
         handlers.run({}, samples)
         self.assertEqual(samples["MailPending"], 1)
@@ -215,7 +247,7 @@ class Monitor(unittest.TestCase):
         sns = self.api["sns"]
         sns.get_topic_attributes.return_value["Attributes"]["SubscriptionsConfirmed"] = "0"
         executor = self.api["lambda"]
-        executor.invoke.return_value = {"Payload": io.BytesIO(b"true")}
+        executor.invoke.side_effect = lambda **kw: {"Payload": io.BytesIO(b"true")}
         self.assertTrue(handlers.monitor(dict(destination="iot", revision=3), None))
         saved = json.loads(executor.invoke.call_args.kwargs["Payload"])["state"]
         self.assertEqual(saved["mail"][0][0], "iot")

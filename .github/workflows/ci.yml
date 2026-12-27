@@ -168,7 +168,7 @@ jobs:
             ! grep -rq DUMMY cdk.out || exit 1
           done
           npx cdk synth --ci -c stage=dev -c domain=chord-dev.example.com -c githubClientId=Iv1.example \
-            -c relayProbe=true -c ownRelay=true -c pushProof=true
+            -c relayProbe=true -c ownRelay=true -c pushProof=true -c reserveRelayCheck=true
           npx cdk synth --ci -c stage=dev -c domain=chord-dev.example.com -c githubClientId=Iv1.example \
             -c ownRelay=true -c deployRole=arn:aws:iam::123456789012:role/chord-account-deploy
           npx cdk synth --ci -c stage=dev -c ownRelay=true -c relayTickets=true -c requireRelayTickets=true -c minRelayChordVersion=1.2.3

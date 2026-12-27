@@ -651,7 +651,7 @@ internal static partial class Checks
         foreach (var (name, grants, timeout, reserved, roleName) in expected)
         {
             var function = main.Named($"{name}Function")["Properties"]!;
-            var concurrency = settings.ReserveConcurrency || name == "RelayCheck" ? reserved : null;
+            var concurrency = (name == "RelayCheck" ? settings.ReserveRelayCheck : settings.ReserveConcurrency) ? reserved : null;
             Require(
                 Text(function["Runtime"]) == "provided.al2023"
                     && function["Architectures"]!.ToJsonString() == """["arm64"]"""
