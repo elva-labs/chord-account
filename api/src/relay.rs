@@ -23,7 +23,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 const HINT_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
-pub enum Relay {
+enum Broker {
     /// No relay is deployed, so there is no connection to end.
     None,
     Iot(aws_sdk_iotdataplane::Client),
@@ -40,10 +40,109 @@ pub type Published = Vec<(String, Vec<u8>)>;
 pub struct Connections {
     ended: Arc<Mutex<Vec<String>>>,
     published: Arc<Mutex<Published>>,
+    commands: Arc<Mutex<Vec<serde_json::Value>>>,
     failing: Arc<Mutex<bool>>,
 }
 
+mod command;
+use command::Commands;
+
+#[derive(Debug, Clone)]
+pub struct Relay {
+    iot: Broker,
+    own: Option<Arc<Commands>>,
+}
+
+impl Relay {
+    pub const NONE: Self = Self {
+        iot: Broker::None,
+        own: None,
+    };
+
+    pub fn iot(client: aws_sdk_iotdataplane::Client) -> Self {
+        Self {
+            iot: Broker::Iot(client),
+            own: None,
+        }
+    }
+
+    pub fn memory(log: Connections) -> Self {
+        Self {
+            iot: Broker::Memory(log.clone()),
+            own: Some(Arc::new(Commands::Memory(log))),
+        }
+    }
+
+    pub fn with_commands(
+        mut self,
+        host: &str,
+        parameter: String,
+        ssm: aws_sdk_ssm::Client,
+    ) -> Self {
+        match command::Client::new(host, parameter, ssm) {
+            Ok(client) => self.own = Some(Arc::new(Commands::Http(client))),
+            Err(_) => tracing::warn!("relay command client unavailable"),
+        }
+        self
+    }
+
+    pub async fn end(&self, account: &Id, devices: &[Id]) {
+        self.committed(account, devices, None).await;
+    }
+
+    pub(crate) async fn committed(&self, account: &Id, devices: &[Id], position: Option<u64>) {
+        if devices.is_empty() && position.is_none() {
+            return;
+        }
+        let hint = async {
+            if let Some(position) = position {
+                self.iot.feed(account, position).await;
+            }
+        };
+        let Some(own) = &self.own else {
+            hint.await;
+            self.iot.end(devices).await;
+            return;
+        };
+        let calls = async {
+            tokio::join!(
+                self.iot.end(devices),
+                hint,
+                own.end(account, devices),
+                async {
+                    if let Some(position) = position {
+                        own.feed(account, position).await;
+                    }
+                }
+            );
+        };
+        if tokio::time::timeout(HINT_TIMEOUT, calls).await.is_err() {
+            tracing::warn!("relay calls timed out");
+        }
+    }
+
+    pub async fn mail(&self, account: &Id, device: &Id) {
+        let hint = self.iot.mail(account, device);
+        let Some(own) = &self.own else {
+            return hint.await;
+        };
+        let calls = async {
+            tokio::join!(hint, own.mail(account, device));
+        };
+        if tokio::time::timeout(HINT_TIMEOUT, calls).await.is_err() {
+            tracing::warn!("relay hints timed out");
+        }
+    }
+}
+
 impl Connections {
+    pub fn commands(&self) -> Vec<serde_json::Value> {
+        self.commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn ended(&self) -> Vec<String> {
         self.ended
             .lock()
@@ -64,7 +163,7 @@ impl Connections {
     }
 }
 
-impl Relay {
+impl Broker {
     /// Ends the connections of `devices`, whose client ids are their ids,
     /// all at once. The broker publishes each one's will, so the others
     /// learn it is gone.
@@ -113,7 +212,7 @@ impl Relay {
     }
 }
 
-impl Relay {
+impl Broker {
     /// Tells `computer` that a message waits for it, with a `mail` frame on
     /// its own topic.
     pub async fn mail(&self, account: &Id, computer: &Id) {
@@ -226,8 +325,38 @@ mod tests {
     const FAILED: &str = "HTTP/1.1 500 Internal Server Error\r\nx-amzn-ErrorType: InternalFailureException\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
 
     #[tokio::test]
+    async fn a_stalled_iot_endpoint_does_not_hold_back_commands() {
+        let log = Connections::default();
+        let relay = Relay {
+            iot: Broker::Iot(client(&endpoint(None))),
+            own: Some(Arc::new(Commands::Memory(log.clone()))),
+        };
+        let account = Id::from([1; 16]);
+        let device = Id::from([2; 16]);
+        let devices = [device];
+        let calls = relay.committed(&account, &devices, Some(42));
+        tokio::pin!(calls);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut calls)
+                .await
+                .is_err()
+        );
+        let commands = log.commands();
+        assert!(
+            commands
+                .contains(&serde_json::json!({"op":"end","account":account,"devices":[device]}))
+        );
+        assert!(
+            commands.contains(&serde_json::json!({"op":"hint","account":account,"position":42}))
+        );
+        tokio::time::timeout(Duration::from_millis(1500), calls)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn an_endpoint_that_never_answers_is_left_after_the_timeout() {
-        let relay = Relay::Iot(client(&endpoint(None)));
+        let relay = Broker::Iot(client(&endpoint(None)));
         let devices: Vec<Id> = (1..=5).map(|n| Id::from([n; 16])).collect();
         let started = Instant::now();
         relay.end(&devices).await;
@@ -247,7 +376,7 @@ mod tests {
             body.len()
         );
         for response in [FAILED.to_owned(), named] {
-            let relay = Relay::Iot(client(&endpoint(Some(response))));
+            let relay = Broker::Iot(client(&endpoint(Some(response))));
             let started = Instant::now();
             relay.end(&[device, Id::from([2; 16])]).await;
             assert!(started.elapsed() < CALL_TIMEOUT * 2);
@@ -282,7 +411,7 @@ mod tests {
                         .build(),
                 )
                 .build();
-            let relay = Relay::Iot(aws_sdk_iotdataplane::Client::from_conf(config));
+            let relay = Broker::Iot(aws_sdk_iotdataplane::Client::from_conf(config));
             let (log, _guard) = Log::start();
             relay.end(&[device]).await;
             relay.mail(&account, &device).await;
@@ -318,19 +447,19 @@ mod tests {
     #[tokio::test]
     async fn the_memory_relay_records_or_fails() {
         let connections = Connections::default();
-        let relay = Relay::Memory(connections.clone());
+        let relay = Broker::Memory(connections.clone());
         let (a, b) = (Id::from([1; 16]), Id::from([2; 16]));
         relay.end(&[a]).await;
         connections.fail(true);
         relay.end(&[b]).await;
         assert_eq!(connections.ended(), [a.to_string()]);
-        Relay::None.end(&[a, b]).await;
+        Broker::None.end(&[a, b]).await;
     }
 
     #[tokio::test]
     async fn a_hint_is_a_header_on_the_computer_s_own_topic() {
         let connections = Connections::default();
-        let relay = Relay::Memory(connections.clone());
+        let relay = Broker::Memory(connections.clone());
         let (account, computer) = (Id::from([1; 16]), Id::from([2; 16]));
         relay.mail(&account, &computer).await;
         connections.fail(true);
@@ -341,13 +470,13 @@ mod tests {
             connections.published(),
             [(format!("chord/v1/{account}/{computer}/server"), frame)]
         );
-        Relay::None.mail(&account, &computer).await;
+        Broker::None.mail(&account, &computer).await;
     }
 
     #[tokio::test]
     async fn a_nudge_carries_the_feed_position_to_every_device() {
         let connections = Connections::default();
-        let relay = Relay::Memory(connections.clone());
+        let relay = Broker::Memory(connections.clone());
         let account = Id::from([1; 16]);
         relay.feed(&account, 0x0102).await;
         let mut frame = vec![0; 26];
@@ -363,9 +492,9 @@ mod tests {
     async fn a_hint_does_not_hold_its_request_up() {
         let (account, computer) = (Id::from([1; 16]), Id::from([2; 16]));
         let started = Instant::now();
-        let silent = Relay::Iot(client(&endpoint(None)));
+        let silent = Broker::Iot(client(&endpoint(None)));
         silent.mail(&account, &computer).await;
-        let failing = Relay::Iot(client(&endpoint(Some(FAILED.to_owned()))));
+        let failing = Broker::Iot(client(&endpoint(Some(FAILED.to_owned()))));
         failing.mail(&account, &computer).await;
         assert!(started.elapsed() < HINT_TIMEOUT * 3);
     }

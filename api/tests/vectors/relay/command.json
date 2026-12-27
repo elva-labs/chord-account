@@ -1,0 +1,14 @@
+[
+  {
+    "request": {"op":"end","account":"oKCgoKCgoKCgoKCgoKCgoA","devices":["AQEBAQEBAQEBAQEBAQEBAQ","AgICAgICAgICAgICAgICAg"]},
+    "status": 200
+  },
+  {
+    "request": {"op":"hint","account":"oKCgoKCgoKCgoKCgoKCgoA","position":258},
+    "status": 200
+  },
+  {
+    "request": {"op":"hint","account":"oKCgoKCgoKCgoKCgoKCgoA","device":"AQEBAQEBAQEBAQEBAQEBAQ"},
+    "status": 200
+  }
+]

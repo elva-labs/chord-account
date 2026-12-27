@@ -102,6 +102,25 @@ internal sealed class MainStack : Stack
         }
 
         var sweeper = Sweeper(settings, storage, syncEnvironment);
+        if (settings.OwnRelay)
+        {
+            var host = $"link-1.{settings.Domain}";
+            var parameter = $"/chord-account/{settings.Stage}/relay/command";
+            var resource = $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}";
+            foreach (var sender in new[] { api, sweeper })
+            {
+                sender.Function.AddEnvironment("CHORD_RELAY_COMMAND_HOST", host);
+                sender.Function.AddEnvironment("CHORD_RELAY_COMMAND_PARAMETER", parameter);
+                sender.Allow(new[] { "ssm:GetParameter" }, new[] { resource });
+            }
+            relay.BlockRole.AddToPrincipalPolicy(new PolicyStatement(new PolicyStatementProps
+            {
+                Actions = new[] { "ssm:GetParameter" },
+                Resources = new[] { resource },
+            }));
+            _ = new CfnOutput(this, "RelayCommandHost", new CfnOutputProps { Value = host });
+            _ = new CfnOutput(this, "RelayCommandParameter", new CfnOutputProps { Value = parameter });
+        }
         var inbox = InboxWorker(settings, storage, notifications);
         InboxAlarms(settings, inbox, notificationAlarms);
         var prune = DeviceCodePrune(settings, storage, issuerUrl);

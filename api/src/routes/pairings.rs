@@ -157,6 +157,7 @@ pub async fn decline(ctx: &Context<'_>, id: Id) -> Result<Response> {
         pairing.state = PairingState::Declined;
         pairing.ttl = now + DAY;
         let mut write = Write::new(());
+        write.ends.push(pairing.joiner);
         // A device that declines its own pairing is removed by this write.
         if pairing.joiner != caller {
             write.needs_device(ctx.app, &account, &caller)?;
@@ -196,7 +197,6 @@ pub async fn decline(ctx: &Context<'_>, id: Id) -> Result<Response> {
         Ok(write)
     })
     .await?;
-    ctx.app.relay.end(&[moved.joiner]).await;
     Response::ok(&moved.to_wire(now, &ctx.caller.device_id()))
 }
 

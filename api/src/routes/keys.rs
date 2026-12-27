@@ -152,7 +152,7 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
     let account = ctx.account();
     let caller = ctx.caller.device_id();
     let statement = &request.statement;
-    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
+    feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
         let keys = store::load_keys(ctx.app, &account)
             .await?
             .ok_or_else(no_keys)?;
@@ -292,10 +292,10 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
                 epoch: statement.to_epoch,
             },
         );
-        Ok(write.with(removed))
+        write.ends = removed;
+        Ok(write)
     })
     .await?;
-    ctx.app.relay.end(&committed.value).await;
     Response::ok(&AccountKeys {
         aspk: statement.aspk.clone(),
         keyring: request.keyring.clone(),

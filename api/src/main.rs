@@ -45,12 +45,21 @@ async fn serve() -> Result<(), Error> {
     let mut config = Config::from_env()?;
     let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
     let relay = match &config.relay.data_endpoint {
-        None => Relay::None,
-        Some(endpoint) => Relay::Iot(aws_sdk_iotdataplane::Client::from_conf(
+        None => Relay::NONE,
+        Some(endpoint) => Relay::iot(aws_sdk_iotdataplane::Client::from_conf(
             aws_sdk_iotdataplane::config::Builder::from(&aws)
                 .endpoint_url(format!("https://{endpoint}"))
                 .build(),
         )),
+    };
+    let relay = match (
+        std::env::var("CHORD_RELAY_COMMAND_HOST"),
+        std::env::var("CHORD_RELAY_COMMAND_PARAMETER"),
+    ) {
+        (Ok(host), Ok(parameter)) => {
+            relay.with_commands(&host, parameter, aws_sdk_ssm::Client::new(&aws))
+        }
+        _ => relay,
     };
     let keys = config
         .relay

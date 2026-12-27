@@ -158,7 +158,7 @@ async fn account(limits: &[(&str, &str)]) -> Option<Account> {
         app: App {
             db,
             storage: Storage::Memory(bucket.clone()),
-            relay: Relay::Memory(relay.clone()),
+            relay: Relay::memory(relay.clone()),
             keys: Keys::fixed(include_str!("vectors/relay/jwks.json")),
             queue: Queue::Memory(queue.clone()),
             fcm: None,
@@ -475,14 +475,27 @@ fn keyring(epoch: u32) -> Keyring {
     }
 }
 
-/// The devices whose relay connections the app ended.
+fn own_ends(account: &Account) -> Vec<Id> {
+    let mut ids = Vec::new();
+    for command in account.relay.commands() {
+        assert_eq!(command["account"], json!(account.id));
+        if command["op"] == "end" {
+            ids.extend(serde_json::from_value::<Vec<Id>>(command["devices"].clone()).unwrap());
+        }
+    }
+    ids
+}
+
+/// Both relays receive exactly the same devices, once each.
 fn ended(account: &Account) -> HashSet<Id> {
-    account
+    let devices: Vec<Id> = account
         .relay
         .ended()
         .iter()
-        .map(|id| id.parse().expect("a device id"))
-        .collect()
+        .map(|id| id.parse().unwrap())
+        .collect();
+    assert_eq!(own_ends(account), devices);
+    devices.into_iter().collect()
 }
 
 fn device(n: u8) -> Id {
@@ -779,7 +792,7 @@ async fn a_removed_device() {
         .call(a, "DELETE", &format!("/v1/devices/{b}"), None)
         .await;
     assert_eq!(removed.status, 204, "{}", removed.body);
-    assert_eq!(account.relay.ended(), [b.to_string()]);
+    assert_eq!(ended(&account), HashSet::from([b]));
 
     account
         .get(b, "/v1/account")
@@ -893,7 +906,7 @@ async fn a_pairing_through_every_state() {
         .get(joiner, "/v1/account")
         .await
         .error(401, ErrorCode::DeviceRevoked);
-    assert_eq!(account.relay.ended(), [joiner.to_string()]);
+    assert_eq!(ended(&account), HashSet::from([joiner]));
 
     // Declined before the joiner registered.
     let (joiner, pairing) = (device(5), device(105));
@@ -1196,7 +1209,7 @@ async fn a_rotation_with_a_stale_devices_version() {
         change,
         Change::Device { device_id, removed: true, .. } if *device_id == c
     )));
-    assert_eq!(account.relay.ended(), [c.to_string()]);
+    assert_eq!(ended(&account), HashSet::from([c]));
 }
 
 #[tokio::test]
@@ -1333,6 +1346,7 @@ async fn a_removal_that_does_not_end_the_relay_connection() {
     drop(guard);
     assert_eq!(removed.status, 204, "{}", removed.body);
     assert!(account.relay.ended().is_empty());
+    assert_eq!(own_ends(&account), [b]);
     let logged = captured.text();
     assert!(logged.contains("was not ended"), "{logged}");
     for id in [account.id, a, b] {
@@ -1408,6 +1422,7 @@ async fn every_removal_with_the_relay_failing() {
         .error(401, ErrorCode::Unauthorized);
 
     assert!(account.relay.ended().is_empty());
+    assert_eq!(own_ends(&account), [c, a, b, d, d]);
 }
 
 impl Account {
@@ -2971,7 +2986,7 @@ async fn a_deleted_account() {
         .call_signed_in(a, fresh, "DELETE", "/v1/account")
         .await;
     assert_eq!(deleted.status, 204, "{}", deleted.body);
-    assert_eq!(account.relay.ended(), [a.to_string()]);
+    assert_eq!(ended(&account), HashSet::from([a]));
 
     account
         .call_signed_in(a, fresh, "GET", "/v1/account")
@@ -7684,7 +7699,7 @@ async fn a_kept_removal_of_a_device_already_gone() {
         .call(c, "DELETE", &format!("/v1/devices/{b}"), None)
         .await;
     assert_eq!(removed.status, 204, "{}", removed.body);
-    assert_eq!(account.relay.ended(), [b.to_string()]);
+    assert_eq!(ended(&account), HashSet::from([b]));
     let before: DeviceList = account.get(a, "/v1/devices").await.ok(200);
     let count = async || -> String {
         let meta = account.item(&account.pk(), "META").await.expect("META");
@@ -7764,7 +7779,7 @@ async fn a_kept_removal_of_a_device_already_gone() {
         ),
         "{changes:?}"
     );
-    assert_eq!(account.relay.ended(), [b.to_string()]);
+    assert_eq!(ended(&account), HashSet::from([b]));
     let page = account.removals(c, "").await;
     let [listed] = &page.removals[..] else {
         panic!("one statement: {page:?}");
@@ -7798,7 +7813,7 @@ async fn a_kept_removal_of_a_device_already_gone() {
         .error(401, ErrorCode::DeviceRevoked);
     assert!(!account.registered(joiner).await);
     assert_eq!(count().await, devices);
-    assert_eq!(account.relay.ended(), [b.to_string()]);
+    assert_eq!(ended(&account), HashSet::from([b]));
 }
 
 #[tokio::test]
@@ -7840,7 +7855,7 @@ async fn kept_removals_of_unregistered_devices_are_limited_an_hour() {
     let taken = account.remove_device(a, b, removal.clone()).await;
     assert_eq!(taken.status, 204, "{}", taken.body);
     head = head_after(&account, &removal);
-    assert_eq!(account.relay.ended(), [b.to_string()]);
+    assert_eq!(ended(&account), HashSet::from([b]));
 
     account.app.clock.advance(3600);
     let removal = account.removal(a, unseen(3), &head);

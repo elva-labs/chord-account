@@ -586,12 +586,12 @@ internal static partial class Checks
         // The sender's role, which the push proof shares, holds what both are given.
         var senderGrants = SenderGrants.Concat(settings.PushProof ? PushProofGrants : Array.Empty<string>())
             .Concat(settings.Apple.Select(apple => $"secretsmanager:GetSecretValue {apple.SecretArn}")).ToArray();
-        var apiGrants = ApiGrants.Concat(queueing)
+        var apiGrants = ApiGrants.Concat(queueing).Concat(CommandGrants(settings))
             .Concat(settings.Apple.Select(apple => $"secretsmanager:DescribeSecret {apple.SecretArn}")).ToArray();
         var expected = new (string Name, string[] Grants, int Timeout, int? Reserved, string Role)[]
         {
             ("Issuer", IssuerGrants, 29, 20, "IssuerRole"), ("Api", apiGrants, 29, 50, "ApiRole"),
-            ("Sweeper", SweeperGrants, 300, 1, "SweeperRole"),
+            ("Sweeper", SweeperGrants.Concat(CommandGrants(settings)).ToArray(), 300, 1, "SweeperRole"),
             ("RelayAuthorizer", AuthorizerGrants, 5, 10, "RelayAuthorizerRole"),
             ("DeviceCodePrune", DeviceCodePruneGrants, 60, null, "DeviceCodePruneRole"),
             ("InboxWorker", InboxWorkerGrants.Concat(queueing).ToArray(), 60, null, "InboxWorkerRole"),
@@ -776,6 +776,9 @@ internal static partial class Checks
             main.Named($"{name}Function")["Properties"]!["Environment"]!["Variables"]!.AsObject();
         var api = Variables("Api");
 
+        Require(api["CHORD_RELAY_COMMAND_HOST"]?.ToString() == (settings.OwnRelay ? $"link-1.{settings.Domain}" : null)
+                && api["CHORD_RELAY_COMMAND_PARAMETER"]?.ToString() == (settings.OwnRelay ? $"/chord-account/{settings.Stage}/relay/command" : null),
+            "only stages with their own relay send commands");
         var shared = api.DeepClone().AsObject();
         shared.Remove("CHORD_RELAY_OWN_HOST");
         foreach (var apple in settings.Apple)
@@ -1126,7 +1129,7 @@ internal static partial class Checks
             $"dynamodb:UpdateItem StorageAccountTableV2 {Attributes("'pk','sk','relay_blocked'")}",
             $"dynamodb:Query StorageAccountTableV2 {Attributes("'pk','sk'")}",
             $"iot:DeleteConnection {IotClients}",
-        });
+        }.Concat(CommandGrants(settings)).ToArray());
 
         GitHubRole("NotificationsStopRole", settings.Staged("chord-account-push-stop"), new[]
         {
@@ -1173,6 +1176,10 @@ internal static partial class Checks
             throw new InvalidOperationException($"Check failed: {what}.");
         }
     }
+
+    private static string[] CommandGrants(Settings settings) => settings.OwnRelay
+        ? new[] { $"ssm:GetParameter arn:AWS::Partition:ssm:AWS::Region:AWS::AccountId:parameter/chord-account/{settings.Stage}/relay/command" }
+        : Array.Empty<string>();
 
     private static string[] Grants(params (string Actions, string Resource)[] grants) =>
         grants.SelectMany(grant => grant.Actions.Split(' ').Select(action => $"{action} {grant.Resource}")).ToArray();

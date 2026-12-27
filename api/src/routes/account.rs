@@ -75,8 +75,9 @@ pub async fn sign_out_everywhere(ctx: &Context<'_>) -> Result<Response> {
     let account = ctx.account();
     let now = ctx.now();
     let caller = ctx.caller.device_id();
-    let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
-        let (mut write, removed) = remove_devices(ctx, None).await?;
+    feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
+        let mut write = remove_devices(ctx, None).await?;
+        let removed = &write.ends;
         if !removed.contains(&caller) {
             return Err(feed::device_removed());
         }
@@ -106,16 +107,14 @@ pub async fn sign_out_everywhere(ctx: &Context<'_>) -> Result<Response> {
                 &head,
             )?;
         }
-        Ok(write.with(removed))
+        Ok(write)
     })
     .await?;
-    ctx.app.relay.end(&committed.value).await;
     Ok(Response::no_content())
 }
 
-/// A write that removes every device and marks each removed but `spare`,
-/// and the devices it removes.
-async fn remove_devices(ctx: &Context<'_>, spare: Option<Id>) -> Result<(Write<()>, Vec<Id>)> {
+/// A write that removes every device and marks each removed but `spare`.
+async fn remove_devices(ctx: &Context<'_>, spare: Option<Id>) -> Result<Write<()>> {
     let account = ctx.account();
     let now = ctx.now();
     let devices = store::load_device_ids(ctx.app, &account).await?;
@@ -139,7 +138,8 @@ async fn remove_devices(ctx: &Context<'_>, spare: Option<Id>) -> Result<(Write<(
     write.meta = MetaUpdate::default()
         .add("devices", -(devices.len() as i64))
         .add("devices_version", 1);
-    Ok((write, devices))
+    write.ends = devices;
+    Ok(write)
 }
 
 /// Empties the account in one write: the devices and the keys go, the
@@ -160,8 +160,7 @@ pub async fn reset(ctx: &Context<'_>) -> Result<Response> {
     )
     .await?;
     let committed = feed::write(ctx.app, &account, &ctx.caller.meta, async |meta| {
-        let (write, removed) = remove_devices(ctx, Some(caller)).await?;
-        let mut write = write.with(removed);
+        let mut write = remove_devices(ctx, Some(caller)).await?;
         let pk = store::pk(&account);
         write
             .items
@@ -192,8 +191,6 @@ pub async fn reset(ctx: &Context<'_>) -> Result<Response> {
     })
     .await?;
     tracing::info!(feed = committed.feed, "account reset");
-    // The caller's device is removed too, and registers again.
-    ctx.app.relay.end(&committed.value).await;
     Ok(Response::no_content())
 }
 
@@ -267,7 +264,7 @@ pub async fn delete(ctx: &Context<'_>) -> Result<Response> {
     // The devices' items stay until the sweep removes them, so they are
     // read once the deletion has committed.
     match store::load_device_ids(app, &account).await {
-        Ok(devices) => app.relay.end(&devices).await,
+        Ok(devices) => app.relay.end(&account, &devices).await,
         Err(_) => tracing::warn!("the deleted account's devices could not be read"),
     }
     Ok(Response::no_content())
