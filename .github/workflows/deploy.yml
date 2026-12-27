@@ -81,7 +81,6 @@ jobs:
       contents: read
       id-token: write
     env:
-      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
       ACCOUNT_HOSTED_ZONE: ${{ vars.ACCOUNT_HOSTED_ZONE || vars.ACCOUNT_DOMAIN }}
       GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
@@ -89,12 +88,9 @@ jobs:
       MIN_RELAY_CHORD_VERSION: ${{ vars.MIN_RELAY_CHORD_VERSION || '0.0.0' }}
       RELAY_TICKETS: ${{ vars.RELAY_TICKETS || 'false' }}
       REQUIRE_RELAY_TICKETS: ${{ vars.REQUIRE_RELAY_TICKETS || 'false' }}
-      AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
       GOOGLE_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GOOGLE_WORKLOAD_IDENTITY_PROVIDER }}
       GOOGLE_SERVICE_ACCOUNT: ${{ vars.GOOGLE_SERVICE_ACCOUNT }}
-      APNS_SANDBOX_SECRET_ARN: ${{ vars.APNS_SANDBOX_SECRET_ARN }}
       APNS_SANDBOX_TOPIC: ${{ vars.APNS_SANDBOX_TOPIC }}
-      APNS_PRODUCTION_SECRET_ARN: ${{ vars.APNS_PRODUCTION_SECRET_ARN }}
       APNS_PRODUCTION_TOPIC: ${{ vars.APNS_PRODUCTION_TOPIC }}
     defaults:
       run:
@@ -102,8 +98,12 @@ jobs:
     steps:
       - name: Keep personal values out of the public job log
         run: |
-          if [[ "${{ vars.ALARM_EMAIL != '' && secrets.ALARM_EMAIL == '' }}" == true ]]; then
-            echo "::error::Move ALARM_EMAIL into the environment secret of the same name."
+          if [[ "${{ secrets.AWS_ACCOUNT_ID == '' || secrets.AWS_ACCOUNT_ID != vars.AWS_ACCOUNT_ID }}" == true ]]; then
+            echo "::error::Set the environment AWS_ACCOUNT_ID secret to match the stage variable."
+            exit 1
+          fi
+          if [[ "${{ secrets.ALARM_EMAIL == '' }}" == true ]]; then
+            echo "::error::The production ALARM_EMAIL secret is required."
             exit 1
           fi
           if [[ "${{ vars.RELAY_ACCOUNTS != '' && vars.RELAY_ACCOUNTS != '*' && secrets.RELAY_ACCOUNTS == '' }}" == true ]]; then
@@ -145,19 +145,24 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: eu-north-1
-          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
           mask-aws-account-id: true
       - name: Bootstrap
         if: github.event_name == 'workflow_dispatch' && inputs.bootstrap
-        run: npx cdk bootstrap --ci "aws://$AWS_ACCOUNT_ID/us-east-1" "aws://$AWS_ACCOUNT_ID/eu-north-1"
-      - name: Deploy both stacks
         env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+        run: python3 ../build/cdk.py bootstrap --ci "aws://$AWS_ACCOUNT_ID/us-east-1" "aws://$AWS_ACCOUNT_ID/eu-north-1"
+      - name: Synthesize and check both stacks
+        env:
+          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          APNS_SANDBOX_SECRET_ARN: ${{ vars.APNS_SANDBOX_SECRET_ARN }}
+          APNS_PRODUCTION_SECRET_ARN: ${{ vars.APNS_PRODUCTION_SECRET_ARN }}
           ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
           RELAY_ACCOUNTS: ${{ secrets.RELAY_ACCOUNTS || (vars.RELAY_ACCOUNTS == '*' && '*') || '' }}
           MESSAGE_ACCOUNTS: ${{ secrets.MESSAGE_ACCOUNTS || (vars.MESSAGE_ACCOUNTS == '*' && '*') || '' }}
           NOTIFICATION_ACCOUNTS: ${{ secrets.NOTIFICATION_ACCOUNTS || (vars.NOTIFICATION_ACCOUNTS == '*' && '*') || '' }}
         run: >-
-          npx cdk deploy --all --ci --require-approval never
+          python3 ../build/cdk.py synth --ci --quiet
           -c "domain=$ACCOUNT_DOMAIN" -c "hostedZone=$ACCOUNT_HOSTED_ZONE" -c "githubClientId=$GH_APP_CLIENT_ID"
           -c "reserveConcurrency=$RESERVE_CONCURRENCY" -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL"
           -c "minRelayChordVersion=$MIN_RELAY_CHORD_VERSION" -c "relayTickets=$RELAY_TICKETS" -c "requireRelayTickets=$REQUIRE_RELAY_TICKETS"
@@ -166,7 +171,8 @@ jobs:
           -c "notificationAccounts=$NOTIFICATION_ACCOUNTS" -c "messageAccounts=$MESSAGE_ACCOUNTS"
           -c "apnsSandboxSecretArn=$APNS_SANDBOX_SECRET_ARN" -c "apnsSandboxTopic=$APNS_SANDBOX_TOPIC"
           -c "apnsProductionSecretArn=$APNS_PRODUCTION_SECRET_ARN" -c "apnsProductionTopic=$APNS_PRODUCTION_TOPIC"
-          >/dev/null 2>&1 || { echo "::error::Stack deployment failed. Inspect the stack events in the production account."; exit 1; }
+      - name: Deploy both stacks
+        run: python3 ../build/cdk.py deploy --app cdk.out --all --ci --require-approval never
       - name: Store the GitHub App client secret
         env:
           CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
@@ -192,7 +198,6 @@ jobs:
     # The state is in the bucket the main stack holds. Google trusts this environment through the workload identity
     # provider and the service account the prod environment names, which are not secret.
     env:
-      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       GOOGLE_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GOOGLE_WORKLOAD_IDENTITY_PROVIDER }}
       GOOGLE_SERVICE_ACCOUNT: ${{ vars.GOOGLE_SERVICE_ACCOUNT }}
     defaults:
@@ -201,7 +206,7 @@ jobs:
     steps:
       - name: Require the variables
         run: |
-          for name in AWS_ACCOUNT_ID GOOGLE_WORKLOAD_IDENTITY_PROVIDER GOOGLE_SERVICE_ACCOUNT; do
+          for name in GOOGLE_WORKLOAD_IDENTITY_PROVIDER GOOGLE_SERVICE_ACCOUNT; do
             if [ -z "${!name}" ]; then
               echo "::error::The variable $name is not set on the prod environment."
               exit 1
@@ -215,7 +220,7 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: eu-north-1
-          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
           mask-aws-account-id: true
       - uses: google-github-actions/auth@v3
         with:
@@ -227,5 +232,5 @@ jobs:
       - run: tofu init -input=false -lockfile=readonly -backend-config=backend-prod.hcl
       - run: tofu plan -input=false -var-file=tfvars-prod.tfvars -out=prod.tfplan
         env:
-          TF_VAR_aws_account_id: ${{ vars.AWS_ACCOUNT_ID }}
+          TF_VAR_aws_account_id: ${{ secrets.AWS_ACCOUNT_ID }}
       - run: tofu apply -input=false prod.tfplan

@@ -20,6 +20,7 @@ concurrency:
 
 jobs:
   probe:
+    if: github.ref == 'refs/heads/main'
     name: Probe the dev stage's relay
     runs-on: ubuntu-26.04
     environment: dev
@@ -36,16 +37,16 @@ jobs:
         id: block
         uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/chord-account-relay-block-dev
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-block-dev
           aws-region: eu-north-1
-          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
           output-credentials: true
       - name: Assume the probe role
         uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/chord-account-relay-probe-dev
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-probe-dev
           aws-region: eu-north-1
-          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
       - name: Probe
         env:
           ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}

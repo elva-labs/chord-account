@@ -59,6 +59,7 @@ def provision(ssm, install, rotate=False):
     if rotating:
         put(ssm, "check", check["current"])
 
+
 def ticket_key():
     return base64.b64encode(secrets.token_bytes(32)).decode("ascii")
 

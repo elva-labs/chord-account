@@ -121,7 +121,8 @@ def carrier(host, transport):
     else:
         client.ws_set_options(path="/mqtt")
     client.tls_set_context(context)
-    client.username_pw_set("?v=" + (os.getenv("MIN_RELAY_CHORD_VERSION") or "1.0.0"), "invalid")
+    minimum = os.getenv("MIN_RELAY_CHORD_VERSION") or "0.0.0"
+    client.username_pw_set("?v=" + (minimum if minimum != "0.0.0" else "1.0.0"), "invalid")
     client.will_set(f"chord/v1/{account}/all/{device}", b"\x01\x06" + bytes(23) + b"\x01", qos=1)
     props = mqtt.Properties(mqtt.PacketTypes.CONNECT)
     props.MaximumPacketSize = 245760

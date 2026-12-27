@@ -140,7 +140,7 @@ class Probe:
                 raise RuntimeError(f"relay discovery failed or was cacheable (HTTP {response.status})")
             answer = json.load(response)
             if answer["state"] != "on" or answer["host"] != self.host or not answer.get("ticket"):
-                raise RuntimeError("expected an IoT relay ticket")
+                raise RuntimeError("expected a ticket for the selected relay")
             return answer["ticket"]
         finally:
             connection.close()
