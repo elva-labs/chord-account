@@ -100,14 +100,15 @@ internal sealed class RelayMonitor : Construct
 
         void Watch(string name, double threshold = 1, bool low = false, int periods = 1, IMetric? metric = null)
         {
+            var transfer = name.StartsWith("Transfer", StringComparison.Ordinal);
             var alarm = new Alarm(this, name, new AlarmProps
             {
                 AlarmDescription = $"Chord {settings.Stage} relay {name}",
                 Metric = metric ?? new Metric(new MetricProps
                 {
-                    Namespace = metrics, MetricName = name.StartsWith("Transfer", StringComparison.Ordinal) ? "TransferPercent" : name,
+                    Namespace = metrics, MetricName = transfer ? "TransferPercent" : name,
                     DimensionsMap = new Dictionary<string, string> { ["Stage"] = settings.Stage },
-                    Statistic = low ? "Minimum" : "Maximum", Period = Duration.Minutes(1),
+                    Statistic = low ? "Minimum" : "Maximum", Period = Duration.Minutes(transfer ? 5 : 1),
                 }),
                 Threshold = threshold, EvaluationPeriods = periods,
                 ComparisonOperator = low ? ComparisonOperator.LESS_THAN_THRESHOLD : ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,

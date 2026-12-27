@@ -31,7 +31,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15"
-      - run: pip install paho-mqtt==2.2.0 boto3==1.44.23
+      - run: pip install paho-mqtt==2.2.0 boto3==1.45.8
       - name: Assume the block role
         id: block
         uses: aws-actions/configure-aws-credentials@v6
@@ -49,7 +49,7 @@ jobs:
       - name: Probe
         env:
           ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
-          RELAY_ACCOUNTS: ${{ vars.RELAY_ACCOUNTS }}
+          RELAY_ACCOUNTS: ${{ (secrets.RELAY_ACCOUNTS || vars.RELAY_ACCOUNTS) == '*' && '*' || '' }}
           BLOCK_AWS_ACCESS_KEY_ID: ${{ steps.block.outputs.aws-access-key-id }}
           BLOCK_AWS_SECRET_ACCESS_KEY: ${{ steps.block.outputs.aws-secret-access-key }}
           BLOCK_AWS_SESSION_TOKEN: ${{ steps.block.outputs.aws-session-token }}

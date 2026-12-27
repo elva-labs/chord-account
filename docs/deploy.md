@@ -1,6 +1,6 @@
 # Deploying
 
-Production is deployed only by the Deploy workflow, and the [dev stage](#the-dev-stage), which has an AWS account of its own, only by the Deploy dev workflow. The Deploy workflow runs when CI has passed on `main`, and when started by hand from the Actions tab. Until `AWS_DEPLOY_ROLE_ARN`, `AWS_ACCOUNT_ID` and `ACCOUNT_DOMAIN` are set, every job in it is skipped and the run succeeds without touching AWS. A run that deploys also needs `GH_APP_CLIENT_ID`.
+Production is deployed only by the Deploy workflow, and the [dev stage](#the-dev-stage), which has an AWS account of its own, by the Deploy dev workflow. [Release dev relay](#chords-own-relay) also installs the dev relay package. The Deploy workflow runs when CI has passed on `main`, and when started by hand from the Actions tab. Until `AWS_DEPLOY_ROLE_ARN`, `AWS_ACCOUNT_ID` and `ACCOUNT_DOMAIN` are set, every job in it is skipped and the run succeeds without touching AWS. A run that deploys also needs `GH_APP_CLIENT_ID`.
 
 A run builds the sync API as a static musl binary and the issuer with Native AOT, both on an arm64 runner, then deploys the edge stack and the main stack with the CDK. The design's deployment section says what each stack holds.
 
@@ -99,14 +99,27 @@ The check for Chord’s own relay always reserves another 10 when enabled. The a
 
 ### Chord’s own relay
 
-The CDK context setting `ownRelay` defaults to false. Production refuses it. Before enabling it on dev, the stage operator creates two independent Parameter Store SecureStrings in `eu-north-1` under `/chord-account/<stage>/relay/`, using the default Parameter Store encryption key. The stack does not create their values.
+The dev environment variable `OWN_RELAY=true` sets the CDK context value `ownRelay`. It defaults to false. Only dev accepts it. The [switch](own-relay.md#moving-the-stage) initially selects IoT Core. The first move to Chord’s relay is by hand through the Relay switch workflow.
 
-* `check` holds a JSON object with `current` and an optional `previous`. Use a random secret of at least 32 printable ASCII characters without spaces for each value. Without this parameter the check cannot authenticate requests and returns HTTP 503.
-* `command` holds a JSON object with `current` in the same format. The API, sweep and block workflow use it for [commands](design.md#commands-to-chords-own-relay). The block workflow uses the stage’s `ACCOUNT_DOMAIN` to reach the relay.
+**Bootstrap.** The existing deploy role and standard CDK bootstrap need no added grants. Check the [Lambda quota](#reserved-concurrency) and allow room in Stockholm for one static IPv4 and two instances during replacement. The main stack creates two roles trusted by the repository’s dev environment.
 
-During rotation install the new value alongside the old one at the receiver before changing the sender. Allow a minute for refresh and account for [cached values during an outage](design.md#the-check-for-chords-own-relay).
+* `chord-account-relay-release-dev` has `cloudformation:DescribeStacks` on the dev main stack, `acm:ExportCertificate` on the relay certificate, `lambda:GetFunctionUrlConfig` on the check function, `lightsail:GetInstanceAccessDetails` and `lightsail:PutInstancePublicPorts` on the instance and `lightsail:GetInstancePortStates` on `*` because [that action has no resource scope](https://docs.aws.amazon.com/service-authorization/latest/reference/list_lightsail.html). Under `/chord-account/dev/relay/` it has `ssm:GetParameter` and `ssm:PutParameter` on `check` and `command`, and only `ssm:PutParameter` on `ssh-until`.
+* `chord-account-relay-switch-dev` can only invoke the monitor. The monitor submits conditional changes to a writer that fixes the key to `RELAY` / `SWITCH`. IAM limits the writer to that partition and the switch attributes. DynamoDB cannot restrict its sort key through IAM. The drain can scan only table keys and disconnect IoT clients.
 
-The relay deploy step resolves the check function’s physical name from the main stack, reads `FunctionUrl` with `lambda:GetFunctionUrlConfig` and masks the address before use. Keep tracing off and capture the response without printing it. The stack does not export the URL.
+**First dev deploy**
+
+1. Check that the dev Lambda concurrency quota is at least 110. Set `ALARM_EMAIL` and `OWN_RELAY=true` on dev. Store any list of device owners in the dev environment secret `RELAY_ACCOUNTS`. Leave it empty for the probe alone. Only enrol owners whose headless clients refresh the host after connection loss.
+2. Run Deploy dev on the reviewed branch with rebuild off. Confirm the relay alarm topic subscription in the mailbox. The workflow provisions the machine, installs the package, tests TLS, health, the command port and MQTT refusal over both carriers, then runs the [external probe](#the-relay-probe) on the selected relay.
+3. Check that the monitor reports a heartbeat and healthy instance, the certificate has at least 30 days left and the firewall has only TCP 443 and 8443. Keep the destination on IoT until the drill.
+4. For the drill run Relay switch with dev and `own`, then Relay probe. Verify mail, both carriers, disconnection of removed devices, automatic fallback, return and the two drain passes. Check the alarms, log privacy, rollback, rotation and a clean rebuild on dev before relying on them.
+
+**Releases and recovery.** [CloudFormation](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-lightsail-instance.html) owns the machine, its public ports, [static IP attachment](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-lightsail-staticip.html), DNS and [exportable certificate](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-certificatemanager-certificate.html). It cannot express a temporary runner firewall rule, install renewals or create SecureString values. Release dev relay runs on each dev deploy, weekly, on a published release and on demand. CI reads the check URL privately, exports the certificate and creates the independent random secrets on first use with Parameter Store’s default key. No SSH key or secret value is supplied by an operator.
+
+CI pins the [Lightsail host keys](https://docs.aws.amazon.com/lightsail/2016-11-28/api-reference/API_InstanceAccessDetails.html) and opens SSH only to the runner’s IPv4. Both the installer and the final workflow step restore and verify the two public ports. A separate function checks every minute and closes SSH when the ten minute lease expires. A failed package check restarts the previous package and certificate where present. A first installation has no previous package. Fix the failure and rerun Release dev relay.
+
+Select rotate in Release dev relay to install both command secrets while senders refresh and let checks accept both secrets before switching the host. Each side has 65 seconds for normal refresh. [Cached values during an outage](design.md#the-check-for-chords-own-relay) can last longer. Rerun a failed release to finish an interrupted rotation. A replacement uses Deploy dev with rebuild selected. First select `iot` in Relay switch, then rebuild. A new generation replaces the machine and moves the same address. Verify health before returning manually or allowing automatic return.
+
+The monitor samples the instance status each minute and [network bytes](https://docs.aws.amazon.com/lightsail/2016-11-28/api-reference/API_GetInstanceMetricData.html) every five minutes. Monthly transfer includes both directions and carries the last sampled total across replacement after the first switch. The daily IoT estimate counts publishes and deliveries at the [first tier rate](costs.md) before message size rounding. It excludes connection time.
 
 ## The GitHub App
 
@@ -177,7 +190,8 @@ The `dev` environment has no deployment branch rule. It holds these variables, w
 | `AWS_ACCOUNT_ID` | The dev account's id. |
 | `AWS_DEPLOY_ROLE_ARN` | The dev account's deploy role, which the workflow assumes and passes to the CDK app as `deployRole`. |
 | `ACCOUNT_DOMAIN` | The stage's domain, such as `chord-dev.example.com`. It is also the hosted zone's name. |
-| `RELAY_ACCOUNTS`, `NOTIFICATION_ACCOUNTS`, `MESSAGE_ACCOUNTS`, `ALARM_EMAIL` | As for production, and optional. `MESSAGE_ACCOUNTS` can be a secret of the environment instead. The relay is always on for the probe's own account on this stage. |
+| `OWN_RELAY` | Enables [Chord’s own relay](#chords-own-relay) on dev. Requires `ALARM_EMAIL`. |
+| `RELAY_ACCOUNTS`, `NOTIFICATION_ACCOUNTS`, `MESSAGE_ACCOUNTS`, `ALARM_EMAIL` | As for production. Use a secret for a relay account list and a variable for `*`. `MESSAGE_ACCOUNTS` can be a secret of the environment instead. The relay is always on for the probe's own account on this stage. |
 | `GOOGLE_WORKLOAD_IDENTITY_PROVIDER` | The workload identity provider the Deploy dev workflow signs in to Google through, as `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`. |
 | `GOOGLE_SERVICE_ACCOUNT` | The email of the service account that job acts as. |
 | `PUSH_PROOF` | Optional. `true` adds the [push proof](push-proof.md), a function that shows its role can send to phones through Firebase Cloud Messaging. The CDK app receives it as the context value `pushProof`, and refuses it for production. With it, the stage also has the role the Push proof workflow assumes. |
@@ -219,7 +233,7 @@ The Relay block workflow, started by hand with the stage, an account id and `blo
 
 ### The relay probe
 
-The Relay probe workflow, which Deploy dev runs once the stacks are deployed and which can also be started by hand, checks the dev stage's relay from outside. As the probe's role it makes two accounts of its own, signs tokens for their devices with the stage's signing key, connects to `relay.<domain>`, and checks that the authorizer accepts a registered device of an account the relay is on for and refuses a missing, broken, expired or foreign token, another device's token, a missing or unreadable Chord version, an unregistered, removed or signed-out device, an account that does not exist, one the relay is off for, a blocked one and one whose `relay_blocked` is malformed, that a device is held to its own topics, and that the block script ends a connection. The workflow gives the probe the environment's `RELAY_ACCOUNTS`. When it is `*` the relay is on for every account and none is off, so the probe skips the check of an account the relay is off for, prints a line saying so, and runs every other check; with accounts listed, or none, it runs that check too. It removes what it wrote when it ends. The role exists on the dev stage alone.
+The Relay probe workflow, which Deploy dev runs once the stacks are deployed and which can also be started by hand, checks the dev stage's relay from outside. As the probe's role it makes two accounts of its own, signs tokens for their devices with the stage's signing key, connects to the selected relay and checks that the authorizer accepts a registered device of an account the relay is on for and refuses a missing, broken, expired or foreign token, another device's token, a missing or unreadable Chord version, an unregistered, removed or signed-out device, an account that does not exist, one the relay is off for, a blocked one and one whose `relay_blocked` is malformed, that a device is held to its own topics, and that the block script ends a connection. The workflow gives the probe the environment's `RELAY_ACCOUNTS`. When it is `*` the relay is on for every account and none is off, so the probe skips the check of an account the relay is off for, prints a line saying so, and runs every other check; with accounts listed, or none, it runs that check too. It removes what it wrote when it ends. The role exists on the dev stage alone.
 
 ### The authorizer
 

@@ -76,7 +76,7 @@ jobs:
       AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
       ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
       GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
-      RELAY_ACCOUNTS: ${{ secrets.RELAY_ACCOUNTS || vars.RELAY_ACCOUNTS }}
+      RELAY_ACCOUNTS: ${{ secrets.RELAY_ACCOUNTS || (vars.RELAY_ACCOUNTS == '*' && '*') || '' }}
       OWN_RELAY: ${{ vars.OWN_RELAY }}
       NOTIFICATION_ACCOUNTS: ${{ vars.NOTIFICATION_ACCOUNTS }}
       # An account id must not show in the public log, so a list of ids is a secret.
@@ -93,6 +93,10 @@ jobs:
     steps:
       - name: Require the variables
         run: |
+          if [[ "${{ vars.RELAY_ACCOUNTS != '' && vars.RELAY_ACCOUNTS != '*' }}" == true && -z "$RELAY_ACCOUNTS" ]]; then
+            echo "::error::Move the dev relay account list into the RELAY_ACCOUNTS environment secret."
+            exit 1
+          fi
           if [[ "$OWN_RELAY" == true && -z "$ALARM_EMAIL" ]]; then
             echo "::error::Set ALARM_EMAIL before enabling the relay."
             exit 1

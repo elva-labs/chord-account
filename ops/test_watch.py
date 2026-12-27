@@ -62,6 +62,15 @@ class Probe(unittest.TestCase):
         self.assertEqual(c.state["destination"], "own")
         self.assertEqual(c.state["revision"], 7)
 
+    def test_manual_return_before_second_outage(self):
+        c = Clock()
+        c.outage()
+        c.state = decide(c.state, c.now, "", True, "own")
+        self.assertTrue(c.state["drain"])
+        c.outage()
+        c.minutes(40)
+        self.assertEqual(c.state["destination"], "iot")
+
     def test_race_and_absence(self):
         c = Clock()
         c.outage(race=True)

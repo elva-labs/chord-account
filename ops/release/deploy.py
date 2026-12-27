@@ -141,6 +141,8 @@ def release(remote, outputs, tls, ssm, rotate):
                  installer=Path("ops/host/install.sh").read_bytes())
     installer = "bash /etc/chord/installer "
     first = True
+    remote("bash -c 'set -e; cd /etc/chord; if test -e /opt/chord/current/relay; then "
+           "install -d -m 700 backup; cp cert key environment backup/; fi'")
 
     def install(check, commands):
         nonlocal first

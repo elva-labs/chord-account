@@ -28,6 +28,9 @@ def decide(original, now, failure, clean, manual=None):
     if not manual:
         if own and failure:
             target = "iot"
+            if state.get("outage") == day:
+                state["hold"] = day
+            state["outage"] = day
         if not own and "since" in state:
             if not clean:
                 state.pop("start", None)
@@ -35,7 +38,7 @@ def decide(original, now, failure, clean, manual=None):
                 if state.get("minute") not in (minute - 1, minute):
                     state["start"] = now
                 state["minute"] = minute
-                if now - state.setdefault("start", now) >= 1800 and state.get("returned") != day:
+                if now - state.setdefault("start", now) >= 1800 and day not in (state.get("returned"), state.get("hold")):
                     target = "own"
                     state["returned"] = day
     if target:
