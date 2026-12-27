@@ -51,6 +51,9 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "env-filter"] }
 
 [dev-dependencies]
+relay = { path = "../relay" }
+rcgen = "0.14.12"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1.55.0", features = ["test-util"] }
 h2 = "0.4.21"
 http = "1.6.0"

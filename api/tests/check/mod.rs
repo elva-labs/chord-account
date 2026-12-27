@@ -201,3 +201,8 @@ async fn relay_check_contract() {
         json!([false, false, false])
     );
 }
+
+#[path = "../../../relay/tests/support/mod.rs"]
+mod lab;
+
+mod live;
