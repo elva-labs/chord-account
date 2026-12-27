@@ -105,7 +105,7 @@ internal sealed class Relay : Construct
             check.Allow(new[] { "ssm:GetParameter" },
                 new[] { $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}" });
             var url = check.Function.AddFunctionUrl(new FunctionUrlOptions { AuthType = FunctionUrlAuthType.NONE });
-            _ = new CfnOutput(this, "CheckUrl", new CfnOutputProps { Value = url.Url });
+            _ = new CfnOutput(Stack.Of(this), "RelayCheckUrl", new CfnOutputProps { Value = url.Url });
         }
 
         var authorizer = new CfnAuthorizer(this, "IotAuthorizer", new CfnAuthorizerProps

@@ -1017,6 +1017,9 @@ internal static partial class Checks
             "only the own relay has a machine and an address");
         if (settings.OwnRelay)
         {
+            var cert = main.Named("OwnCertificate")["Properties"]!;
+            Require(Text(cert["CertificateExport"]) == "ENABLED" && Text(cert["ValidationMethod"]) == "DNS"
+                && Text(cert["DomainName"]) == $"link-1.{settings.Domain}", "the host can install its DNS validated certificate");
             var link = records.Single(r => Text(r["Name"]) == $"link-1.{settings.Domain}.");
             var machine = main.Single("AWS::Lightsail::Instance");
             Require(Text(link["Type"]) == "A" && Render(link["ResourceRecords"]![0]) == "OwnAddress"

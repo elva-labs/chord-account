@@ -1,4 +1,5 @@
 using Amazon.CDK;
+using CertificateManager = Amazon.CDK.AWS.CertificateManager;
 using Amazon.CDK.AWS.Lightsail;
 using Amazon.CDK.AWS.Route53;
 using Constructs;
@@ -19,6 +20,18 @@ internal sealed class OwnRelay : Construct
         {
             Type = "String", Default = "1", AllowedPattern = "[0-9]{1,20}",
         });
+        var host = $"link-1.{settings.Domain}";
+        var certificate = new CertificateManager.CfnCertificate(this, "Certificate", new CertificateManager.CfnCertificateProps
+        {
+            DomainName = host,
+            CertificateExport = "ENABLED",
+            ValidationMethod = "DNS",
+            DomainValidationOptions = new[] { new CertificateManager.CfnCertificate.DomainValidationOptionProperty
+            {
+                DomainName = host, HostedZoneId = zone.HostedZoneId,
+            } },
+        });
+        _ = new CfnOutput(Stack.Of(this), "RelayCertificateArn", new CfnOutputProps { Value = certificate.Ref });
         var server = new CfnInstance(this, "Server", new CfnInstanceProps
         {
             InstanceName = $"{settings.RelayName}-{generation.ValueAsString}",
@@ -42,7 +55,7 @@ internal sealed class OwnRelay : Construct
         });
         _ = new ARecord(this, "Link", new ARecordProps
         {
-            Zone = zone, RecordName = $"link-1.{settings.Domain}",
+            Zone = zone, RecordName = host,
             Target = RecordTarget.FromIpAddresses(address.AttrIpAddress),
             Ttl = Duration.Minutes(1),
         });
