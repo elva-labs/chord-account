@@ -103,6 +103,12 @@ internal static partial class Checks
         var edge = Read(settings.EdgeStackName);
         var main = Read(settings.MainStackName);
 
+        if (settings.OwnRelay)
+        {
+            var url = main.OfType("AWS::Lambda::Url").Single().Id;
+            var outputs = Json(stacks[settings.MainStackName].TemplateFile)["Outputs"]!.ToJsonString();
+            Require(!outputs.Contains(url, StringComparison.Ordinal), "no stack output exposes the check URL");
+        }
         Edge(edge, settings);
         Require(!main.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");
         Tables(main);
@@ -367,6 +373,8 @@ internal static partial class Checks
         void Budget(string name, string amount, string filters, string topic, string what)
         {
             var budget = edge.Named(name)["Properties"]!;
+            var combined = settings.OwnRelay && name == "RelayBudget";
+            var data = budget["Budget"]!;
             var notifications = budget["NotificationsWithSubscribers"]!.AsArray()
                 .Select(notification => $"{Text(notification!["Notification"]!["NotificationType"])} "
                     + $"{Text(notification["Notification"]!["Threshold"])} "
@@ -376,7 +384,11 @@ internal static partial class Checks
                 Text(budget["Budget"]!["BudgetType"]) == "COST"
                     && Text(budget["Budget"]!["TimeUnit"]) == "MONTHLY"
                     && Text(budget["Budget"]!["BudgetLimit"]!["Amount"]) == amount
-                    && budget["Budget"]!["CostFilters"]!.ToJsonString() == filters
+                    && (combined
+                        ? data["CostFilters"] is null && data["Metrics"]?.ToJsonString() == """["UnblendedCost"]"""
+                            && JsonNode.DeepEquals(data["FilterExpression"], JsonNode.Parse(
+                                """{"Or":[{"Dimensions":{"Key":"SERVICE","Values":["AWS IoT"]}},{"Tags":{"Key":"chord-cost","Values":["relay-check"]}}]}"""))
+                        : data["CostFilters"]!.ToJsonString() == filters && data["FilterExpression"] is null)
                     && notifications.SequenceEqual(new[] { $"ACTUAL 80 {topic}", $"FORECASTED 100 {topic}" }),
                 $"the budget of ${amount} a month for {what} notifies at 80% spent and at all of it forecast");
         }
@@ -606,6 +618,12 @@ internal static partial class Checks
             "only the relay check has a function URL");
         if (settings.OwnRelay)
         {
+            foreach (var resource in new[] { "RelayCheckFunction", "RelayCheckLogs" })
+            {
+                Require(main.Named(resource)["Properties"]!["Tags"]!.AsArray()
+                    .Any(tag => Text(tag!["Key"]) == "chord-cost" && Text(tag["Value"]) == "relay-check"),
+                    "the relay check and its log group count towards the relay budget");
+            }
             var parameter = $"/chord-account/{settings.Stage}/relay/check";
             var grants = Grants(
                 ("logs:CreateLogStream logs:PutLogEvents", "RelayCheckLogs"),
@@ -1036,6 +1054,14 @@ internal static partial class Checks
             var cert = main.Named("OwnCertificate")["Properties"]!;
             Require(Text(cert["CertificateExport"]) == "ENABLED" && Text(cert["ValidationMethod"]) == "DNS"
                 && Text(cert["DomainName"]) == $"link-1.{settings.Domain}", "the host can install its DNS validated certificate");
+            foreach (var (name, metric) in new[] { ("WatchCheckErrors", "Errors"), ("WatchCheckUnavailable", "Url5xxCount") })
+            {
+                var alarm = main.Named(name)["Properties"]!;
+                Require(Text(alarm["MetricName"]) == metric && Text(alarm["Namespace"]) == "AWS/Lambda"
+                    && Render(alarm["Dimensions"]!.AsArray().Single()!["Value"]) == "RelayCheckFunction"
+                    && Render(alarm["AlarmActions"]!.AsArray().Single()) == "RelayAlarms",
+                    "check failures and HTTP server errors notify the relay alarm topic");
+            }
             var link = records.Single(r => Text(r["Name"]) == $"link-1.{settings.Domain}.");
             var machine = main.Single("AWS::Lightsail::Instance");
             Require(Text(link["Type"]) == "A" && Render(link["ResourceRecords"]![0]) == "OwnAddress"
@@ -1122,7 +1148,7 @@ internal static partial class Checks
             {
                 "1 LessThanThreshold RelayAlarms", "30 LessThanThreshold RelayAlarms",
                 "50 GreaterThanOrEqualToThreshold RelayAlarms", "80 GreaterThanOrEqualToThreshold RelayAlarms",
-            }.Concat(Enumerable.Repeat("1 GreaterThanOrEqualToThreshold RelayAlarms", 9)) : Array.Empty<string>()).Order()),
+            }.Concat(Enumerable.Repeat("1 GreaterThanOrEqualToThreshold RelayAlarms", 10)) : Array.Empty<string>()).Order()),
             "three alarms at half of each quota, one on codes the issuer does not know, three on the inbox worker, "
                 + "and where there is a sender one on its failures, one on provider refusals and one on the dead-letter "
                 + "queue, notify the operators");

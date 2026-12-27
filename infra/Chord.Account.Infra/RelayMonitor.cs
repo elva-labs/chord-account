@@ -128,6 +128,7 @@ internal sealed class RelayMonitor : Construct
         var minute = new MetricOptions { Period = Duration.Minutes(1), Statistic = "Sum" };
         Watch("GuardErrors", metric: guard.MetricErrors(minute));
         Watch("CheckErrors", metric: check.MetricErrors(minute));
+        Watch("CheckUnavailable", metric: check.Metric("Url5xxCount", minute));
         Watch("ProbeErrors", metric: probe.MetricErrors(minute));
         Watch("DrainErrors", metric: drain.MetricErrors(minute));
     }
