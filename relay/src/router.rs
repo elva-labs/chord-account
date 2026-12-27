@@ -11,6 +11,11 @@ use tokio::{
     time::Instant,
 };
 
+const ACCOUNT: usize = 16 << 20;
+pub const GLOBAL: usize = 128 << 20;
+const RESERVE: usize = 16 << 20;
+const SMALL: usize = 256 << 10;
+
 pub type Key = (Id, Id);
 pub type Generation = u64;
 
@@ -73,13 +78,20 @@ impl Sink {
         reliable: bool,
     ) -> Option<()> {
         let len = bytes.len() as u32;
+        // The last 16 MiB can only serve the first 256 KiB of each
+        // account, including reliable deliveries and in-flight frames.
+        let charge = bytes.len() + 192;
+        if global.available_permits() < RESERVE + charge
+            && ACCOUNT - self.account.available_permits() + charge > SMALL
+        {
+            return None;
+        }
         // Reserve capacity for reliable traffic. Control packets have their own lane.
         if !reliable
             && topic.from().is_some()
             && (self.frames.available_permits() <= 100
                 || self.bytes.available_permits() < bytes.len() + 256 * 1024
-                || self.account.available_permits() < bytes.len() + (2 << 20)
-                || global.available_permits() < bytes.len() + 8 * 1024 * 1024)
+                || self.account.available_permits() < bytes.len() + (2 << 20))
         {
             return None;
         }
@@ -127,7 +139,7 @@ impl Default for Router {
     fn default() -> Self {
         Self {
             peers: BTreeMap::new(),
-            global: Arc::new(Semaphore::new(128 << 20)),
+            global: Arc::new(Semaphore::new(GLOBAL)),
             next: 0,
             pending: HashMap::new(),
             budgets: HashMap::new(),
@@ -147,7 +159,10 @@ impl Router {
     pub fn pending(&self, key: Key, g: Generation) -> Result<(), u8> {
         match self.pending.get(&(key.1, g)) {
             Some((a, false)) if *a == key.0 => Ok(()),
-            Some((_, true)) => Err(0x88),
+            Some((_, true)) => {
+                crate::stats::count(&crate::stats::SUPERSEDED);
+                Err(0x88)
+            }
             _ => Err(0x87),
         }
     }
@@ -166,6 +181,7 @@ impl Router {
         self.recent
             .retain(|_, t| t.elapsed() < Duration::from_secs(1));
         if self.recent.contains_key(&key) {
+            crate::stats::count(&crate::stats::DEVICE_RATE);
             return Err(0x88);
         }
         if !self.peers.contains_key(&key) && self.account(key.0).count() >= 24 {
@@ -183,7 +199,7 @@ impl Router {
             .budgets
             .get(&key.0)
             .and_then(|v| v.upgrade())
-            .unwrap_or_else(|| Arc::new(Semaphore::new(32 << 20)));
+            .unwrap_or_else(|| Arc::new(Semaphore::new(ACCOUNT)));
         self.budgets.insert(key.0, Arc::downgrade(&budget));
         let (sink, session) = Sink::channel(key, g, budget);
         self.peers.insert(
@@ -235,14 +251,15 @@ impl Router {
     }
     pub fn end(&mut self, key: Key) -> Option<watch::Receiver<()>> {
         self.pending.retain(|&(d, _), _| d != key.1);
+        if self.peers.contains_key(&key) {
+            crate::stats::count(&crate::stats::END_COMMAND)
+        }
         self.remove(key, 0x87, true)
     }
     pub fn remove(&mut self, key: Key, reason: u8, will: bool) -> Option<watch::Receiver<()>> {
         let peer = self.peers.remove(&key)?;
-        match reason {
-            0x87 => crate::stats::count(&crate::stats::REVOKED),
-            0x8e => crate::stats::count(&crate::stats::TAKEOVER),
-            _ => {}
+        if reason == 0x8e {
+            crate::stats::count(&crate::stats::TAKEOVER)
         }
         peer.sink.stop.send_replace(reason);
         if will {
@@ -391,7 +408,7 @@ mod tests {
                 )
             }
         }
-        assert!((64 << 20..72 << 20).contains(&r.global.available_permits()));
+        assert!((96 << 20..102 << 20).contains(&r.global.available_permits()));
         let mut fast = add(&mut r, (D, A));
         for _ in 0..10 {
             r.route(
@@ -404,5 +421,44 @@ mod tests {
             );
             assert!(fast.queue.try_recv().is_ok());
         }
+    }
+
+    #[test]
+    fn reliable_flood_leaves_room_for_light_accounts() {
+        let mut r = Router::default();
+        let mut held = Vec::new();
+        let payload: Arc<[u8]> = vec![0; 122880].into();
+        for n in 10..18 {
+            let a = Fixed([n; 16]);
+            for d in 1..=9 {
+                held.push(add(&mut r, (a, Fixed([d; 16]))));
+            }
+            for _ in 0..25 {
+                r.route(
+                    Topic::All {
+                        account: a,
+                        from: D,
+                    },
+                    payload.clone(),
+                    true,
+                );
+            }
+            assert!(ACCOUNT - r.budgets[&a].upgrade().unwrap().available_permits() <= 16 << 20);
+        }
+        assert!(r.global.available_permits() < RESERVE + payload.len() + 192);
+        let mut light = add(&mut r, (A, D));
+        for reliable in [true, false] {
+            r.route(
+                Topic::All {
+                    account: A,
+                    from: B,
+                },
+                payload.clone(),
+                reliable,
+            );
+        }
+        assert_eq!(*light.stop.borrow(), 0);
+        assert_eq!(light.queue.len(), 2);
+        assert!(light.queue.try_recv().unwrap().reliable);
     }
 }

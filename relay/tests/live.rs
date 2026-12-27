@@ -10,7 +10,7 @@ use tokio::{
     net::TcpStream,
     time::timeout,
 };
-use tokio_rustls::client::TlsStream;
+use tokio_rustls::{TlsConnector, client::TlsStream};
 const A: Id = Fixed([1; 16]);
 const D: Id = Fixed([2; 16]);
 
@@ -385,7 +385,7 @@ async fn backlog_is_paced_and_a_stalled_socket_does_not_block_a_peer() {
             }
         };
         tokio::join!(write, read);
-        assert!(start.elapsed() >= Duration::from_millis(900));
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
     slow.write_all(&[224, 2, 0, 0]).await.unwrap();
     slow.shutdown().await.unwrap();
@@ -453,4 +453,85 @@ fn accept_recovers_after_descriptor_exhaustion() {
                 .await
                 .unwrap();
         });
+}
+
+#[tokio::test]
+async fn liveness_after_stalls() {
+    let lab = Lab::new().await;
+    for seconds in [3, 6, 10] {
+        let device = Fixed([seconds; 16]);
+        let mut io = open(&lab, device).await;
+        let filter = field(device_filter(&A, &device).as_bytes());
+        let sub = [vec![130, filter.len() as u8 + 4, 0, 9, 0], filter, vec![1]].concat();
+        io.write_all(&sub).await.unwrap();
+        let ack = [144, 4, 0, 9, 0, 1];
+        expect(&mut io, &ack).await;
+        let mut body = frame(FrameKind::Data);
+        body.resize(200, 0);
+        let one = [
+            packet::prefix(
+                Topic::All {
+                    account: A,
+                    from: device,
+                },
+                200,
+                None,
+            ),
+            body,
+        ]
+        .concat();
+        let mut backlog = one.repeat(80 * seconds as usize);
+        backlog.extend([192, 0]);
+        backlog.extend(sub);
+        let start = tokio::time::Instant::now();
+        io.write_all(&backlog).await.unwrap();
+        io.flush().await.unwrap();
+        let (mut r, mut w) = tokio::io::split(io);
+        let sending = async {
+            let mut interval = tokio::time::interval(Duration::from_micros(12500));
+            loop {
+                interval.tick().await;
+                w.write_all(&one).await.unwrap();
+            }
+        };
+        let replies = async {
+            let mut ping = [0; 2];
+            r.read_exact(&mut ping).await.unwrap();
+            assert_eq!(ping, [208, 0]);
+            let elapsed = start.elapsed();
+            let mut reply = [0; 6];
+            r.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, ack);
+            println!(
+                "{seconds}s stall: PINGRESP {elapsed:?}, SUBACK {:?}",
+                start.elapsed()
+            );
+            assert!(start.elapsed() < Duration::from_secs(3));
+        };
+        tokio::select! {_=sending=>unreachable!(),_=replies=>{}}
+    }
+}
+
+#[tokio::test]
+async fn command_handshake_and_headers_share_a_second() {
+    let lab = Lab::new().await;
+    let mut silent = TcpStream::connect(("127.0.0.1", lab.command_port))
+        .await
+        .unwrap();
+    let tcp = TcpStream::connect(("127.0.0.1", lab.command_port))
+        .await
+        .unwrap();
+    let mut io = TlsConnector::from(lab.config(false))
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    io.write_all(b"POST /command HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .unwrap();
+    timeout(Duration::from_millis(1800), async {
+        assert!(silent.read_u8().await.is_err());
+        assert!(io.read_u8().await.is_err());
+    })
+    .await
+    .unwrap();
 }

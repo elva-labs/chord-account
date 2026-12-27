@@ -173,3 +173,35 @@ fn connect_mutations() {
         body[i] ^= 255;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn partial_input_waits_for_capacity_within_the_packet_deadline() {
+    use tokio::time::{Duration, timeout};
+    let budget = Arc::new(Semaphore::new(4));
+    let (tx, _rx) = mpsc::channel(1);
+    let packet = [48, 4, 1, 2, 3, 4];
+    let make = || {
+        Input::new(
+            packet.as_slice(),
+            false,
+            tx.clone(),
+            budget.clone(),
+            Arc::new(Semaphore::new(1024)),
+        )
+    };
+    let held = make().packet(LIMIT).await.unwrap();
+    let mut next = make();
+    let waiting = next.packet(LIMIT);
+    tokio::pin!(waiting);
+    assert!(timeout(Duration::from_secs(1), &mut waiting).await.is_err());
+    drop(held);
+    let ready = waiting.await.unwrap();
+    assert_eq!(ready.1, [1, 2, 3, 4]);
+    assert!(
+        timeout(Duration::from_secs(90), make().packet(LIMIT))
+            .await
+            .is_err()
+    );
+    drop(ready);
+    assert_eq!(budget.available_permits(), 4);
+}

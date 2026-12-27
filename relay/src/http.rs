@@ -185,13 +185,14 @@ pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut BufReader<S>,
     secrets: Option<&[String]>,
     state: &Mutex<State>,
+    deadline: Instant,
 ) -> io::Result<bool> {
     let mut bytes = Vec::with_capacity(8192);
     while !bytes.ends_with(b"\r\n\r\n") {
         if bytes.len() == 8192 {
             return Err(invalid());
         }
-        let buf = io.fill_buf().await?;
+        let buf = tokio::time::timeout_at(deadline, io.fill_buf()).await??;
         if buf.is_empty() {
             return Err(invalid());
         }
@@ -234,7 +235,7 @@ pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         Action::Status(code) => code,
         Action::Command(n) => {
             bytes.resize(n, 0);
-            io.read_exact(&mut bytes).await?;
+            tokio::time::timeout_at(deadline, io.read_exact(&mut bytes)).await??;
             command(&bytes, state).await
         }
     };

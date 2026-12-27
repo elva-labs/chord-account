@@ -54,8 +54,20 @@ impl Rate {
     }
 }
 
+/// What a cgroup holds that the kernel cannot simply take back. Only a
+/// cgroup with a memory limit is this service's own.
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_bytes(max: &str, current: &str, stat: &str) -> Option<u64> {
+    max.trim().parse::<u64>().ok()?;
+    let cache = stat
+        .lines()
+        .find_map(|l| l.strip_prefix("inactive_file ")?.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    Some(current.trim().parse::<u64>().ok()?.saturating_sub(cache))
+}
+
 #[cfg(target_os = "linux")]
-pub(crate) fn memory_ok() -> bool {
+fn memory_bytes() -> Option<u64> {
     // Unified cgroup v2 accounts for the service including socket memory.
     let path = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
@@ -63,11 +75,16 @@ pub(crate) fn memory_ok() -> bool {
             s.lines()
                 .find_map(|l| l.strip_prefix("0::").map(str::to_owned))
         });
-    if let Some(path) = path.filter(|p| p.ends_with(".service")) {
-        return std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.current"))
-            .ok()
-            .and_then(|n| n.trim().parse::<u64>().ok())
-            .is_some_and(|n| n < 600 << 20);
+    if let Some(path) = path {
+        let read = |name| std::fs::read_to_string(format!("/sys/fs/cgroup{path}/{name}")).ok();
+        if let (Some(max), Some(current), Some(stat)) = (
+            read("memory.max"),
+            read("memory.current"),
+            read("memory.stat"),
+        ) && let Some(bytes) = cgroup_bytes(&max, &current, &stat)
+        {
+            return Some(bytes);
+        }
     }
     // Outside a dedicated service the cgroup can include unrelated processes.
     std::fs::read_to_string("/proc/self/status")
@@ -81,11 +98,14 @@ pub(crate) fn memory_ok() -> bool {
                     .ok()
             })
         })
-        .is_some_and(|kib| kib < 600 * 1024)
+        .and_then(|kib| kib.checked_mul(1024))
 }
 #[cfg(not(target_os = "linux"))]
+fn memory_bytes() -> Option<u64> {
+    None
+}
 pub(crate) fn memory_ok() -> bool {
-    true
+    memory_bytes().map_or(!cfg!(target_os = "linux"), |n| n < 600 << 20)
 }
 
 impl<C: Check> Server<C> {
@@ -128,8 +148,9 @@ impl<C: Check> Server<C> {
         sock.set_recv_buffer_size(32768)?;
         sock.set_send_buffer_size(32768)?;
         tcp.set_nodelay(true)?;
+        let deadline = Instant::now() + Duration::from_secs(if commands { 1 } else { 5 });
         let handshake = async {
-            let mut tls = self.tls.accept(tcp).await?;
+            let mut tls = tokio::time::timeout_at(deadline, self.tls.accept(tcp)).await??;
             let conn = &mut tls.get_mut().1;
             conn.set_buffer_limit(Some(32768));
             if !conn
@@ -148,6 +169,7 @@ impl<C: Check> Server<C> {
                     &mut tls,
                     commands.then_some(self.secrets.as_slice()),
                     &self.broker.state,
+                    deadline,
                 )
                 .await?
             {
@@ -183,6 +205,7 @@ impl<C: Check> Server<C> {
         let result = if memory_ok() {
             self.broker.admit(connect).await
         } else {
+            stats::count(&stats::MEMORY_STOP);
             Err(0x88)
         };
         drop(body);
@@ -194,11 +217,9 @@ impl<C: Check> Server<C> {
                 session::run(input, writer, rx, s, &self.broker.state).await;
             }
             Err(reason) => {
-                stats::count(if reason == 0x87 {
-                    &stats::DENIED
-                } else {
-                    &stats::UNAVAILABLE
-                });
+                if reason == 0x87 {
+                    stats::count(&stats::DENIED)
+                }
                 timeout(
                     Duration::from_secs(1),
                     session::send(&mut writer, input.ws, 2, &packet::connack(reason), &[]),
@@ -242,7 +263,14 @@ impl<C: Check> Server<C> {
         let report = async {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                stats::report()
+                let (open, queued) = {
+                    let state = self.broker.state.lock().unwrap();
+                    (
+                        state.router.peers.len(),
+                        crate::router::GLOBAL - state.router.global.available_permits(),
+                    )
+                };
+                stats::report(std::io::stderr(), open, queued, memory_bytes())
             }
         };
         tokio::select! {
@@ -267,7 +295,7 @@ type Permit = tokio::sync::OwnedSemaphorePermit;
 impl Limits {
     fn new(commands: bool) -> Self {
         let (slots, pending, rate, per_source, per_pending) = if commands {
-            (32, 32, 64, 32, 16)
+            (512, 512, 256, 32, 16)
         } else {
             (2000, 512, 50, 5, 8)
         };
@@ -379,5 +407,30 @@ mod tests {
             assert_eq!(limits.acquire(ip).is_some(), n <= 5);
         }
         assert!(limits.acquire("2001:db8:0:2::1".parse().unwrap()).is_some());
+    }
+
+    #[test]
+    fn only_a_limited_cgroup_counts_and_without_its_file_cache() {
+        let stat = "anon 5\ninactive_file 300\nactive_file 20\n";
+        assert_eq!(cgroup_bytes("734003200\n", "1000\n", stat), Some(700));
+        assert_eq!(cgroup_bytes("734003200\n", "1000\n", ""), Some(1000));
+        assert_eq!(cgroup_bytes("max\n", "1000\n", stat), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn command_sources_cannot_take_all_slots_or_rate() {
+        let mut limits = Limits::new(true);
+        let mut held = vec![];
+        for n in 0..4 {
+            for _ in 0..40 {
+                if let Some(p) = limits.acquire([127, 0, 0, n].into()) {
+                    held.push(p)
+                }
+            }
+        }
+        assert_eq!(held.len(), 64);
+        assert_eq!(limits.slots.available_permits(), 448);
+        assert!(limits.acquire([127, 0, 0, 5].into()).is_some());
+        assert_eq!(limits.rate, 256);
     }
 }

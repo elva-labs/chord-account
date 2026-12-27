@@ -15,7 +15,7 @@ pub const SECRET: &str = "01234567890123456789012345678901";
 
 pub struct Lab {
     pub port: u16,
-    command_port: u16,
+    pub command_port: u16,
     roots: RootCertStore,
 }
 impl Lab {

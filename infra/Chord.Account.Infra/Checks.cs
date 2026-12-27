@@ -597,7 +597,7 @@ internal static partial class Checks
         var expected = new (string Name, string[] Grants, int Timeout, int? Reserved, string Role)[]
         {
             ("Issuer", IssuerGrants, 29, 20, "IssuerRole"), ("Api", apiGrants, 29, 50, "ApiRole"),
-            ("Sweeper", SweeperGrants.Concat(CommandGrants(settings)).ToArray(), 300, 1, "SweeperRole"),
+            ("Sweeper", SweeperGrants, 300, 1, "SweeperRole"),
             ("RelayAuthorizer", AuthorizerGrants, 5, 10, "RelayAuthorizerRole"),
             ("DeviceCodePrune", DeviceCodePruneGrants, 60, null, "DeviceCodePruneRole"),
             ("InboxWorker", InboxWorkerGrants.Concat(queueing).ToArray(), 60, null, "InboxWorkerRole"),
@@ -790,6 +790,8 @@ internal static partial class Checks
             "only stages with their own relay send commands");
         var shared = api.DeepClone().AsObject();
         shared.Remove("CHORD_RELAY_OWN_HOST");
+        shared.Remove("CHORD_RELAY_COMMAND_HOST");
+        shared.Remove("CHORD_RELAY_COMMAND_PARAMETER");
         foreach (var apple in settings.Apple)
         {
             Require(Text(api[apple.SecretVariable]) == apple.SecretArn && api[apple.TopicVariable] is null,
@@ -797,7 +799,7 @@ internal static partial class Checks
             shared.Remove(apple.SecretVariable);
         }
 
-        Require(JsonNode.DeepEquals(shared, Variables("Sweeper")), "the sweep shares the API settings except APNs and the relay switch");
+        Require(JsonNode.DeepEquals(shared, Variables("Sweeper")), "the sweep shares the API settings except APNs, the relay switch and relay commands");
         Require(
             api["CHORD_NOTIFICATIONS_ACCOUNTS"]?.ToString() == (settings.NotificationAccounts.Length > 0 ? settings.NotificationAccounts : null)
                 && api["CHORD_NOTIFICATIONS_ENVIRONMENT"]?.ToString() == settings.Firebase?.Environment

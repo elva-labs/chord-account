@@ -10,7 +10,6 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use aws_sdk_iotdataplane::error::ProvideErrorMetadata;
 use aws_sdk_iotdataplane::error::SdkError;
 use aws_sdk_iotdataplane::operation::delete_connection::DeleteConnectionError;
 use aws_sdk_iotdataplane::primitives::Blob;
@@ -104,21 +103,16 @@ impl Relay {
             self.iot.end(devices).await;
             return;
         };
-        let calls = async {
-            tokio::join!(
-                self.iot.end(devices),
-                hint,
-                own.end(account, devices),
-                async {
-                    if let Some(position) = position {
-                        own.feed(account, position).await;
-                    }
+        tokio::join!(
+            self.iot.end(devices),
+            hint,
+            own.end(account, devices),
+            async {
+                if let Some(position) = position {
+                    own.feed(account, position).await;
                 }
-            );
-        };
-        if tokio::time::timeout(HINT_TIMEOUT, calls).await.is_err() {
-            tracing::warn!("relay calls timed out");
-        }
+            }
+        );
     }
 
     pub async fn mail(&self, account: &Id, device: &Id) {
@@ -126,12 +120,7 @@ impl Relay {
         let Some(own) = &self.own else {
             return hint.await;
         };
-        let calls = async {
-            tokio::join!(hint, own.mail(account, device));
-        };
-        if tokio::time::timeout(HINT_TIMEOUT, calls).await.is_err() {
-            tracing::warn!("relay hints timed out");
-        }
+        tokio::join!(hint, own.mail(account, device));
     }
 }
 
@@ -196,12 +185,19 @@ impl Broker {
                             Ok(Ok(_)) => {}
                             Ok(Err(error)) if not_connected(&error) => {}
                             Ok(Err(error)) => tracing::warn!(
-                                failure = failure(&error),
-                                code = error.code().unwrap_or("none"),
+                                relay = "iot",
+                                operation = "end",
+                                reason = failure(&error),
+                                status = error.raw_response().map(|r| r.status().as_u16()),
                                 "the relay connection was not ended"
                             ),
                             Err(_) => {
-                                tracing::warn!("the relay connection was not ended in time");
+                                tracing::warn!(
+                                    relay = "iot",
+                                    operation = "end",
+                                    reason = "timeout",
+                                    "the relay connection was not ended in time"
+                                );
                             }
                         }
                     });
@@ -265,11 +261,19 @@ impl Broker {
                     Ok(Ok(_)) => {}
                     Ok(Err(error)) => tracing::warn!(
                         ?kind,
-                        failure = failure(&error),
-                        code = error.code().unwrap_or("none"),
+                        operation = "hint",
+                        relay = "iot",
+                        reason = failure(&error),
+                        status = error.raw_response().map(|r| r.status().as_u16()),
                         "a hint was not published"
                     ),
-                    Err(_) => tracing::warn!(?kind, "a hint was not published in time"),
+                    Err(_) => tracing::warn!(
+                        ?kind,
+                        relay = "iot",
+                        operation = "hint",
+                        reason = "timeout",
+                        "a hint was not published in time"
+                    ),
                 }
             }
         }
@@ -349,9 +353,11 @@ mod tests {
         assert!(
             commands.contains(&serde_json::json!({"op":"hint","account":account,"position":42}))
         );
-        tokio::time::timeout(Duration::from_millis(1500), calls)
+        let start = Instant::now();
+        tokio::time::timeout(CALL_TIMEOUT + Duration::from_millis(500), calls)
             .await
             .unwrap();
+        assert!(start.elapsed() > Duration::from_secs(2));
     }
 
     #[tokio::test]
@@ -382,7 +388,7 @@ mod tests {
             assert!(started.elapsed() < CALL_TIMEOUT * 2);
         }
         let logged = log.text();
-        for code in ["InternalFailureException", "ForbiddenException"] {
+        for code in ["status=500", "status=403"] {
             assert!(logged.contains(code), "{code} is not in {logged}");
         }
         for id in [device, Id::from([2; 16])] {
@@ -416,7 +422,7 @@ mod tests {
             relay.end(&[device]).await;
             relay.mail(&account, &device).await;
             let logged = log.text();
-            let failure = format!("failure=\"{kind}\"");
+            let failure = format!("reason=\"{kind}\"");
             assert_eq!(logged.matches(&failure).count(), 2, "{kind}: {logged}");
             for id in [account, device] {
                 assert!(!logged.contains(&id.to_string()), "{id} is in {logged}");

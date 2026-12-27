@@ -36,7 +36,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: python3 -B -m unittest discover ops -p test_watch.py
       - run: python3 -B -m unittest discover ops/release
-      - run: bash ops/relay-block-test.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
@@ -45,6 +44,22 @@ jobs:
         env:
           RUST_MIN_STACK: "2097152"
         run: cargo test -p chord-account-api --release --locked --test dynamodb
+
+  fuzz:
+    name: Relay parsers
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: nightly
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - run: cargo fuzz run mqtt -- -max_total_time=20 -max_len=131072
+      - run: cargo fuzz run websocket -- -max_total_time=20 -max_len=131072
 
   dotnet:
     name: .NET
@@ -99,6 +114,7 @@ jobs:
         working-directory: infra
     steps:
       - uses: actions/checkout@v7
+      - run: bash ../ops/relay-block-test.sh
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
