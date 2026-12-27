@@ -14,7 +14,7 @@ fi
 stack=$1 account=$2 action=$3
 
 if ! [[ $account =~ ^[A-Za-z0-9_-]{22}$ ]]; then
-  echo "::error::An account id is 22 characters of base64url, not '$account'."
+  echo "::error::An account id is 22 characters of base64url."
   exit 1
 fi
 case $action in
@@ -32,8 +32,11 @@ output() {
 }
 table=$(output AccountTable)
 endpoint=$(output RelayDataEndpoint)
-host=$(output RelayCommandHost)
 parameter=$(output RelayCommandParameter)
+host=
+if [ -n "$parameter" ]; then
+  host="link-1.${ACCOUNT_DOMAIN:?The stage needs ACCOUNT_DOMAIN}"
+fi
 if [ -z "$table" ] || [ "$table" = None ] || [ -z "$endpoint" ] || [ "$endpoint" = None ]; then
   echo "::error::$stack does not name the account table and the relay's data endpoint."
   exit 1
@@ -46,15 +49,15 @@ if ! aws dynamodb update-item --table-name "$table" --key "$key" \
   --expression-attribute-names '{"#blocked":"relay_blocked","#pk":"pk"}' \
   --update-expression "${update[@]}" 2>"${RUNNER_TEMP:-/tmp}/update.err"; then
   if grep -q ConditionalCheckFailedException "${RUNNER_TEMP:-/tmp}/update.err"; then
-    echo "::error::There is no account $account."
+    echo "::error::There is no such account."
   else
-    cat "${RUNNER_TEMP:-/tmp}/update.err" >&2
+    echo "::error::The relay block could not be updated." >&2
   fi
   exit 1
 fi
 
 if [ "$action" = clear ]; then
-  echo "The relay block of $account is cleared."
+  echo "The relay block is cleared."
   exit 0
 fi
 
@@ -66,7 +69,7 @@ devices=$(aws dynamodb query "${query[@]}" \
   --key-condition-expression '#pk = :pk AND begins_with(#sk, :device)' \
   --expression-attribute-names '{"#pk":"pk","#sk":"sk"}' \
   --expression-attribute-values "$(jq -nc --arg pk "ACCOUNT#$account" '{":pk": {S: $pk}, ":device": {S: "DEVICE#"}}')" \
-  --projection-expression '#sk' --output json | jq -r '.Items[].sk.S | sub("^DEVICE#"; "")')
+  --projection-expression '#sk' --output json 2>/dev/null | jq -r '.Items[].sk.S | sub("^DEVICE#"; "")')
 
 # Keep the secret out of arguments, diagnostics and the workflow log.
 end_own() {
@@ -83,7 +86,7 @@ end_own() {
   while read -r body; do
     if ! printf '%s\n' "$header" | curl -q --silent --max-time 1 --header @- \
       --header 'Content-Type: application/json' --data "$body" --output /dev/null \
-      --write-out '%{http_code}' "https://$host:8443/command" | grep -qx 200; then
+      --write-out '%{http_code}' "https://$host:8443/command" | grep -x 200 >/dev/null; then
       failed=1
     fi
   done <<<"$batches"
@@ -105,13 +108,12 @@ for device in $devices; do
     : # Not connected.
   else
     failed=$((failed + 1))
-    cat "${RUNNER_TEMP:-/tmp}/delete.err" >&2
   fi
 done
 if [ -n "$own" ] && ! wait "$own"; then
   echo "::warning::Could not confirm all disconnections at Chord's relay."
 fi
-echo "$account is blocked from the relay. Connections ended: $ended. Failed: $failed."
+echo "The account is blocked from the relay. Connections ended: $ended. Failed: $failed."
 if [ "$failed" -gt 0 ]; then
   echo "::warning::$failed connections were not ended; the authorizer refuses them at their next refresh."
 fi

@@ -1,0 +1,203 @@
+"""Run only on the ephemeral dev runner. Never print provider or SSH diagnostics."""
+import http.client
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+
+import material
+
+
+def retry(action, attempts, delay=3):
+    for attempt in range(attempts):
+        try:
+            return action()
+        except Exception:
+            if attempt + 1 == attempts:
+                raise
+            time.sleep(delay)
+
+
+def firewall(api, name, runner=None):
+    ports = [dict(protocol="tcp", fromPort=p, toPort=p, cidrs=["0.0.0.0/0"], ipv6Cidrs=[])
+             for p in (443, 8443)]
+    if runner:
+        ports.append(dict(protocol="tcp", fromPort=22, toPort=22,
+                          cidrs=[f"{ipaddress.IPv4Address(runner)}/32"], ipv6Cidrs=[]))
+    api.put_instance_public_ports(instanceName=name, portInfos=ports)
+
+    def verify():
+        opened = api.get_instance_port_states(instanceName=name)["portStates"]
+        def shape(p):
+            return (p["protocol"], p["fromPort"], p["toPort"], tuple(p.get("cidrs", [])),
+                    tuple(p.get("ipv6Cidrs", [])), tuple(p.get("cidrListAliases", [])))
+        if sorted(map(shape, ports)) != sorted(shape(p) for p in opened if p["state"] == "open"):
+            raise RuntimeError()
+    retry(verify, 10, 2)
+
+
+def ssh(api, name, directory):
+    access = api.get_instance_access_details(instanceName=name, protocol="ssh")["accessDetails"]
+    address = str(ipaddress.IPv4Address(access["ipAddress"]))
+    pins = []
+    for key in access["hostKeys"]:
+        algorithm = key["algorithm"]
+        if algorithm in ("ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa"):
+            pins.append(f"{address} {algorithm} {key['publicKey']}")
+    if not pins or access["username"] != "ubuntu":
+        raise RuntimeError()
+    key = directory / "key"
+    known = directory / "hosts"
+    key.write_text(access["privateKey"].strip() + "\n")
+    key.chmod(0o600)
+    (directory / "key-cert.pub").write_text(access["certKey"].strip() + "\n")
+    known.write_text("\n".join(pins) + "\n")
+
+    def remote(command, data=b""):
+        subprocess.run(["ssh", "-F", "/dev/null", "-oBatchMode=yes", "-oIdentitiesOnly=yes",
+            "-oConnectTimeout=6", "-oStrictHostKeyChecking=yes", "-oGlobalKnownHostsFile=/dev/null",
+            f"-oUserKnownHostsFile={known}", "-i", str(key), f"ubuntu@{address}", "sudo -n " + command],
+            input=data, capture_output=True, timeout=45, check=True)
+    remote("test -f /etc/chord/ready")
+    return remote
+
+
+def carrier(host, transport):
+    # A real authorization refusal tests both transports even when IoT owns the stage.
+    import paho.mqtt.client as mqtt
+    device = secrets.token_urlsafe(16)
+    account = secrets.token_urlsafe(16)
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=device,
+                         protocol=mqtt.MQTTv5, transport=transport, reconnect_on_failure=False)
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    if transport == "tcp":
+        context.set_alpn_protocols(["mqtt"])
+    else:
+        client.ws_set_options(path="/mqtt")
+    client.tls_set_context(context)
+    client.username_pw_set("?v=1.0.0", "invalid")
+    client.will_set(f"chord/v1/{account}/all/{device}", b"\x01\x06" + bytes(23) + b"\x01", qos=1)
+    props = mqtt.Properties(mqtt.PacketTypes.CONNECT)
+    props.MaximumPacketSize = 245760
+    props.SessionExpiryInterval = 0
+    refused = threading.Event()
+
+    def answer(client, userdata, flags, reason, properties):
+        if reason.value == 0x87:
+            refused.set()
+    client.on_connect = answer
+    client.connect_timeout = 5
+    client.connect(host, 443, 60, clean_start=True, properties=props)
+    client.loop_start()
+    try:
+        if not refused.wait(7):
+            raise RuntimeError()
+    finally:
+        client.disconnect()
+        client.loop_stop()
+
+
+def status(host, port, path, command=None):
+    connection = http.client.HTTPSConnection(host, port, timeout=5)
+    try:
+        if command:
+            body = json.dumps(dict(op="end", account=secrets.token_urlsafe(16), devices=[]))
+            connection.request("POST", path, body, {"X-Relay-Secret": command})
+        else:
+            connection.request("GET", path)
+        if connection.getresponse().status != 200:
+            raise RuntimeError()
+    finally:
+        connection.close()
+
+
+def archive(files):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as tar:
+        for name, data in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.mode = 0o600
+            entry.size = len(data)
+            tar.addfile(entry, io.BytesIO(data))
+    return stream.getvalue()
+
+
+def release(remote, outputs, tls, ssm, rotate):
+    host = "link-1." + os.environ["ACCOUNT_DOMAIN"]
+    url = outputs["RelayCheckUrl"]
+    files = dict(tls, environment=f"RELAY_HOST={host}\nCHECK_URL={url}\n".encode(),
+                 signers=b"ci " + Path("out/signing-key.pub").read_bytes(),
+                 installer=Path("ops/host/install.sh").read_bytes())
+    installer = "bash /etc/chord/installer "
+    first = True
+
+    def install(check, commands):
+        nonlocal first
+        data = archive(dict(files, check=check.encode(), command="\n".join(commands).encode()))
+        remote("tar -xf - -C /etc/chord --no-same-owner", data)
+        try:
+            if first:
+                remote(installer + "install", Path("out/relay.tar").read_bytes())
+                first = False
+            else:
+                remote("systemctl restart relay")
+            retry(lambda: status(host, 443, "/health"), 12, 4)
+            for key in commands:
+                status(host, 8443, "/command", key)
+            for transport in ("tcp", "websockets"):
+                carrier(host, transport)
+        except BaseException:
+            print("Install or verification failed. Attempting package rollback.", flush=True)
+            remote(installer + "rollback")
+            retry(lambda: status(host, 443, "/health"), 6)
+            print("Previous package healthy.", flush=True)
+            raise
+    material.provision(ssm, install, rotate)
+    remote(installer + "prune")
+
+
+def main(action):
+    import boto3
+    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("AWS_REGION") != "eu-north-1":
+        raise RuntimeError()
+    stack = boto3.client("cloudformation").describe_stacks(StackName="ChordAccount-dev")["Stacks"][0]
+    outputs = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+    name = outputs["RelayInstance"]
+    api = boto3.client("lightsail")
+    if action == "close":
+        firewall(api, name)
+        return
+    outputs["RelayCheckUrl"] = boto3.client("lambda").get_function_url_config(
+        FunctionName=outputs["RelayCheckName"])["FunctionUrl"]
+    tls = material.certificate(boto3.client("acm"), outputs["RelayCertificateArn"])
+    ip = subprocess.run(["curl", "-q", "-4fsS", "--max-time", "10", "https://checkip.amazonaws.com"],
+                        check=True, capture_output=True).stdout.decode().strip()
+    ssm = boto3.client("ssm")
+    ssm.put_parameter(Name=material.PREFIX + "ssh-until", Type="String",
+                      Value=str(int(time.time()) + 600), Overwrite=True)
+    try:
+        firewall(api, name, ip)
+        with tempfile.TemporaryDirectory() as directory:
+            remote = retry(lambda: ssh(api, name, Path(directory)), 36, 5)
+            release(remote, outputs, tls, ssm, action == "rotate")
+    finally:
+        firewall(api, name)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    try:
+        main(sys.argv[1])
+    except Exception:
+        sys.exit("Relay operation failed. Check stack readiness, access, service and TLS health.")

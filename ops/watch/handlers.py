@@ -239,3 +239,21 @@ def disconnect(event, context):
         drain(event["revision"], current, pages, delete, time.sleep)
     except Exception:
         raise RuntimeError("relay drain failed") from None
+
+
+def guard(event, context):
+    """Close SSH even if a runner disappears between opening it and cleanup."""
+    api = client("lightsail")
+    name = ENV["INSTANCE"]
+    ports = api.get_instance_port_states(instanceName=name)["portStates"]
+    if not any(p["state"] == "open" and p["fromPort"] <= 22 <= p["toPort"] for p in ports):
+        return
+    try:
+        until = int(client("ssm").get_parameter(Name=ENV["LEASE"])["Parameter"]["Value"])
+        if 0 < until - time.time() <= 600:
+            return
+    except Exception:
+        pass
+    api.put_instance_public_ports(instanceName=name, portInfos=[
+        dict(protocol="tcp", fromPort=p, toPort=p, cidrs=["0.0.0.0/0"], ipv6Cidrs=[])
+        for p in (443, 8443)])

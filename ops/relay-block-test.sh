@@ -13,7 +13,7 @@ case "$1 $2" in
   'cloudformation describe-stacks')
     jq -nc --arg enabled "$enabled" '
       {AccountTable:"accounts", RelayDataEndpoint:"iot.example.com"} +
-      (if $enabled=="yes" then {RelayCommandHost:"link-1.example.com", RelayCommandParameter:"/command"} else {} end)
+      (if $enabled=="yes" then {RelayCommandParameter:"/command"} else {} end)
       | to_entries | map({OutputKey:.key, OutputValue:.value})' ;;
   'dynamodb update-item') ;;
   'dynamodb query')
@@ -24,6 +24,7 @@ case "$1 $2" in
     jq -nc '{Parameter:{Type:"SecureString",Value:({current:("dummy" * 8)}|tojson)}}' ;;
   'iot-data delete-connection')
     echo "${!#}" >>"$RUNNER_TEMP/iot"
+    echo "device ${!#} at iot.example.com" >&2
     exit "$iot_status" ;;
   *) exit 1 ;;
 esac
@@ -38,6 +39,7 @@ echo "$2" >"$RUNNER_TEMP/body"
 echo "$status"
 CURL
 chmod +x "$RUNNER_TEMP/aws" "$RUNNER_TEMP/curl"
+export ACCOUNT_DOMAIN=example.com
 export enabled status iot_status scenario
 for scenario in off clear block refused unavailable iot_failure; do
   enabled=yes action=block status=200 iot_status=0
@@ -49,7 +51,7 @@ for scenario in off clear block refused unavailable iot_failure; do
   esac
   for file in body calls iot; do : >"$RUNNER_TEMP/$file"; done
   result=$(bash "$(dirname "$0")/relay-block.sh" stack oKCgoKCgoKCgoKCgoKCgoA "$action" 2>&1)
-  [[ $result != *dummy* ]]
+  [[ $result != *dummy* && $result != *iot.example.com* && $result != *link-1* && $result != *oKCgoKCgoKCgoKCgoKCgoA* ]]
   [[ $(sed -n 2p "$RUNNER_TEMP/calls") == "dynamodb update-item" ]]
   if [[ $action == clear ]]; then
     [[ $(wc -l <"$RUNNER_TEMP/calls") -eq 2 ]]

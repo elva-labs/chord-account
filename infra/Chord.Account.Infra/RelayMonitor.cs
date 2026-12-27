@@ -12,7 +12,7 @@ namespace Chord.Account.Infra;
 
 internal sealed class RelayMonitor : Construct
 {
-    internal RelayMonitor(Construct scope, Settings settings, Storage storage, string instance,
+    internal RelayMonitor(Construct scope, Settings settings, Storage storage, OwnRelay server,
         string endpoint, Topic topic, Function check) : base(scope, "Watch")
     {
         const string metrics = "Chord/Relay";
@@ -38,6 +38,7 @@ internal sealed class RelayMonitor : Construct
                 FunctionName = settings.Staged($"chord-relay-{handler}"),
             });
         }
+        var guard = Worker("Guard", "guard", 20);
         var writer = Worker("Writer", "writer", 8);
         var drain = Worker("Drain", "disconnect", 900);
         var probe = Worker("Probe", "monitor", 55);
@@ -65,7 +66,7 @@ internal sealed class RelayMonitor : Construct
         drain.AddEnvironment("ENDPOINT", endpoint);
         probe.AddEnvironment("STAGE", settings.Stage);
         probe.AddEnvironment("HOST", $"link-1.{settings.Domain}");
-        probe.AddEnvironment("INSTANCE", instance);
+        probe.AddEnvironment("INSTANCE", server.Instance);
         probe.AddEnvironment("TOPIC", topic.TopicArn);
         probe.AddEnvironment("WRITER", writer.FunctionName);
         probe.AddEnvironment("DRAIN", drain.FunctionName);
@@ -85,6 +86,14 @@ internal sealed class RelayMonitor : Construct
         {
             Actions = new[] { "lambda:InvokeFunction" }, Resources = new[] { probe.FunctionArn },
         }));
+        guard.AddEnvironment("INSTANCE", server.Instance);
+        guard.AddEnvironment("LEASE", $"/chord-account/{settings.Stage}/relay/ssh-until");
+        Allow(guard, "ssm:GetParameter",
+            $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter/chord-account/{settings.Stage}/relay/ssh-until");
+        Allow(guard, "lightsail:PutInstancePublicPorts", server.InstanceArn);
+        Allow(guard, "lightsail:GetInstancePortStates", "*");
+        var cleanup = new Rule(this, "Cleanup", new RuleProps { Schedule = Schedule.Rate(Duration.Minutes(1)) });
+        cleanup.AddTarget(new Amazon.CDK.AWS.Events.Targets.LambdaFunction(guard));
         var rule = new Rule(this, "Minute", new RuleProps { Schedule = Schedule.Rate(Duration.Minutes(1)) });
         rule.AddTarget(new Amazon.CDK.AWS.Events.Targets.LambdaFunction(probe));
         probe.ConfigureAsyncInvoke(new EventInvokeConfigOptions { RetryAttempts = 0, MaxEventAge = Duration.Minutes(1) });
@@ -116,6 +125,7 @@ internal sealed class RelayMonitor : Construct
         Watch("CertificateDays", 30, low: true);
         Watch("MemoryLimit");
         var minute = new MetricOptions { Period = Duration.Minutes(1), Statistic = "Sum" };
+        Watch("GuardErrors", metric: guard.MetricErrors(minute));
         Watch("CheckErrors", metric: check.MetricErrors(minute));
         Watch("ProbeErrors", metric: probe.MetricErrors(minute));
         Watch("DrainErrors", metric: drain.MetricErrors(minute));

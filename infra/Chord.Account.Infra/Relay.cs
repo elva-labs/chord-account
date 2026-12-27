@@ -106,8 +106,8 @@ internal sealed class Relay : Construct
             check.Allow(new[] { "ssm:GetParameter" },
                 new[] { $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}" });
             checkFunction = check.Function;
-            var url = check.Function.AddFunctionUrl(new FunctionUrlOptions { AuthType = FunctionUrlAuthType.NONE });
-            _ = new CfnOutput(Stack.Of(this), "RelayCheckUrl", new CfnOutputProps { Value = url.Url });
+            _ = check.Function.AddFunctionUrl(new FunctionUrlOptions { AuthType = FunctionUrlAuthType.NONE });
+
         }
 
         var authorizer = new CfnAuthorizer(this, "IotAuthorizer", new CfnAuthorizerProps
@@ -163,8 +163,8 @@ internal sealed class Relay : Construct
 
         if (checkFunction is not null)
         {
-            var server = new OwnRelay(Stack.Of(this), settings, zone);
-            _ = new RelayMonitor(Stack.Of(this), settings, storage, server.Instance, DataEndpoint, alarms, checkFunction);
+            var server = new OwnRelay(Stack.Of(this), settings, zone, checkFunction);
+            _ = new RelayMonitor(Stack.Of(this), settings, storage, server, DataEndpoint, alarms, checkFunction);
         }
 
         Metric Iot(string name, string protocol) => new(new MetricProps
@@ -238,6 +238,11 @@ internal sealed class Relay : Construct
                 MaxSessionDuration = Duration.Hours(1),
             });
             Allow(ProbeRole, new[] { "cloudformation:DescribeStacks" }, new[] { stackArn });
+            if (settings.OwnRelay)
+            {
+                Allow(ProbeRole, new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
+                    Attributes("RELAY", new[] { "pk", "sk", "destination" }));
+            }
             Allow(ProbeRole, new[] { "kms:Sign" }, new[] { storage.SigningKey.KeyArn },
                 new Dictionary<string, object>
                 {

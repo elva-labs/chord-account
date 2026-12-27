@@ -1,4 +1,5 @@
 using Amazon.CDK;
+using Amazon.CDK.AWS.IAM;
 using CertificateManager = Amazon.CDK.AWS.CertificateManager;
 using Amazon.CDK.AWS.Lightsail;
 using Amazon.CDK.AWS.Route53;
@@ -9,12 +10,13 @@ namespace Chord.Account.Infra;
 internal sealed class OwnRelay : Construct
 {
     public string Instance { get; }
+    public string InstanceArn { get; }
 
-    public OwnRelay(Construct scope, Settings settings, IHostedZone zone) : base(scope, "Own")
+    public OwnRelay(Construct scope, Settings settings, IHostedZone zone, Amazon.CDK.AWS.Lambda.Function check) : base(scope, "Own")
     {
         if (settings.Stage != "dev")
         {
-            throw new InvalidOperationException("The own relay is for dev only.");
+            throw new InvalidOperationException("The own relay is for a stage other than production. Only dev is supported.");
         }
 
         // CloudFormation retains this parameter between deployments. Changing it replaces only the machine.
@@ -51,6 +53,27 @@ internal sealed class OwnRelay : Construct
             },
         });
         Instance = server.Ref;
+        InstanceArn = server.AttrInstanceArn;
+        var release = new Role(this, "Release", new RoleProps
+        {
+            RoleName = settings.Staged("chord-account-relay-release"), AssumedBy = Relay.GitHub(settings),
+        });
+        void Grant(string actions, params string[] resources) =>
+            release.AddToPolicy(new PolicyStatement(new PolicyStatementProps
+            {
+                Actions = actions.Split(' '), Resources = resources,
+            }));
+        var region = $"arn:{Aws.PARTITION}";
+        var account = $"{Aws.REGION}:{Aws.ACCOUNT_ID}";
+        var parameter = $"{region}:ssm:{account}:parameter/chord-account/{settings.Stage}/relay";
+        Grant("ssm:GetParameter ssm:PutParameter", $"{parameter}/check", $"{parameter}/command");
+        Grant("ssm:PutParameter", $"{parameter}/ssh-until");
+        Grant("lambda:GetFunctionUrlConfig", check.FunctionArn);
+        _ = new CfnOutput(Stack.Of(this), "RelayCheckName", new CfnOutputProps { Value = check.FunctionName });
+        Grant("acm:ExportCertificate", certificate.Ref);
+        Grant("lightsail:GetInstanceAccessDetails lightsail:PutInstancePublicPorts", InstanceArn);
+        Grant("lightsail:GetInstancePortStates", "*");
+        Grant("cloudformation:DescribeStacks", $"{region}:cloudformation:{account}:stack/{settings.MainStackName}/*");
         var address = new CfnStaticIp(this, "Address", new CfnStaticIpProps
         {
             StaticIpName = settings.RelayName,

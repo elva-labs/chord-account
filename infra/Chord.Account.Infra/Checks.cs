@@ -304,8 +304,7 @@ internal static partial class Checks
                 && main.OfType("AWS::Lambda::Permission").All(permission =>
                     IsFunctionOtherThan(main, "PushProofSenderFunction", permission.Resource["Properties"]!["FunctionName"])),
             "no resource-based permission lets anything invoke the push proof, and every permission refers to the function it is for");
-        // Who may invoke it: the Push proof workflow's role, through one statement, and no other role of the stack
-        // holds any Lambda action.
+        // Who may invoke it: the Push proof workflow's role, through one statement, alongside the dev relay functions.
         var invokers = main.OfType("AWS::IAM::Policy")
             .SelectMany(policy => Statements(policy.Resource["Properties"]!)
                 .Where(statement => Many(statement["Action"]).Any(action => Text(action).StartsWith("lambda:", StringComparison.Ordinal)))
@@ -316,8 +315,15 @@ internal static partial class Checks
                     select $"{Render(role)} {Render(action)} {Render(resource)} {statement["Condition"]?.ToJsonString() ?? ""}".TrimEnd()))
             .ToArray();
         Require(
-            invokers.Where(i => !i.StartsWith("Watch", StringComparison.Ordinal)).SequenceEqual(new[] { "PushProofRunnerRole lambda:InvokeFunction PushProofSenderFunction" }),
-            $"only the Push proof workflow's role may invoke the push proof, and nothing else holds a Lambda action, and has: {string.Join(", ", invokers)}");
+            invokers.Order().SequenceEqual(new[] { "PushProofRunnerRole lambda:InvokeFunction PushProofSenderFunction" }
+                .Concat(settings.OwnRelay ? new[]
+                {
+                    "OwnRelease lambda:GetFunctionUrlConfig RelayCheckFunction",
+                    "WatchOperator lambda:InvokeFunction WatchProbe",
+                    "WatchProbeRole lambda:InvokeFunction WatchDrain",
+                    "WatchProbeRole lambda:InvokeFunction WatchWriter",
+                } : Array.Empty<string>()).Order()),
+            $"only the Push proof workflow's role may invoke the push proof, and the remaining invocations stay within the relay: {string.Join(", ", invokers)}");
     }
 
     private static void Edge(Template edge, Settings settings)
@@ -830,7 +836,7 @@ internal static partial class Checks
 
         var rules = main.OfType("AWS::Events::Rule").Select(rule => rule.Resource["Properties"]!).ToList();
         JsonNode Target(JsonNode rule) => rule["Targets"]!.AsArray().Single()!;
-        Require(rules.Count == (settings.OwnRelay ? 4 : 3), "only the relay adds a fourth schedule");
+        Require(rules.Count == (settings.OwnRelay ? 5 : 3), "only the relay adds the monitor and firewall schedules");
         if (settings.OwnRelay)
         {
             var watch = rules.Single(rule => Render(Target(rule)["Arn"]) == "WatchProbe");
@@ -1111,7 +1117,7 @@ internal static partial class Checks
             {
                 "1 LessThanThreshold RelayAlarms", "30 LessThanThreshold RelayAlarms",
                 "50 GreaterThanOrEqualToThreshold RelayAlarms", "80 GreaterThanOrEqualToThreshold RelayAlarms",
-            }.Concat(Enumerable.Repeat("1 GreaterThanOrEqualToThreshold RelayAlarms", 8)) : Array.Empty<string>()).Order()),
+            }.Concat(Enumerable.Repeat("1 GreaterThanOrEqualToThreshold RelayAlarms", 9)) : Array.Empty<string>()).Order()),
             "three alarms at half of each quota, one on codes the issuer does not know, three on the inbox worker, "
                 + "and where there is a sender one on its failures, one on provider refusals and one on the dead-letter "
                 + "queue, notify the operators");
@@ -1153,6 +1159,17 @@ internal static partial class Checks
             + "'Null':{'dynamodb:LeadingKeys':'false','dynamodb:Attributes':'false'}}");
         if (settings.OwnRelay)
         {
+            var parameter = $"arn:AWS::Partition:ssm:AWS::Region:AWS::AccountId:parameter/chord-account/{settings.Stage}/relay";
+            GitHubRole("OwnRelease", settings.Staged("chord-account-relay-release"), new[]
+            {
+                "acm:ExportCertificate OwnCertificate", "lambda:GetFunctionUrlConfig RelayCheckFunction",
+                "lightsail:GetInstanceAccessDetails OwnServer", "lightsail:PutInstancePublicPorts OwnServer",
+                "lightsail:GetInstancePortStates *",
+                $"cloudformation:DescribeStacks arn:AWS::Partition:cloudformation:AWS::Region:AWS::AccountId:stack/{settings.MainStackName}/*",
+                $"ssm:GetParameter {parameter}/check", $"ssm:GetParameter {parameter}/command",
+                $"ssm:PutParameter {parameter}/check", $"ssm:PutParameter {parameter}/command",
+                $"ssm:PutParameter {parameter}/ssh-until",
+            });
             GitHubRole("WatchOperator", settings.Staged("chord-account-relay-switch"),
                 new[] { "lambda:InvokeFunction WatchProbe" });
             var writes = RoleGrants("WatchWriterRole").Where(g => !g.StartsWith("logs:", StringComparison.Ordinal));
@@ -1197,7 +1214,11 @@ internal static partial class Checks
                 $"dynamodb:DeleteItem StorageAccountTableV2 {probeKeys}",
                 $"dynamodb:PutItem StorageAccountTableV2 {probeKeys}",
                 $"dynamodb:UpdateItem StorageAccountTableV2 {probeKeys}",
-            });
+            }.Concat(settings.OwnRelay ? new[]
+            {
+                "dynamodb:GetItem StorageAccountTableV2 " + AccountAttributes("'pk','sk','destination'")
+                    .Replace("ACCOUNT#*", "RELAY", StringComparison.Ordinal),
+            } : Array.Empty<string>()).ToArray());
         }
 
         // The Push proof workflow's role, where the push proof is: it invokes the proof's function and does nothing else.
