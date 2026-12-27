@@ -21,6 +21,7 @@ name = "push-proof"
 path = "src/push_proof.rs"
 
 [dependencies]
+chord-version = { path = "../version" }
 aws-config = { version = "1.14.0", features = ["behavior-version-latest"] }
 aws-credential-types = "1.4.0"
 aws-sdk-dynamodb = "1.145.0"

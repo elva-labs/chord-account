@@ -43,6 +43,22 @@ jobs:
           RUST_MIN_STACK: "2097152"
         run: cargo test -p chord-account-api --release --locked --test dynamodb
 
+  fuzz:
+    name: Relay parsers
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: nightly
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - run: cargo fuzz run mqtt -- -max_total_time=20 -max_len=131072
+      - run: cargo fuzz run websocket -- -max_total_time=20 -max_len=131072
+
   dotnet:
     name: .NET
     runs-on: ubuntu-26.04
