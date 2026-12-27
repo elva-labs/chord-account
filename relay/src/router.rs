@@ -73,6 +73,7 @@ impl Sink {
         let len = bytes.len() as u32;
         // Reserve capacity for reliable traffic. Control packets have their own lane.
         if !reliable
+            && topic.from().is_some()
             && (self.frames.available_permits() <= 100
                 || self.bytes.available_permits() < bytes.len() + 256 * 1024
                 || global.available_permits() < bytes.len() + 8 * 1024 * 1024)
@@ -109,7 +110,7 @@ pub struct Peer {
 }
 pub struct Router {
     pub peers: BTreeMap<Key, Peer>,
-    global: Arc<Semaphore>,
+    pub(crate) global: Arc<Semaphore>,
     next: Generation,
     pending: HashMap<(Id, Generation), Id>,
     recent: HashMap<Key, Instant>,
@@ -140,6 +141,9 @@ impl Router {
         self.pending.retain(|&(d, _), a| (*a, d) != key);
         self.pending.insert((key.1, self.next), key.0);
         Some(self.next)
+    }
+    pub fn pending(&self, key: Key, g: Generation) -> bool {
+        self.pending.get(&(key.1, g)) == Some(&key.0)
     }
     pub fn cancel(&mut self, d: Id, g: Generation) -> bool {
         self.pending.remove(&(d, g)).is_some()
@@ -298,5 +302,27 @@ mod tests {
         r.route(t, frame, true);
         assert!(slow.queue.try_recv().is_ok());
         assert_eq!(*slow.stop.borrow(), 0);
+    }
+
+    #[test]
+    fn direct_routes_require_the_matching_subscription_and_account() {
+        let mut r = Router::default();
+        let mut target = add(&mut r, (A, D));
+        let mut other = add(&mut r, (B, D));
+        let topic = Topic::Device {
+            account: A,
+            to: D,
+            from: B,
+        };
+        r.subscribe(other.key, other.generation, false);
+        r.route(topic, vec![1; 26].into(), true);
+        assert!(target.queue.try_recv().is_err());
+        for _ in 0..2 {
+            r.subscribe(target.key, target.generation, false);
+        }
+        r.route(topic, vec![2; 26].into(), true);
+        assert_eq!(target.queue.try_recv().unwrap().topic, topic);
+        assert!(target.queue.try_recv().is_err());
+        assert!(other.queue.try_recv().is_err());
     }
 }

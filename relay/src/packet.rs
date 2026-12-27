@@ -39,6 +39,14 @@ impl<'a> Fields<'a> {
     }
 }
 
+fn topic(name: &str) -> Option<Topic> {
+    // Bound base64 decoding of each level before calling the wire parser.
+    if name.len() > 77 || name.split('/').any(|level| level.len() > 22) {
+        return None;
+    }
+    Topic::parse(name)
+}
+
 pub fn connect(body: &[u8]) -> Option<Connect<'_>> {
     let mut f = Fields(body);
     // Clean Start, username, password and non-retained QoS 1 will.
@@ -60,11 +68,15 @@ pub fn connect(body: &[u8]) -> Option<Connect<'_>> {
     if !maximum {
         return None;
     }
-    let device = f.text()?.parse().ok()?;
+    let client = f.text()?;
+    if client.len() != 22 {
+        return None;
+    }
+    let device = client.parse().ok()?;
     if f.byte()? != 0 {
         return None;
     }
-    let Topic::All { account, from } = Topic::parse(f.text()?)? else {
+    let Topic::All { account, from } = topic(f.text()?)? else {
         return None;
     };
     let (will, rest) = FrameHeader::parse(f.field()?).ok()?;
@@ -141,7 +153,7 @@ pub fn decode(first: u8, body: &[u8], account: Id, device: Id) -> Option<Packet<
             let id = if first & 2 != 0 { Some(f.id()?) } else { None };
             let properties = f.byte()?;
             let frame = f.0;
-            let topic = Topic::parse(name).filter(|t| {
+            let topic = topic(name).filter(|t| {
                 if first & 1 != 0
                     || properties != 0
                     || t.account() != account

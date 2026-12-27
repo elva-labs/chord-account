@@ -14,28 +14,54 @@ pub fn invalid() -> io::Error {
 pub struct Input<R> {
     pub reader: R,
     pub ws: bool,
-    pub control: Sender<Control>,
+    control: Sender<Control>,
+    queues: Arc<Semaphore>,
     budget: Arc<Semaphore>,
     mask: [u8; 4],
     offset: usize,
     left: usize,
     fragment: Option<usize>,
 }
-pub struct Control(pub u8, pub Vec<u8>);
+pub struct Control {
+    pub op: u8,
+    pub bytes: Vec<u8>,
+    _charge: OwnedSemaphorePermit,
+}
 pub struct Packet(pub u8, pub Vec<u8>, pub OwnedSemaphorePermit);
 
 impl<R: AsyncRead + Unpin> Input<R> {
-    pub fn new(reader: R, ws: bool, control: Sender<Control>, budget: Arc<Semaphore>) -> Self {
+    pub fn new(
+        reader: R,
+        ws: bool,
+        control: Sender<Control>,
+        budget: Arc<Semaphore>,
+        queues: Arc<Semaphore>,
+    ) -> Self {
         Self {
             reader,
             ws,
             control,
+            queues,
             budget,
             mask: [0; 4],
             offset: 0,
             left: 0,
             fragment: None,
         }
+    }
+    pub fn reply(&self, op: u8, bytes: Vec<u8>) -> io::Result<()> {
+        let charge = self
+            .queues
+            .clone()
+            .try_acquire_many_owned(bytes.len() as u32 + 64)
+            .map_err(|_| invalid())?;
+        self.control
+            .try_send(Control {
+                op,
+                bytes,
+                _charge: charge,
+            })
+            .map_err(|_| invalid())
     }
     async fn header(&mut self) -> io::Result<()> {
         let flags = self.reader.read_u8().await?;
@@ -83,9 +109,7 @@ impl<R: AsyncRead + Unpin> Input<R> {
                     return Err(io::ErrorKind::ConnectionAborted.into());
                 }
                 if op == 9 {
-                    self.control
-                        .try_send(Control(10, data))
-                        .map_err(|_| invalid())?;
+                    self.reply(10, data)?;
                 }
             }
             0 | 2 if (op == 0) == self.fragment.is_some() => {

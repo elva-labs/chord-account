@@ -54,7 +54,13 @@ fn permissions_and_bounds() {
 fn input(bytes: &[u8], ws: bool) -> (Input<&[u8]>, mpsc::Receiver<Control>) {
     let (tx, rx) = mpsc::channel(8);
     (
-        Input::new(bytes, ws, tx, Arc::new(Semaphore::new(LIMIT))),
+        Input::new(
+            bytes,
+            ws,
+            tx,
+            Arc::new(Semaphore::new(LIMIT)),
+            Arc::new(Semaphore::new(LIMIT)),
+        ),
         rx,
     )
 }
@@ -75,7 +81,7 @@ async fn fragments_and_multiple_packets() {
     for _ in 0..2 {
         assert_eq!(r.packet(LIMIT).await.unwrap().0, 192)
     }
-    assert_eq!(rx.recv().await.unwrap().1, b"ping");
+    assert_eq!(rx.recv().await.unwrap().bytes, b"ping");
     for bad in [
         vec![130, 2, 192, 0],
         masked(129, &[192, 0]),
@@ -110,5 +116,60 @@ async fn lengths_and_arbitrary_inputs() {
         let ws = input(&framed, true).0.packet(LIMIT).await.ok();
         assert_eq!(raw.map(|p| (p.0, p.1)), ws.map(|p| (p.0, p.1)));
         let _ = input(&data, true).0.packet(LIMIT).await;
+    }
+}
+
+#[tokio::test]
+async fn legal_and_oversized_packets() {
+    for limit in [CONNECT_LIMIT, LIMIT] {
+        for size in [limit, limit + 1] {
+            let mut bytes = vec![48];
+            let mut n = size - if limit == LIMIT { 4 } else { 3 };
+            while n >= 128 {
+                bytes.push(n as u8 | 128);
+                n >>= 7
+            }
+            bytes.push(n as u8);
+            bytes.resize(size, 0);
+            assert_eq!(
+                input(&bytes, false).0.packet(limit).await.is_ok(),
+                size == limit
+            );
+        }
+    }
+}
+
+#[test]
+fn connect_mutations() {
+    fn field(bytes: &[u8]) -> Vec<u8> {
+        [(bytes.len() as u16).to_be_bytes().to_vec(), bytes.to_vec()].concat()
+    }
+    let will = FrameHeader {
+        kind: FrameKind::Gone,
+        session: NO_SESSION,
+        counter: 1,
+    }
+    .to_bytes();
+    let mut body = [
+        b"\x00\x04MQTT\x05\xce\0\x3c\x05\x27\0\x03\xc0\0".to_vec(),
+        field(D.to_string().as_bytes()),
+        vec![0],
+        field(format!("chord/v1/{A}/all/{D}").as_bytes()),
+        field(&will),
+        field(b"?v=1"),
+        field(b"valid"),
+    ]
+    .concat();
+    assert!(connect(&body).is_some());
+    for i in 0..body.len() {
+        assert!(connect(&body[..i]).is_none());
+        body[i] ^= 255;
+        if let Some(c) = connect(&body) {
+            assert_eq!(c.device, D);
+            assert_eq!(c.account, A);
+            assert_eq!(c.will.kind, FrameKind::Gone);
+            assert_eq!(c.will.session, NO_SESSION);
+        }
+        body[i] ^= 255;
     }
 }
