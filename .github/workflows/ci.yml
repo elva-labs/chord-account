@@ -96,6 +96,7 @@ jobs:
         working-directory: infra
     steps:
       - uses: actions/checkout@v7
+      - run: bash ../ops/relay-block-test.sh
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json

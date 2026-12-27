@@ -102,7 +102,7 @@ The check for Chord’s own relay always reserves another 10 when enabled. The a
 The CDK context setting `ownRelay` defaults to false. Production refuses it. Before enabling it on dev, the stage operator creates two independent Parameter Store SecureStrings in `eu-north-1` under `/chord-account/<stage>/relay/`, using the default Parameter Store encryption key. The stack does not create their values.
 
 * `check` holds a JSON object with `current` and an optional `previous`. Use a random secret of at least 32 printable ASCII characters without spaces for each value. Without this parameter the check cannot authenticate requests and returns HTTP 503.
-* `command` holds a JSON object with `current` in the same format. The API, sweep and block workflow use it for [commands](design.md#commands-to-chords-own-relay). The block workflow uses the stage’s `ACCOUNT_DOMAIN` to reach the relay.
+* `command` holds a JSON object with `current` in the same format. The API and block workflow use it for [commands](design.md#commands-to-chords-own-relay). The block workflow uses the stage’s `ACCOUNT_DOMAIN` to reach the relay.
 
 During rotation install the new value alongside the old one at the receiver before changing the sender. Allow a minute for refresh and account for [cached values during an outage](design.md#the-check-for-chords-own-relay).
 
