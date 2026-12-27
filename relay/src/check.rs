@@ -1,0 +1,152 @@
+//! Check service contract. POST JSON to one HTTPS URL with X-Relay-Secret.
+//! Requests have an "op" of "admit" or "recheck". Responses are untagged
+//! HTTP 200 JSON. Transport errors and all other statuses mean unavailable.
+use chord_account_wire::Id;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::time::Duration;
+
+/// Raw CONNECT password, client ID and the value following ?v=.
+#[derive(Serialize)]
+pub struct Admit<'a> {
+    pub device: Id,
+    pub version: &'a str,
+    pub password: &'a str,
+}
+
+/// A denied admission has a null grant. Times are Unix seconds.
+#[derive(Deserialize)]
+pub struct Admission {
+    pub revision: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub grant: Option<Identity>,
+}
+#[derive(Deserialize)]
+pub struct Identity {
+    pub account: Id,
+    pub auth_time: u64,
+    pub expiry: u64,
+}
+#[derive(Clone, Copy, Serialize)]
+pub struct Entry {
+    pub account: Id,
+    pub device: Id,
+    pub auth_time: u64,
+}
+/// Zero to 100 entries. An empty batch tests reachability.
+#[derive(Serialize)]
+pub struct Recheck<'a> {
+    pub entries: &'a [Entry],
+}
+/// Decisions follow request order. True allows, false denies and null
+/// means the service could not determine the answer for that entry.
+#[derive(Deserialize)]
+pub struct Decisions {
+    pub revision: u64,
+    pub minimum_version: String,
+    pub decisions: Vec<Option<bool>>,
+}
+#[derive(Serialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum Request<'a> {
+    Admit(Admit<'a>),
+    Recheck(Recheck<'a>),
+}
+
+pub trait Check: Send + Sync + 'static {
+    fn admit(&self, request: Admit<'_>) -> impl Future<Output = Option<Admission>> + Send;
+    fn recheck(&self, request: Recheck<'_>) -> impl Future<Output = Option<Decisions>> + Send;
+}
+
+pub struct Https {
+    client: reqwest::Client,
+    url: reqwest::Url,
+    secret: reqwest::header::HeaderValue,
+}
+impl Https {
+    pub fn new(url: &str, secret: &str) -> Option<Self> {
+        let url = reqwest::Url::parse(url).ok()?;
+        if url.scheme() != "https"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || secret.len() < 32
+        {
+            return None;
+        }
+        let mut secret = reqwest::header::HeaderValue::from_str(secret).ok()?;
+        secret.set_sensitive(true);
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(4))
+            .build()
+            .ok()?;
+        Some(Self {
+            url,
+            client,
+            secret,
+        })
+    }
+    async fn post<T: DeserializeOwned>(&self, r: Request<'_>) -> Option<T> {
+        let mut response = self
+            .client
+            .post(self.url.clone())
+            .header("x-relay-secret", self.secret.clone())
+            .json(&r)
+            .send()
+            .await
+            .ok()?;
+        if response.status() != 200 {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if chunk.len() > 16384 - body.len() {
+                return None;
+            }
+            body.extend_from_slice(&chunk)
+        }
+        serde_json::from_slice(&body).ok()
+    }
+}
+impl Check for Https {
+    async fn admit(&self, r: Admit<'_>) -> Option<Admission> {
+        self.post(Request::Admit(r)).await
+    }
+    async fn recheck(&self, r: Recheck<'_>) -> Option<Decisions> {
+        self.post(Request::Recheck(r)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chord_account_wire::NO_SESSION;
+    use serde_json::json;
+    #[test]
+    fn check_contract() {
+        let a = Request::Admit(Admit {
+            device: NO_SESSION,
+            version: "1",
+            password: "test",
+        });
+        assert_eq!(
+            serde_json::to_value(a).unwrap(),
+            json!({"op":"admit","device":NO_SESSION,"version":"1","password":"test"})
+        );
+        let r = Request::Recheck(Recheck { entries: &[] });
+        assert_eq!(
+            serde_json::to_value(r).unwrap(),
+            json!({"op":"recheck","entries":[]})
+        );
+        assert!(serde_json::from_value::<Admission>(json!({"revision":1})).is_err());
+        assert!(
+            serde_json::from_value::<Admission>(json!({"revision":1,"grant":null}))
+                .unwrap()
+                .grant
+                .is_none()
+        );
+    }
+}
