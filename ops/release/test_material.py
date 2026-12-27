@@ -74,3 +74,22 @@ class TestMaterial(unittest.TestCase):
         self.assertEqual(overlaps, [(900, dict(current=old, previous=new)),
                                     (1800, dict(current=new, previous=old))])
         self.assertEqual(material.read(store, "ticket"), {"current": new})
+
+    @patch("material.time.sleep")
+    def test_replace_now_discards_both_keys_without_waiting(self, sleep):
+        store = Store()
+        material.put(store, "ticket", "compromised", "also compromised")
+        material.replace_ticket(store)
+        keys = material.read(store, "ticket")
+        self.assertEqual(list(keys), ["current"])
+        self.assertEqual(len(material.base64.b64decode(keys["current"], validate=True)), 32)
+        sleep.assert_not_called()
+
+    @patch("material.time.sleep")
+    def test_interrupted_rotation_explains_next_step(self, sleep):
+        store = Store()
+        material.put(store, "ticket", "one", "two")
+        with self.assertRaisesRegex(SystemExit, "Request rotation again"):
+            material.ticket(store, True)
+        sleep.assert_called_once_with(1800)
+        self.assertEqual(material.read(store, "ticket"), {"current":"one"})

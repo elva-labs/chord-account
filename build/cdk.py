@@ -14,6 +14,16 @@ def diagnostic(line):
         return None
     resource = re.search(r"AWS::[A-Za-z]+::[A-Za-z0-9]+", line)
     name = resource.group() if resource else "CloudFormation"
+    if resource:
+        # CDK renders a construct path followed by (logical ID), or the ID alone.
+        column = line[resource.end():].split("|", 2)
+        if len(column) > 1:
+            label = column[1].strip()
+            logical = re.match(r"[A-Za-z0-9_./-]+ \(([A-Za-z][A-Za-z0-9]{0,254})\)", label)
+            if logical:
+                name += " " + logical[1]
+            elif len(column) == 3 and re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,254}", label):
+                name += " " + label
     for pattern, reason in [
         ("accessdenied|not authorized|permission", "permission denied"),
         ("quota|limitexceeded|limit exceeded|unreservedconcurrent", "service quota exceeded"),

@@ -9,6 +9,11 @@ name: Relay probe
 
 on:
   workflow_call:
+    secrets:
+      AWS_ACCOUNT_ID:
+        required: true
+      RELAY_ACCOUNTS:
+        required: false
   workflow_dispatch:
 
 permissions:
@@ -32,7 +37,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15"
-      - run: pip install paho-mqtt==2.2.0 boto3==1.45.8
+      - run: pip install --only-binary=":all:" --require-hashes -r ops/release/requirements.txt
       - name: Assume the block role
         id: block
         uses: aws-actions/configure-aws-credentials@v6

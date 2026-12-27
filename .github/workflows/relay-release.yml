@@ -2,10 +2,17 @@ name: Release dev relay
 
 on:
   workflow_call:
+    secrets:
+      AWS_ACCOUNT_ID:
+        required: true
   workflow_dispatch:
     inputs:
       rotate:
         description: Rotate check and command secrets
+        type: boolean
+        default: false
+      replace_ticket:
+        description: Immediately replace a compromised ticket key without overlap or package installation
         type: boolean
         default: false
       rotate_ticket:
@@ -36,7 +43,7 @@ jobs:
 
   package:
     needs: settings
-    if: needs.settings.outputs.enabled == 'true'
+    if: needs.settings.outputs.enabled == 'true' && !inputs.replace_ticket
     runs-on: ubuntu-26.04
     timeout-minutes: 35
     steps:
@@ -69,7 +76,10 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15"
-      - run: pip install --target vendor boto3==1.45.8 paho-mqtt==2.2.0
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: pip install --only-binary=":all:" --require-hashes --target vendor -r ops/release/requirements.txt
       - uses: actions/upload-artifact@v7
         with:
           name: relay-dependencies
@@ -79,6 +89,9 @@ jobs:
 
   install:
     needs: [package, dependencies]
+    if: >-
+      !cancelled() && needs.dependencies.result == 'success' &&
+      (inputs.replace_ticket || needs.package.result == 'success')
     runs-on: ubuntu-26.04
     environment: dev
     timeout-minutes: 65
@@ -93,6 +106,7 @@ jobs:
         with:
           python-version: "3.15"
       - uses: actions/download-artifact@v8
+        if: ${{ !inputs.replace_ticket }}
         with:
           name: relay
           path: out
@@ -107,7 +121,13 @@ jobs:
           aws-region: eu-north-1
           allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
           mask-aws-account-id: true
+      - name: Replace compromised ticket key immediately
+        if: inputs.replace_ticket
+        env:
+          PYTHONPATH: out/vendor
+        run: python3 ops/release/deploy.py replace-ticket
       - name: Install and verify both carriers
+        if: ${{ !inputs.replace_ticket }}
         timeout-minutes: 9
         env:
           PYTHONPATH: out/vendor
@@ -115,12 +135,12 @@ jobs:
           MIN_RELAY_CHORD_VERSION: ${{ vars.MIN_RELAY_CHORD_VERSION }}
         run: python3 ops/release/deploy.py ${{ inputs.rotate && 'rotate' || 'install' }}
       - name: Restore and verify public ports
-        if: always() && steps.auth.outcome == 'success'
+        if: always() && !inputs.replace_ticket && steps.auth.outcome == 'success'
         env:
           PYTHONPATH: out/vendor
         run: python3 ops/release/deploy.py close
       - name: Rotate the ticket key after SSH is closed
-        if: success() && inputs.rotate_ticket
+        if: success() && !inputs.replace_ticket && inputs.rotate_ticket
         env:
           PYTHONPATH: out/vendor
         run: python3 ops/release/deploy.py rotate-ticket

@@ -34,7 +34,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15"
-      - run: pip install paho-mqtt==2.2.0
+      - run: pip install --only-binary=":all:" --require-hashes -r ops/release/requirements.txt
       - name: Test MQTT over TLS and WebSockets
         env:
           ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}

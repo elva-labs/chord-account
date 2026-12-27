@@ -2,6 +2,7 @@
 import base64
 import json
 import secrets
+import sys
 import subprocess
 import time
 
@@ -64,6 +65,10 @@ def ticket_key():
     return base64.b64encode(secrets.token_bytes(32)).decode("ascii")
 
 
+def replace_ticket(ssm):
+    put(ssm, "ticket", ticket_key())
+
+
 def ticket(ssm, rotate=False):
     keys = read(ssm, "ticket")
     if not rotate:
@@ -73,7 +78,7 @@ def ticket(ssm, rotate=False):
         # Either phase could have been interrupted. Retire the other key safely first.
         time.sleep(30 * 60)
         put(ssm, "ticket", old)
-        raise RuntimeError("Overlap cleared. Request rotation again.")
+        sys.exit("Overlap cleared. Request rotation again.")
     new = ticket_key()
     put(ssm, "ticket", old, new)
     time.sleep(15 * 60)

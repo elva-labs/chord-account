@@ -99,7 +99,7 @@ The CDK app receives the domain, the hosted zone and the client id as context va
 
 With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent executions, the sync API 50, the sweep 1 and the relay's authorizer 10. The device code prune and the inbox worker reserve none. A reservation is a ceiling for the function and is taken out of the account's pool for the others, so a flood on one function cannot starve the rest, and the cost of a flood is bounded. Without it these functions share the account's concurrency limit, and a flood on one can use it up and throttle the others. Turning the variable on or off changes the functions at the next deploy. To turn it on, the account's limit has to be at least 181, because AWS keeps 100 unreserved; a deploy with a lower limit fails when Lambda rejects the reservation.
 
-The check for Chord’s own relay always reserves another 10 when enabled. The account then needs a concurrency limit of at least 110 with `RESERVE_CONCURRENCY` off or 191 with it on.
+The check uses a separate setting, `RESERVE_RELAY_CHECK` (CDK `reserveRelayCheck`). It defaults to true in production and false elsewhere. Production still refuses `ownRelay`. When the check exists and its reservation is on it reserves ten executions. The account then needs a concurrency limit of at least 110 with `RESERVE_CONCURRENCY` off or 191 with it on.
 
 ### Relay tickets
 
@@ -113,7 +113,7 @@ The stage’s SecureString `/chord-account/<stage>/relay/ticket` holds a JSON ob
 
 Production may switch to Chord’s own relay only after the minimum has been raised and tickets are required. Older apps ignore the ticket and send their access token to the advertised host before the broker can refuse them. A nonzero minimum alone cannot identify a ticket-capable release. Both checks must understand any new ticket fields before the API sends them.
 
-For a leaked signing key replace `current` immediately and omit `previous`. Also replace the key this way when moving to IoT Core because Chord’s relay was compromised. Captured tickets work at either broker once the switch permits it. Checks stop accepting old tickets as their caches refresh, normally within a minute and within 15 minutes during an outage.
+For a leaked signing key on dev, run Release dev relay with `replace_ticket`. This takes precedence over both rotation options, replaces `current` immediately and drops `previous` without waiting for a package build, SSH or a confirmed mail subscription. Also replace the key this way when moving to IoT Core because Chord’s relay was compromised. Captured tickets work at either broker once the switch permits it. Checks stop accepting old tickets as their caches refresh, normally within a minute and within 15 minutes during an outage.
 
 ### Chord’s own relay
 
@@ -129,7 +129,7 @@ The dev environment variable `OWN_RELAY=true` sets the CDK context value `ownRel
 1. Before merging, set the environment secrets `ALARM_EMAIL` and `AWS_ACCOUNT_ID` on both `prod` and `dev` with the exact current values for each stage. A different address spelling replaces the subscription.
 2. Copy any account lists into environment secrets of the same name. Check `RELAY_ACCOUNTS` on both stages and `NOTIFICATION_ACCOUNTS` on dev. Keep a variable set to `*` when everyone is eligible.
 3. Remove the repository variable `ALARM_EMAIL`, any variables containing account lists and the old public Deploy and Deploy dev run logs. Keep the account number variables for the workflow checks.
-4. Verify the dev Lambda concurrency quota in eu-north-1 is at least 110. The check reserves ten and AWS keeps 100 free.
+4. Leave `RESERVE_RELAY_CHECK` unset or false on dev. The regional account limit is ten, so every function shares that pool.
 5. Merge to `main`, let production deploy successfully, then set the variable `OWN_RELAY=true` on dev.
 6. Run Deploy dev on `main` with rebuild off. Leave the switch on IoT Core.
 7. Confirm new alarm and budget subscriptions within 48 hours. Release dev relay fails without a confirmed relay subscriber. After confirmation rerun failed jobs so the package checks and [external probe](#the-relay-probe) finish.
@@ -144,7 +144,7 @@ Select rotate in Release dev relay to install both command secrets while senders
 
 The relay budget counts AWS IoT, Amazon Lightsail including excess transfer, and charges tagged `chord-cost=relay-check` for the check and monitoring functions and their log groups. The tag must be active in Billing for tagged costs to count. The relay topic receives alarms for Lambda errors and for [function URL 5xx responses](https://docs.aws.amazon.com/lambda/latest/dg/urls-monitoring.html), including a check that returns 503.
 
-The monitor samples the instance status each minute and [network bytes](https://docs.aws.amazon.com/lightsail/2016-11-28/api-reference/API_GetInstanceMetricData.html) every five minutes. Monthly transfer includes both directions and carries the last sampled total across replacement after the first sample. The monitor remembers warning conditions and sends one email per condition until it clears. Lambda invocation and error alarms cover missing runs and failures. The daily IoT estimate counts publishes and deliveries at the [first tier rate](costs.md) before message size rounding. It excludes connection time.
+The monitor samples the instance status each minute and [network bytes](https://docs.aws.amazon.com/lightsail/2016-11-28/api-reference/API_GetInstanceMetricData.html) every five minutes. Monthly transfer includes both directions and carries the last sampled total across replacement after the first sample. The monitor remembers warning conditions and sends one email per condition until it clears, with a one-hour minimum between warnings for the same condition. An uncertain mail attempt waits 15 minutes before retry. Lambda invocation and error alarms cover missing runs and failures. The daily IoT estimate counts publishes and deliveries at the [first tier rate](costs.md) before message size rounding. It excludes connection time.
 
 ## The GitHub App
 
@@ -222,7 +222,7 @@ The `dev` environment allows deployments only from `main`. Its variables overrid
 | `PUSH_PROOF` | Optional. `true` adds the [push proof](push-proof.md), a function that shows its role can send to phones through Firebase Cloud Messaging. The CDK app receives it as the context value `pushProof`, and refuses it for production. With it, the stage also has the role the Push proof workflow assumes. |
 | `PUSH_PROOF_REGISTRATION_TOKEN` | A secret of the environment, optional. The FCM registration token of an installation of `com.elvalabs.chord.dev`, which the Push proof workflow reads when asked to use it or to deliver. |
 
-`GH_APP_CLIENT_ID` comes from the repository's variables, as the App is the same. The stage reserves no concurrency apart from the check when enabled.
+`GH_APP_CLIENT_ID` comes from the repository's variables, as the App is the same. Dev reserves no concurrency by default. See [Reserved concurrency](#reserved-concurrency) before enabling the check reservation.
 
 ### Setting it up
 

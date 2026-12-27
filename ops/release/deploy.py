@@ -225,6 +225,9 @@ def main(action):
     import boto3
     if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("AWS_REGION") != "eu-north-1":
         raise RuntimeError()
+    if action == "replace-ticket":
+        step("replace compromised ticket key without overlap")
+        return material.replace_ticket(boto3.client("ssm"))
     step("read stack outputs")
     stack = boto3.client("cloudformation").describe_stacks(StackName="ChordAccount-dev")["Stacks"][0]
     outputs = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
