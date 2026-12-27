@@ -88,6 +88,10 @@ internal sealed class MainStack : Stack
             this, "Notifications", settings, storage, notificationAlarms, CodePath(settings, "api"));
         var syncEnvironment = SyncEnvironment(settings, storage, originSecret, relay, notifications);
         var api = SyncApi(settings, storage, syncEnvironment);
+        if (settings.OwnRelay)
+        {
+            relay.AllowSwitchReads(api, storage, settings);
+        }
         Relay.AllowEndingConnections(api);
         Relay.AllowHints(api);
         notifications.AllowQueueing(api);
@@ -509,7 +513,15 @@ internal sealed class MainStack : Stack
                 "dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query",
                 "dynamodb:UpdateItem",
             },
-            new[] { storage.AccountTable.TableArn });
+            new[] { storage.AccountTable.TableArn },
+            new Dictionary<string, object>
+            {
+                ["ForAllValues:StringNotEquals"] = new Dictionary<string, object>
+                {
+                    ["dynamodb:LeadingKeys"] = new[] { "RELAY" },
+                },
+                ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
+            });
         // The index holds an account's transcripts in the order the limit removes them.
         api.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
         // Reads an account's events and their count, and the stop switch.

@@ -631,6 +631,16 @@ internal static partial class Checks
                     Text(statement["Effect"]) == "Allow" && statement["NotAction"] is null
                     && statement["NotResource"] is null),
                 $"{name}'s statements only allow what they name");
+            if (settings.OwnRelay && name is "Api" or "RelayAuthorizer")
+            {
+                var condition = Quoted("{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['RELAY']},"
+                    + "'ForAllValues:StringEquals':{'dynamodb:Attributes':['pk','sk','destination','revision']},"
+                    + "'Null':{'dynamodb:LeadingKeys':'false','dynamodb:Attributes':'false'}}");
+                var read = statements.Single(statement => statement["Condition"]?.ToJsonString() == condition);
+                Require(Text(read["Action"]) == "dynamodb:GetItem" && Render(read["Resource"]) == "StorageAccountTableV2",
+                    $"{name} can only get the relay switch");
+                statements.Remove(read);
+            }
             var found = statements.SelectMany(statement =>
                 from action in Many(statement["Action"])
                 from resource in Many(statement["Resource"])
@@ -674,6 +684,11 @@ internal static partial class Checks
             }
             else if (name == "Api")
             {
+                var outsideRelay = Quoted("{'ForAllValues:StringNotEquals':{'dynamodb:LeadingKeys':['RELAY']},"
+                    + "'Null':{'dynamodb:LeadingKeys':'false'}}");
+                Require(statements.Where(statement => Many(statement["Resource"]).Any(r => Render(r) == "StorageAccountTableV2"))
+                        .All(statement => statement["Condition"]?.ToJsonString() == outsideRelay),
+                    "the API's general account table grant excludes the relay switch");
                 Require(Condition("dynamodb:PutItem", "StorageNotificationsTable") == AccountPartitions
                         && Condition("dynamodb:UpdateItem", "StorageNotificationsTable") == AccountPartitions,
                     "the API writes only the accounts' partitions of the notifications table, and not the stop switch");
@@ -745,6 +760,7 @@ internal static partial class Checks
         var api = Variables("Api");
 
         var shared = api.DeepClone().AsObject();
+        shared.Remove("CHORD_RELAY_OWN_HOST");
         foreach (var apple in settings.Apple)
         {
             Require(Text(api[apple.SecretVariable]) == apple.SecretArn && api[apple.TopicVariable] is null,
@@ -752,7 +768,7 @@ internal static partial class Checks
             shared.Remove(apple.SecretVariable);
         }
 
-        Require(JsonNode.DeepEquals(shared, Variables("Sweeper")), "the sweep shares the API settings except APNs");
+        Require(JsonNode.DeepEquals(shared, Variables("Sweeper")), "the sweep shares the API settings except APNs and the relay switch");
         Require(
             api["CHORD_NOTIFICATIONS_ACCOUNTS"]?.ToString() == (settings.NotificationAccounts.Length > 0 ? settings.NotificationAccounts : null)
                 && api["CHORD_NOTIFICATIONS_ENVIRONMENT"]?.ToString() == settings.Firebase?.Environment
@@ -763,14 +779,15 @@ internal static partial class Checks
             "the API is given the accounts the mailbox is on for, and none when none are listed");
         var authorizer = Variables("RelayAuthorizer");
         var relayAccounts = settings.RelayAccounts.Length > 0 ? settings.RelayAccounts : null;
-        Require(Text(api["CHORD_RELAY_HOST"]) == settings.RelayDomain
+        Require(api["CHORD_RELAY_OWN_HOST"]?.ToString() == (settings.OwnRelay ? $"link-1.{settings.Domain}" : null)
+                && Text(api["CHORD_RELAY_HOST"]) == settings.RelayDomain
                 && Text(api["CHORD_RELAY_MIN_VERSION"]) == settings.MinRelayChordVersion
                 && api["CHORD_RELAY_ACCOUNTS"]?.ToString() == relayAccounts
                 && api["CHORD_RELAY_AUTHORIZER"] is null
                 && Render(api["CHORD_RELAY_DATA_ENDPOINT"]) == "RelayEndpoint",
             $"the API names {settings.RelayDomain}, the relay's minimum, its accounts and the data endpoint");
         Require(
-            new[] { "CHORD_RELAY_HOST", "CHORD_RELAY_MIN_VERSION", "CHORD_RELAY_ACCOUNTS", "CHORD_ACCOUNT_TABLE" }
+            new[] { "CHORD_RELAY_HOST", "CHORD_RELAY_OWN_HOST", "CHORD_RELAY_MIN_VERSION", "CHORD_RELAY_ACCOUNTS", "CHORD_ACCOUNT_TABLE" }
                 .All(variable => api[variable]?.ToJsonString() == authorizer[variable]?.ToJsonString()),
             "the authorizer is given the relay settings and the table the API is given");
         Require(
@@ -778,7 +795,8 @@ internal static partial class Checks
             {
                 "CHORD_ACCOUNT_TABLE", "CHORD_ISSUER", "CHORD_RELAY_HOST", "CHORD_RELAY_IOT_ARN",
                 "CHORD_RELAY_MIN_VERSION", "RUST_LOG",
-            }.Concat(relayAccounts is null ? Array.Empty<string>() : new[] { "CHORD_RELAY_ACCOUNTS" }).Order())
+            }.Concat(settings.OwnRelay ? new[] { "CHORD_RELAY_OWN_HOST" } : Array.Empty<string>())
+                .Concat(relayAccounts is null ? Array.Empty<string>() : new[] { "CHORD_RELAY_ACCOUNTS" }).Order())
                 && Text(authorizer["CHORD_ISSUER"]) == $"https://{settings.Domain}/",
             "the authorizer is given what it checks with and nothing else");
 

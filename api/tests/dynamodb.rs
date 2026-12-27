@@ -20,6 +20,7 @@ use aws_sdk_dynamodb::types::{
     KeyType, Projection, ProjectionType, ScalarAttributeType,
 };
 use base64::Engine as _;
+use chord_account_api::admission::Broker;
 use chord_account_api::admission::Failure::{Refused, Unavailable};
 use chord_account_api::queue::Messages;
 use chord_account_api::relay::Connections;
@@ -1992,8 +1993,14 @@ async fn the_relay_authorizer_fails_closed() {
         (&broken, Unavailable(reason)),
         (&account.app, Refused(reason)),
     ] {
-        let result =
-            chord_account_api::admission::admit(app, &unknown, Some(&id), Some("1.4.0")).await;
+        let result = chord_account_api::admission::admit(
+            app,
+            Broker::Iot,
+            &unknown,
+            Some(&id),
+            Some("1.4.0"),
+        )
+        .await;
         assert_eq!(result.err(), Some(expected));
     }
 
@@ -2113,9 +2120,15 @@ async fn relay_admission_and_account_checks_are_independent_of_iot() {
     let a = device(1);
     account.first_machine(a).await;
     let token = access_token(account.id, a, |_| {});
-    let allowed = admit(&account.app, &token, Some(&a.to_string()), Some("1.3.0"))
-        .await
-        .expect("a registered device");
+    let allowed = admit(
+        &account.app,
+        Broker::Iot,
+        &token,
+        Some(&a.to_string()),
+        Some("1.3.0"),
+    )
+    .await
+    .expect("a registered device");
     assert!(allowed.account == account.id && allowed.device == a);
     assert!(allowed.auth_time == NOW - 3600 && allowed.exp == NOW + 840);
     assert!(allowed.settings == &account.app.config.relay);
@@ -2125,11 +2138,27 @@ async fn relay_admission_and_account_checks_are_independent_of_iot() {
     app.config.relay.issuer = None;
     app.config.relay.min_version = "2.0.0".into();
     let check = async |app: &App| {
-        check_account(app, allowed.account, allowed.device, allowed.auth_time, NOW).await
+        check_account(
+            app,
+            Broker::Iot,
+            allowed.account,
+            allowed.device,
+            allowed.auth_time,
+            NOW,
+        )
+        .await
     };
     assert_eq!(check(&app).await, Ok(()));
     assert_eq!(
-        check_account(&app, account.id, device(2), allowed.auth_time, NOW).await,
+        check_account(
+            &app,
+            Broker::Iot,
+            account.id,
+            device(2),
+            allowed.auth_time,
+            NOW
+        )
+        .await,
         Err(Refused("the device is not registered"))
     );
 
@@ -2183,7 +2212,7 @@ async fn relay_admission_and_account_checks_are_independent_of_iot() {
     );
 }
 
-/// Inspect the three reads allowed by the authorizer role and fail one in isolation.
+/// Inspect the relay reads and fail one in isolation.
 #[derive(Debug)]
 struct RelayReads {
     seen: Arc<Mutex<Vec<String>>>,
@@ -2200,7 +2229,16 @@ impl Intercept for RelayReads {
         context: &BeforeSerializationInterceptorContextRef<'_>,
         _: &mut ConfigBag,
     ) -> Result<(), BoxError> {
+        use aws_sdk_dynamodb::operation::batch_get_item::BatchGetItemInput;
         use aws_sdk_dynamodb::operation::get_item::GetItemInput;
+        // GET authenticates the caller in a separate batch.
+        if context
+            .input()
+            .downcast_ref::<BatchGetItemInput>()
+            .is_some()
+        {
+            return Ok(());
+        }
         let input = context
             .input()
             .downcast_ref::<GetItemInput>()
@@ -2219,6 +2257,10 @@ impl Intercept for RelayReads {
             "META" => assert_eq!(attributes, ["pk", "relay_blocked", "signed_out_at"]),
             "REVOKED" => assert_eq!(attributes, ["pk", "ttl"]),
             "DEVICE" => assert_eq!(attributes, ["pk"]),
+            "SWITCH" => {
+                assert_eq!(input.key().unwrap()["pk"].as_s().unwrap(), "RELAY");
+                assert_eq!(attributes, ["destination", "pk", "revision"]);
+            }
             _ => panic!("unexpected relay read"),
         }
         self.seen.lock().unwrap().push(sk.clone());
@@ -2275,12 +2317,24 @@ async fn relay_reads_only_after_rollout_and_requires_every_read() {
     assert!(reads == expected, "expected exactly three relay reads");
 
     let reason = "the account table was not read";
+    let get = || account.event(a, "GET", "/v1/relay", None);
+    let mut enabled = intercepted(Some("SWITCH".into()));
+    assert_eq!(handle(&enabled, get()).await["statusCode"], 200);
+    assert!(seen.lock().unwrap().is_empty());
+    enabled.config.relay.own_host = Some("link-1.account.example.com".into());
+    assert_eq!(handle(&enabled, get()).await["statusCode"], 500);
+    assert_eq!(*seen.lock().unwrap(), ["SWITCH"]);
+    iot(&enabled, event(), Some(reason), "switch read failed").await;
+    assert_eq!(
+        check_account(&enabled, Broker::Own, account.id, a, NOW - 3600, NOW).await,
+        Err(Unavailable(reason))
+    );
     for sk in expected {
         let label = sk.split('#').next().unwrap();
         let failing = intercepted(Some(sk.clone()));
         iot(&failing, event(), Some(reason), label).await;
         assert_eq!(
-            check_account(&failing, account.id, a, NOW - 3600, NOW).await,
+            check_account(&failing, Broker::Iot, account.id, a, NOW - 3600, NOW).await,
             Err(Unavailable(reason)),
             "{label}"
         );
@@ -2302,6 +2356,107 @@ async fn relay_reads_only_after_rollout_and_requires_every_read() {
         "missing META with registered device",
     )
     .await;
+}
+
+#[tokio::test]
+async fn the_stage_alone_selects_the_relay_on_connect_and_refresh() {
+    use chord_account_api::admission::check_account;
+    let own = "link-1.account.example.com";
+    let Some(mut account) = relay_account(&[("CHORD_RELAY_OWN_HOST", own)]).await else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let token = access_token(account.id, a, |claims| claims["destination"] = json!("iot"));
+    let event = || connect(&a.to_string(), "?v=1.4.0&destination=iot", &token);
+    let mut request = account.event(
+        a,
+        "GET",
+        "/v1/relay?destination=own",
+        Some(json!({"destination":"own"})),
+    );
+    request["headers"]["destination"] = json!("own");
+    request["requestContext"]["authorizer"]["jwt"]["claims"]["destination"] = json!("own");
+    let response = handle(&account.app, request).await;
+    assert_eq!(response["headers"]["cache-control"], "no-store");
+    let mut expected: RelayConfig =
+        serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
+    assert_eq!(expected.state, RelayState::On);
+    assert_eq!(expected.host, "relay.account.example.com");
+    iot(&account.app, event(), None, "missing switch").await;
+
+    let put = async |destination: AttributeValue, revision: AttributeValue| {
+        account
+            .app
+            .db
+            .put_item()
+            .table_name(&account.app.config.table)
+            .item("pk", AttributeValue::S("RELAY".into()))
+            .item("sk", AttributeValue::S("SWITCH".into()))
+            .item("destination", destination)
+            .item("revision", revision)
+            .send()
+            .await
+            .unwrap();
+    };
+    let check =
+        async |relay| check_account(&account.app, relay, account.id, a, NOW - 3600, NOW).await;
+    let wrong = "the account is assigned to the other relay";
+    let string = |v: &str| AttributeValue::S(v.into());
+    let number = |v: &str| AttributeValue::N(v.into());
+    put(string("own"), number("1")).await;
+    expected.host = own.into();
+    assert_eq!(
+        relay(&account, a, VERSION).await.ok::<RelayConfig>(200),
+        expected
+    );
+    iot(&account.app, event(), Some(wrong), "refresh after switch").await;
+    iot(&account.app, event(), Some(wrong), "new connect").await;
+    assert_eq!(check(Broker::Own).await, Ok(()));
+    let mut unlisted = account.app.clone();
+    unlisted.config.relay.accounts =
+        chord_account_api::config::Accounts::Listed(Default::default());
+    let response = handle(&unlisted, account.event(a, "GET", "/v1/relay", None)).await;
+    let off: RelayConfig = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
+    assert_eq!(off.state, RelayState::Off);
+    assert_eq!(off.host, "relay.account.example.com");
+    assert_eq!(
+        check_account(&unlisted, Broker::Own, account.id, a, NOW - 3600, NOW).await,
+        Err(Refused("the relay is off for the account"))
+    );
+    let old: RelayConfig = relay(&account, a, "1.2.9").await.ok(200);
+    assert_eq!(old.state, RelayState::UpgradeRequired);
+    assert_eq!(old.host, "relay.account.example.com");
+
+    put(string("iot"), number("2")).await;
+    expected.host = "relay.account.example.com".into();
+    assert_eq!(
+        relay(&account, a, VERSION).await.ok::<RelayConfig>(200),
+        expected
+    );
+    assert_eq!(check(Broker::Own).await, Err(Refused(wrong)));
+    iot(&account.app, event(), None, "back on IoT").await;
+    for (destination, revision) in [
+        (string("other"), number("3")),
+        (number("1"), number("4")),
+        (string("own"), string("5")),
+        (string("iot"), number("-1")),
+    ] {
+        put(destination, revision).await;
+        relay(&account, a, VERSION)
+            .await
+            .error(500, ErrorCode::Internal);
+        for relay in [Broker::Iot, Broker::Own] {
+            assert!(matches!(check(relay).await, Err(Unavailable(_))));
+        }
+    }
+
+    account.app.config.relay.own_host = None;
+    assert_eq!(
+        relay(&account, a, VERSION).await.ok::<RelayConfig>(200),
+        expected
+    );
+    iot(&account.app, event(), None, "disabled").await;
 }
 
 /// `GET /v1/relay` from `device`, with `version` as its `Chord-Version`.

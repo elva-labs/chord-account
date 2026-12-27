@@ -808,7 +808,7 @@ The server has no export endpoint and needs none: everything it holds for an acc
 
 ## The relay
 
-Every machine signed in to the account can open the others through a relay, so that a session on one machine is driven from another. The relay is AWS IoT Core. It carries frames between the account's devices and never holds a key that opens them: every frame that carries content is sealed between two devices with keys from their device keys, and every device key is trusted only through a certificate that verifies against the ASPK the machine trusts, as for everything else.
+Every machine signed in to the account can open the others through a relay, so that a session on one machine is driven from another. The default relay is AWS IoT Core. It carries frames between the account's devices and never holds a key that opens them: every frame that carries content is sealed between two devices with keys from their device keys, and every device key is trusted only through a certificate that verifies against the ASPK the machine trusts, as for everything else.
 
 Inside a session Chord speaks its own protocol between the device that opens the session and the device it opens, the JSON lines it speaks over any connection, with methods, events and resuming as they are there. The relay changes none of it and this document does not describe it. What follows is what a device sends to the relay and to other devices through it.
 
@@ -848,7 +848,9 @@ Ids are their 22 characters of base64url, which hold no `+`, `#` or `/`. The lon
 
 ### The authorizer
 
-The relay's authorizer is a Lambda function, made from the API's program as the sweep is, with a role of its own that may only `dynamodb:GetItem` on the account table, for keys whose `pk` begins with `ACCOUNT#`, and of those items only the attributes it checks: `pk`, `sk`, `relay_blocked`, `signed_out_at` and `ttl`. IoT calls it at every connect and every refresh, and its event does not say which; the checks are the same for both. IoT gives it the password in base64, and it reads the token from that. It allows the connection only when:
+The stage has a relay switch, disabled by default. With it disabled the destination is IoT Core and no switch read is made. With it enabled, `GET /v1/relay` for an eligible account and each admission or refresh read `RELAY` / `SWITCH` with strong consistency. A missing item selects IoT Core. A failed read or invalid destination or revision makes the relay unavailable. The API returns `500 internal` and admission fails. The response is never cached. Only the stage selects the destination. The API and the authorizer can only read the switch, with `GetItem` limited to its keys, destination and revision.
+
+The IoT authorizer is a Lambda function built from the same program as the API and the sweep. Its role allows only `dynamodb:GetItem` on the account table. Apart from the switch it reads only keys whose `pk` begins with `ACCOUNT#`. The attributes it can read there are `pk`, `sk`, `relay_blocked`, `signed_out_at` and `ttl`. IoT calls it at every connect and every refresh, and its event does not say which; the checks are the same for both. IoT gives it the password in base64, and it reads the token from that. It allows the connection only when:
 
 1. the token is an RS256 JWT that verifies against the issuer's key set, which the function reads once per instance and again for a `kid` it does not know, at most once a minute;
 2. `iss` is the issuer, `aud` is `chord-account-api`, `exp` has not passed, with no leeway, the scope holds `chord.sync`, and `sub` and `did` are ids, whichever client of the issuer the token was issued to;
@@ -856,6 +858,7 @@ The relay's authorizer is a Lambda function, made from the API's program as the 
 4. the user name carries a Chord version, ordered as [Older and newer Chord](#older-and-newer-chord) orders versions, that is at least the relay's minimum, a value of configuration apart from the minimum Chord version for the API;
 5. strongly consistent reads of `META`, `DEVICE#<did>` and `REVOKED#<did>`, so that a removal that has committed is seen at once, find the account, find `auth_time` not before `signed_out_at`, find no `REVOKED` item whose `ttl` has not passed, and find the device registered, as the API's own checks do (see [Checking a token](#checking-a-token));
 6. the relay is on for the account: `relay_blocked` in `META` is absent or 0, and configuration has the relay on for every account or lists this one.
+7. the destination is IoT Core.
 
 Allowed, it answers:
 
@@ -1768,7 +1771,7 @@ A removal statement in a request or an answer carries `seq`, `previous`, `remove
 | Field | Holds |
 |---|---|
 | `state` | `on`; `off`, when the relay is not on for the account; `blocked`, when the account has `relay_blocked`; `upgrade_required`, when the request's `Chord-Version` is below the relay's minimum. An enum with an unknown value, which a Chord reads as the relay being unavailable, so a state can be added later |
-| `host` | `relay.<domain>` |
+| `host` | `link-1.<domain>` for `on` with destination `own`, otherwise `relay.<domain>` |
 | `port` | 443 |
 | `websocket_path` | `/mqtt` |
 | `authorizer` | the authorizer's name, absent when the host's default authorizer applies, as it does at `relay.<domain>` |
@@ -1947,6 +1950,7 @@ The API and the issuer share one DynamoDB table with a string partition key `pk`
 
 | `pk` | `sk` | Holds | Expires |
 |---|---|---|---|
+| `RELAY` | `SWITCH` | the only item in this partition. `destination` is a string, `iot` or `own`. `revision` is a nonnegative integer that increases on every write. | |
 | `GITHUB#<hash>` | `LINK` | the account id, created | |
 | `ACCOUNT#<id>` | `META` | the account; see below | |
 | `ACCOUNT#<id>` | `KEYS` | the ASPK, its Ed25519 half as `aspk` and its ML-DSA-65 half as `aspk_ml_dsa`; the keyring, the newest epoch | |
@@ -2163,7 +2167,7 @@ They cannot read any record, label, transcript, asset, notification, message or 
 
 Through the relay they can drop, delay, reorder or repeat frames. A repeated frame is dropped by its counter, and a gap that does not fill closes the session, which Chord resumes as after any dropped connection, so what they get is a session that fails, never one that delivers something out of place. They can hold back the nudges from the API, which only makes machines read the feed later, and the unauthenticated refusal of an `open`, which only ends a handshake they could have stopped anyway.
 
-The relay's authorizer reads the account table, at keys under `ACCOUNT#`, and writes nothing. A flaw in it could let a connection through that should be refused, which reaches the relay and no frame's content, since opening a session needs a device's DSK and a host's checks.
+The relay's authorizer reads the account table, at keys under `ACCOUNT#` and at the enabled switch, and writes nothing. A flaw in it could let a connection through that should be refused, which reaches the relay and no frame's content, since opening a session needs a device's DSK and a host's checks.
 
 The issuer's role can read and write every item in an account's partition and the `POLL` items, and read and delete the `TICKET` items, where what is synced is held only as ciphertext, beside public keys, counters and the metadata above. A flaw in the issuer can therefore destroy or withhold what is synced, but cannot read it.
 

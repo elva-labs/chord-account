@@ -299,6 +299,16 @@ internal sealed class Relay : Construct
             },
         });
 
+    public void AllowSwitchReads(ServiceFunction api, Storage storage, Settings settings)
+    {
+        foreach (var reader in new[] { api, Authorizer })
+        {
+            reader.Function.AddEnvironment("CHORD_RELAY_OWN_HOST", $"link-1.{settings.Domain}");
+            reader.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
+                Attributes("RELAY", new[] { "pk", "sk", "destination", "revision" }));
+        }
+    }
+
     private static Dictionary<string, object> Attributes(string leadingKeys, string[] attributes) => new()
     {
         ["ForAllValues:StringLike"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = new[] { leadingKeys } },

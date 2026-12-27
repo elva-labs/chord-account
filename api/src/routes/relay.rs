@@ -6,11 +6,12 @@ use chord_account_wire::{
 };
 
 use super::Context;
+use crate::admission;
 use crate::error::{ApiError, Result};
 use crate::http::Response;
 use crate::version;
 
-pub fn get(ctx: &Context<'_>) -> Result<Response> {
+pub async fn get(ctx: &Context<'_>) -> Result<Response> {
     let settings = &ctx.app.config.relay;
     let state = if !settings.on_for(&ctx.account()) {
         RelayState::Off
@@ -21,9 +22,17 @@ pub fn get(ctx: &Context<'_>) -> Result<Response> {
     } else {
         RelayState::On
     };
+    let host = if state == RelayState::On {
+        let (_, host) = admission::destination(ctx.app)
+            .await
+            .map_err(|error| ApiError::internal(error.reason()))?;
+        host
+    } else {
+        &settings.host
+    };
     Response::ok(&RelayConfig {
         state,
-        host: settings.host.clone(),
+        host: host.to_owned(),
         port: RELAY_PORT,
         websocket_path: WEBSOCKET_PATH.to_owned(),
         authorizer: settings.authorizer.clone(),

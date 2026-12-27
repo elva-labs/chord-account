@@ -187,9 +187,40 @@ pub struct Allowed<'a> {
     pub settings: &'a RelaySettings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Broker {
+    Iot,
+    Own,
+}
+
+/// The stage chooses the destination only for accounts eligible for the relay.
+pub(crate) async fn destination(app: &App) -> Result<(Broker, &str), Failure> {
+    let settings = &app.config.relay;
+    let iot = (Broker::Iot, settings.host.as_str());
+    let Some(own) = settings.own_host.as_deref() else {
+        return Ok(iot);
+    };
+    let Some(item) = get(app, "RELAY", "SWITCH", &["destination", "revision"]).await? else {
+        return Ok(iot);
+    };
+    if !matches!(item.get("revision"), Some(AttributeValue::N(n)) if n.parse::<u64>().is_ok()) {
+        return Err(Unavailable("the relay revision is malformed"));
+    }
+    match item
+        .get("destination")
+        .and_then(|v| v.as_s().ok())
+        .map(String::as_str)
+    {
+        Some("iot") => Ok(iot),
+        Some("own") => Ok((Broker::Own, own)),
+        _ => Err(Unavailable("the relay destination is malformed")),
+    }
+}
+
 /// Check a decoded access token against the CONNECT client id and version.
 pub async fn admit<'a>(
     app: &'a App,
+    relay: Broker,
     token: &str,
     client_id: Option<&str>,
     chord_version: Option<&str>,
@@ -261,7 +292,7 @@ pub async fn admit<'a>(
         return Err(Refused("the Chord version is below the relay's minimum"));
     }
 
-    check_account(app, account, device, auth_time, now).await?;
+    check_account(app, relay, account, device, auth_time, now).await?;
     Ok(Allowed {
         account,
         device,
@@ -276,6 +307,7 @@ pub async fn admit<'a>(
 /// Use the same timestamp for credential expiry and revocation on admission.
 pub async fn check_account(
     app: &App,
+    relay: Broker,
     account: Id,
     device: Id,
     auth_time: u64,
@@ -289,7 +321,8 @@ pub async fn check_account(
     // 5. The account, the sign-out, the removal and the registration.
     let pk = store::pk(&account);
     let (revoked_sk, device_sk) = (store::revoked_sk(&device), store::device_sk(&device));
-    let (meta, revoked, registered) = tokio::join!(
+    let (assigned, meta, revoked, registered) = tokio::join!(
+        destination(app),
         get(app, &pk, META, &["signed_out_at", "relay_blocked"]),
         get(app, &pk, &revoked_sk, &["ttl"]),
         get(app, &pk, &device_sk, &[]),
@@ -325,6 +358,10 @@ pub async fn check_account(
     // 6. The block.
     if store::relay_blocked(&meta) {
         return Err(Refused("the account is blocked from the relay"));
+    }
+    let (destination, _) = assigned?;
+    if destination != relay {
+        return Err(Refused("the account is assigned to the other relay"));
     }
     Ok(())
 }
