@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit
 
 import material
 
@@ -169,6 +170,19 @@ def release(remote, outputs, tls, ssm, rotate):
     remote(installer + "prune")
 
 
+def check_url(api, name):
+    url = api.get_function_url_config(FunctionName=name)["FunctionUrl"]
+    if not url.startswith("https://") or not url.isascii() or any(c.isspace() for c in url):
+        raise ValueError()
+    host = urlsplit(url).hostname
+    if not host or not host.endswith(".lambda-url.eu-north-1.on.aws") or url != f"https://{host}/":
+        raise ValueError()
+    # GitHub consumes these workflow commands before it logs any later output.
+    print(f"::add-mask::{url}", flush=True)
+    print(f"::add-mask::{host}", flush=True)
+    return url
+
+
 def main(action):
     import boto3
     if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("AWS_REGION") != "eu-north-1":
@@ -180,8 +194,7 @@ def main(action):
     if action == "close":
         firewall(api, name)
         return
-    outputs["RelayCheckUrl"] = boto3.client("lambda").get_function_url_config(
-        FunctionName=outputs["RelayCheckName"])["FunctionUrl"]
+    outputs["RelayCheckUrl"] = check_url(boto3.client("lambda"), outputs["RelayCheckName"])
     tls = material.certificate(boto3.client("acm"), outputs["RelayCertificateArn"])
     ip = subprocess.run(["curl", "-q", "-4fsS", "--max-time", "10", "https://checkip.amazonaws.com"],
                         check=True, capture_output=True).stdout.decode().strip()

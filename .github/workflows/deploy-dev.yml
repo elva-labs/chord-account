@@ -76,28 +76,38 @@ jobs:
       AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
       ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
       GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
-      RELAY_ACCOUNTS: ${{ secrets.RELAY_ACCOUNTS || (vars.RELAY_ACCOUNTS == '*' && '*') || '' }}
       OWN_RELAY: ${{ vars.OWN_RELAY }}
-      NOTIFICATION_ACCOUNTS: ${{ vars.NOTIFICATION_ACCOUNTS }}
-      # An account id must not show in the public log, so a list of ids is a secret.
-      MESSAGE_ACCOUNTS: ${{ secrets.MESSAGE_ACCOUNTS || vars.MESSAGE_ACCOUNTS }}
       APNS_SANDBOX_SECRET_ARN: ${{ vars.APNS_SANDBOX_SECRET_ARN }}
       APNS_SANDBOX_TOPIC: ${{ vars.APNS_SANDBOX_TOPIC }}
       APNS_PRODUCTION_SECRET_ARN: ${{ vars.APNS_PRODUCTION_SECRET_ARN }}
       APNS_PRODUCTION_TOPIC: ${{ vars.APNS_PRODUCTION_TOPIC }}
-      ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
       PUSH_PROOF: ${{ vars.PUSH_PROOF }}
     defaults:
       run:
         working-directory: infra
     steps:
-      - name: Require the variables
+      - name: Keep personal values out of the public job log
         run: |
-          if [[ "${{ vars.RELAY_ACCOUNTS != '' && vars.RELAY_ACCOUNTS != '*' }}" == true && -z "$RELAY_ACCOUNTS" ]]; then
-            echo "::error::Move the dev relay account list into the RELAY_ACCOUNTS environment secret."
+          if [[ "${{ vars.ALARM_EMAIL != '' && secrets.ALARM_EMAIL == '' }}" == true ]]; then
+            echo "::error::Move ALARM_EMAIL into the environment secret of the same name."
             exit 1
           fi
-          if [[ "$OWN_RELAY" == true && -z "$ALARM_EMAIL" ]]; then
+          if [[ "${{ vars.RELAY_ACCOUNTS != '' && vars.RELAY_ACCOUNTS != '*' && secrets.RELAY_ACCOUNTS == '' }}" == true ]]; then
+            echo "::error::Move the RELAY_ACCOUNTS list into the environment secret of the same name."
+            exit 1
+          fi
+          if [[ "${{ vars.MESSAGE_ACCOUNTS != '' && vars.MESSAGE_ACCOUNTS != '*' && secrets.MESSAGE_ACCOUNTS == '' }}" == true ]]; then
+            echo "::error::Move the MESSAGE_ACCOUNTS list into the environment secret of the same name."
+            exit 1
+          fi
+          if [[ "${{ vars.NOTIFICATION_ACCOUNTS != '' && vars.NOTIFICATION_ACCOUNTS != '*' && secrets.NOTIFICATION_ACCOUNTS == '' }}" == true ]]; then
+            echo "::error::Move the NOTIFICATION_ACCOUNTS list into the environment secret of the same name."
+            exit 1
+          fi
+        working-directory: .
+      - name: Require the variables
+        run: |
+          if [[ "$OWN_RELAY" == true && "${{ secrets.ALARM_EMAIL == '' }}" == true ]]; then
             echo "::error::Set ALARM_EMAIL before enabling the relay."
             exit 1
           fi
@@ -138,8 +148,14 @@ jobs:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: eu-north-1
           allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
       # Naming the stacks keeps a deploy to the stage's own.
       - name: Deploy both stacks
+        env:
+          ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
+          RELAY_ACCOUNTS: ${{ secrets.RELAY_ACCOUNTS || (vars.RELAY_ACCOUNTS == '*' && '*') || '' }}
+          MESSAGE_ACCOUNTS: ${{ secrets.MESSAGE_ACCOUNTS || (vars.MESSAGE_ACCOUNTS == '*' && '*') || '' }}
+          NOTIFICATION_ACCOUNTS: ${{ secrets.NOTIFICATION_ACCOUNTS || (vars.NOTIFICATION_ACCOUNTS == '*' && '*') || '' }}
         run: |
           parameters=()
           if [[ "${{ inputs.rebuild }}" == true ]]; then
@@ -152,7 +168,7 @@ jobs:
             -c "messageAccounts=$MESSAGE_ACCOUNTS" \
             -c "apnsSandboxSecretArn=$APNS_SANDBOX_SECRET_ARN" -c "apnsSandboxTopic=$APNS_SANDBOX_TOPIC" \
             -c "apnsProductionSecretArn=$APNS_PRODUCTION_SECRET_ARN" -c "apnsProductionTopic=$APNS_PRODUCTION_TOPIC" \
-            -c "ownRelay=${OWN_RELAY:-false}" "${parameters[@]}" >"$RUNNER_TEMP/cdk.log" 2>&1 || {
+            -c "ownRelay=${OWN_RELAY:-false}" "${parameters[@]}" >/dev/null 2>&1 || {
               echo "::error::Stack deployment failed. Inspect the stack events in the dev account."
               exit 1
             }
@@ -202,6 +218,7 @@ jobs:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: eu-north-1
           allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
       - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GOOGLE_WORKLOAD_IDENTITY_PROVIDER }}
