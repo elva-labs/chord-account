@@ -7,7 +7,7 @@ systemctl mask --now rsyslog.service apport.service || true
 printf '[Journal]\nStorage=none\nForwardToSyslog=no\n' >/etc/systemd/journald.conf.d/relay.conf
 systemctl restart systemd-journald
 printf 'LogLevel QUIET\nPasswordAuthentication no\n' >/etc/ssh/sshd_config.d/00-relay.conf
-systemctl reload ssh
+systemctl try-reload-or-restart ssh.service
 printf 'kernel.core_pattern=|/bin/false\n' >/etc/sysctl.d/90-relay.conf
 sysctl -p /etc/sysctl.d/90-relay.conf
 export DEBIAN_FRONTEND=noninteractive

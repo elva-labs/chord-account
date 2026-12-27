@@ -7,8 +7,6 @@ import ssl
 import time
 from datetime import datetime, timezone
 
-import boto3
-from botocore.config import Config
 from policy import decide, drain, message, notify, observe
 
 ENV = os.environ
@@ -17,6 +15,8 @@ NAMESPACE = "Chord/Relay"
 
 
 def client(name, **options):
+    import boto3
+    from botocore.config import Config
     return boto3.client(name, config=Config(connect_timeout=2, read_timeout=4,
                         retries={"total_max_attempts": 1}), **options)
 

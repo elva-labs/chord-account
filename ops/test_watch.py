@@ -1,5 +1,13 @@
+import io
+import json
+from pathlib import Path
+import sys
 import unittest
-from watch.policy import decide, drain, message, notify, observe
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).parent / "watch"))
+import handlers
+from policy import decide, drain, message, notify, observe
 
 
 class Clock:
@@ -100,3 +108,66 @@ class Probe(unittest.TestCase):
         events.clear()
         drain(4, lambda: 4 + len(events), pages, events.append, c.sleep)
         self.assertEqual(events, [1])
+
+
+class Monitor(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.api = {"dynamodb": Mock(), "lambda": Mock(), "sns": Mock()}
+        for substitute in [
+            patch.dict(handlers.ENV, STAGE="dev", HOST="example.invalid", WRITER="write",
+                       TOPIC="alarms", DRAIN="drain", TABLE="table"),
+            patch.object(handlers, "client", side_effect=self.api.get),
+            patch.object(handlers, "read", return_value=self.clock.state),
+            patch.object(handlers, "telemetry", return_value=False),
+            patch.object(handlers, "health", return_value="DNS"),
+            patch.object(handlers.time, "time", side_effect=lambda: self.clock.now),
+            patch.object(handlers.time, "sleep", side_effect=self.clock.sleep),
+        ]:
+            substitute.start()
+            self.addCleanup(substitute.stop)
+
+    def test_compare_failure_does_not_send_or_drain(self):
+        executor = self.api["lambda"]
+        executor.invoke.return_value = {"Payload": io.BytesIO(b"false")}
+        self.assertFalse(handlers.run({}, {}))
+        self.api["sns"].publish.assert_not_called()
+        executor.invoke.assert_called_once()
+        write = json.loads(executor.invoke.call_args.kwargs["Payload"])
+        self.assertEqual(write["revision"], 3)
+        self.assertEqual(write["state"]["revision"], 4)
+        self.assertEqual(write["state"]["destination"], "iot")
+        handlers.writer(write, None)
+        update = self.api["dynamodb"].update_item.call_args.kwargs
+        self.assertEqual(update["Key"], {"pk":{"S":"RELAY"}, "sk":{"S":"SWITCH"}})
+        self.assertIn("#rev = :old", update["ConditionExpression"])
+        self.assertEqual(update["ExpressionAttributeValues"][":old"], {"N":"3"})
+
+    def test_publish_refused_then_retried_from_saved_switch(self):
+        executor = self.api["lambda"]
+        saved = []
+
+        def write(FunctionName, Payload):
+            saved.append(json.loads(Payload)["state"])
+            return {"Payload": io.BytesIO(b"true")}
+
+        executor.invoke.side_effect = write
+        sns = self.api["sns"]
+        sns.publish.side_effect = [RuntimeError(), None]
+        metrics = {}
+        self.assertTrue(handlers.run({}, metrics))
+        self.assertEqual(metrics["MailPending"], 1)
+        self.clock.sleep(60)
+        self.clock.state.update(saved[0])
+        self.assertTrue(handlers.run({}, metrics))
+        self.assertEqual(sns.publish.call_count, 2)
+        self.assertEqual(sns.publish.call_args_list[0], sns.publish.call_args_list[1])
+        self.assertEqual(saved[-1]["mail"], [])
+
+    def test_failed_write_metric(self):
+        self.api["lambda"].invoke.side_effect = RuntimeError()
+        metrics = {}
+        with self.assertRaises(RuntimeError):
+            handlers.run({}, metrics)
+        self.assertEqual(metrics["WriteFailed"], 1)
+        self.api["sns"].publish.assert_not_called()
