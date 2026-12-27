@@ -1,6 +1,6 @@
 # A relay on Lightsail
 
-Run one Rust process on a 1 GB Linux instance in eu-north-1. Keep IoT Core as the backup. Start on dev. [Costs](costs.md#a-relay-on-lightsail) covers the choice of instance, traffic and monthly bill. [The relay](design.md#the-relay) defines the frames, signed removals and end-to-end sessions. Those stay with the devices.
+Run one Rust process on a 1 GB Linux instance in eu-north-1. Keep IoT Core as the backup. [Costs](costs.md#a-relay-on-lightsail) covers the choice of instance, traffic and monthly bill. [The relay](design.md#the-relay) defines the frames, signed removals and end-to-end sessions. Those stay with the devices.
 
 [Eclipse Mosquitto](https://mosquitto.org/) [2.1.4](https://mosquitto.org/download/) is a lightweight EPL/EDL broker with mature MQTT handling. It would still need custom account checks, rechecks, commands and queue limits. Choose Rust for the small set of packets below and two subscriptions per device. This keeps routing and authorization together and avoids maintaining a C plug-in. We own the protocol state machine and its security updates. Measure memory and fuzz the parsers before trusting it.
 
@@ -77,18 +77,7 @@ Restart the unprivileged systemd service on package change. Stop after three cra
 | Issuer | Fresh access tokens stop. Credentials expire. |
 | Probe missed or mistaken | A missed run delays fallback. A false alarm moves users once and incurs IoT charges until manual return. |
 
-## Eight pull requests
-
-Keep own disabled until the dev drill. Each change includes its contract and tests.
-
-1. **Chord.** Clear the headless cache on failure. Kill the first of two fake brokers and prove GET brings the host to the second.
-2. **Shared decision.** Extract the IoT checks. Replay every allow and refusal case and compare policies byte for byte.
-3. **Switch.** Document the item in the account design first. Test absence, failed reads, GET compatibility and wrong-broker refusal on connect and refresh.
-4. **Check function.** Test both operations, wrong secrets, all denials, partial failures and 100-device batches.
-5. **Broker.** Use a fake check, real Chord and an independent MQTT client. Fuzz both carriers. Test frame boundaries, identical IDs across accounts, sender forgery, wills, takeover and stalled readers. Split packets from routing above about 1,500 lines.
-6. **Integration.** Pass account and device IDs to every kick and send kicks and hints to both brokers. Test every removal, block, hints, late results after kicks, check outages, grace and expiry.
-7. **Dev infrastructure.** Prove production synthesis unchanged. Test deploy, probe, switch, alarms, certificate rotation and clean rebuild. Search logs for planted addresses and secrets.
-8. **Dev drill.** Include a patched headless host, phone and old desktop on one account. The dev probe already exercises IoT WebSockets. Test real Chord on both carriers through two renewals. Kill the server, isolate checks, miss a delete and rehearse manual return. Record detection, cutoff, convergence and session recovery times.
+## Measuring on dev
 
 Load test 500, 1,000 and 2,000 connections with 25, 50 and 100 streams respectively, up to 2,000 frames/s each way. Soak for 24 hours within a transfer budget. Measure bytes, memory, CPU after burst depletion, queue growth, loss and repairs. Compare matched short runs against IoT from Sweden and farther away. Publish sample counts and median, p95 and p99 setup and keystroke echo times. Target p95 within 10 ms of IoT, steady CPU below 10%, memory below 600 MiB and no isolation failures. Report the highest passing load.
 
