@@ -10,7 +10,7 @@ A run builds the sync API as a static musl binary and the issuer with Native AOT
 - **The GitHub OIDC provider**, `token.actions.githubusercontent.com`, with the audience `sts.amazonaws.com`.
 - **A deploy role** that the provider can assume, described below.
 - **The CDK bootstrap**, in both `us-east-1` and `eu-north-1`. The workflow does this when started by hand with the bootstrap option ticked.
-- **A Lambda concurrency limit of at least 181** in `eu-north-1`, only when `RESERVE_CONCURRENCY` is `true`. The four functions then reserve 81, and AWS keeps 100 unreserved. A new account may have a lower limit, which is raised through Service Quotas. With the variable unset, the stack deploys under any limit, including the 10 of a new account.
+- **A Lambda concurrency limit of at least 181** in `eu-north-1`, only when `RESERVE_CONCURRENCY` is `true`. The four functions then reserve 81, and AWS keeps 100 unreserved. A new account may have a lower limit, which is raised through Service Quotas. With the variable unset and Chord’s own relay disabled, the stack needs no reservation. See [Reserved concurrency](#reserved-concurrency) for the limit with the relay enabled.
 
 ### The deploy role
 
@@ -95,7 +95,20 @@ The CDK app receives the domain, the hosted zone and the client id as context va
 
 ### Reserved concurrency
 
-With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent executions, the sync API 50, the sweep 1 and the relay's authorizer 10. The device code prune and the inbox worker reserve none. A reservation is a ceiling for the function and is taken out of the account's pool for the others, so a flood on one function cannot starve the rest, and the cost of a flood is bounded. Without it the functions share the account's concurrency limit, and a flood on one can use it up and throttle the others. Turning the variable on or off changes the functions at the next deploy. To turn it on, the account's limit has to be at least 181, because AWS keeps 100 unreserved; a deploy with a lower limit fails when Lambda rejects the reservation.
+With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent executions, the sync API 50, the sweep 1 and the relay's authorizer 10. The device code prune and the inbox worker reserve none. A reservation is a ceiling for the function and is taken out of the account's pool for the others, so a flood on one function cannot starve the rest, and the cost of a flood is bounded. Without it these functions share the account's concurrency limit, and a flood on one can use it up and throttle the others. Turning the variable on or off changes the functions at the next deploy. To turn it on, the account's limit has to be at least 181, because AWS keeps 100 unreserved; a deploy with a lower limit fails when Lambda rejects the reservation.
+
+The check for Chord’s own relay always reserves another 10 when enabled. The account then needs a concurrency limit of at least 110 with `RESERVE_CONCURRENCY` off or 191 with it on.
+
+### Chord’s own relay
+
+The CDK context setting `ownRelay` defaults to false. Production refuses it. Before enabling it on dev, the stage operator creates two independent Parameter Store SecureStrings in `eu-north-1` under `/chord-account/<stage>/relay/`, using the default Parameter Store encryption key. The stack does not create their values.
+
+* `check` holds a JSON object with `current` and an optional `previous`. Use a random secret of at least 32 printable ASCII characters without spaces for each value. Without this parameter the check cannot authenticate requests and returns HTTP 503.
+* `command` holds a JSON object with `current` in the same format. The API, sweep and block workflow use it for [commands](design.md#commands-to-chords-own-relay). The block workflow uses the stage’s `ACCOUNT_DOMAIN` to reach the relay.
+
+During rotation install the new value alongside the old one at the receiver before changing the sender. Allow a minute for refresh and account for [cached values during an outage](design.md#the-check-for-chords-own-relay).
+
+The relay deploy step resolves the check function’s physical name from the main stack, reads `FunctionUrl` with `lambda:GetFunctionUrlConfig` and masks the address before use. Keep tracing off and capture the response without printing it. The stack does not export the URL.
 
 ## The GitHub App
 
@@ -172,7 +185,7 @@ The `dev` environment has no deployment branch rule. It holds these variables, w
 | `PUSH_PROOF` | Optional. `true` adds the [push proof](push-proof.md), a function that shows its role can send to phones through Firebase Cloud Messaging. The CDK app receives it as the context value `pushProof`, and refuses it for production. With it, the stage also has the role the Push proof workflow assumes. |
 | `PUSH_PROOF_REGISTRATION_TOKEN` | A secret of the environment, optional. The FCM registration token of an installation of `com.elvalabs.chord.dev`, which the Push proof workflow reads when asked to use it or to deliver. |
 
-`GH_APP_CLIENT_ID` comes from the repository's variables, as the App is the same. The stage reserves no concurrency.
+`GH_APP_CLIENT_ID` comes from the repository's variables, as the App is the same. The stage reserves no concurrency apart from the check when enabled.
 
 ### Setting it up
 

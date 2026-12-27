@@ -658,6 +658,14 @@ internal static partial class Checks
                     $"{name} can only get the relay switch");
                 statements.Remove(read);
             }
+            if (name is "Api" or "Sweeper")
+            {
+                var outsideRelay = Quoted("{'ForAllValues:StringNotEquals':{'dynamodb:LeadingKeys':['RELAY']},"
+                    + "'Null':{'dynamodb:LeadingKeys':'false'}}");
+                Require(statements.Where(statement => Many(statement["Resource"]).Any(r => Render(r) == "StorageAccountTableV2"))
+                        .All(statement => statement["Condition"]?.ToJsonString() == (settings.OwnRelay ? outsideRelay : null)),
+                    "the general account table grant excludes RELAY only when the switch is enabled");
+            }
             var found = statements.SelectMany(statement =>
                 from action in Many(statement["Action"])
                 from resource in Many(statement["Resource"])
@@ -710,11 +718,6 @@ internal static partial class Checks
             }
             else if (name == "Api")
             {
-                var outsideRelay = Quoted("{'ForAllValues:StringNotEquals':{'dynamodb:LeadingKeys':['RELAY']},"
-                    + "'Null':{'dynamodb:LeadingKeys':'false'}}");
-                Require(statements.Where(statement => Many(statement["Resource"]).Any(r => Render(r) == "StorageAccountTableV2"))
-                        .All(statement => statement["Condition"]?.ToJsonString() == (settings.OwnRelay ? outsideRelay : null)),
-                    "the API's general account table grant excludes RELAY only when the switch is enabled");
                 Require(Condition("dynamodb:PutItem", "StorageNotificationsTable") == AccountPartitions
                         && Condition("dynamodb:UpdateItem", "StorageNotificationsTable") == AccountPartitions,
                     "the API writes only the accounts' partitions of the notifications table, and not the stop switch");
@@ -814,7 +817,7 @@ internal static partial class Checks
             var check = Variables("RelayCheck");
             Require(authorizer.Where(pair => pair.Key is not ("RUST_LOG" or "CHORD_RELAY_IOT_ARN"))
                     .All(pair => JsonNode.DeepEquals(pair.Value, check[pair.Key]))
-                    && check.Count == authorizer.Count && Text(check["RUST_LOG"]) == "off",
+                    && check.Count == authorizer.Count && Text(check["RUST_LOG"]) == "off,chord_account_api=warn",
                 "the check shares the authorizer's relay settings and logs no request data");
         }
         var relayAccounts = settings.RelayAccounts.Length > 0 ? settings.RelayAccounts : null;

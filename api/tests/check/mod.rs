@@ -104,6 +104,10 @@ async fn relay_check_contract() {
         assert_eq!(response, vector["answer"]);
         assert_eq!(reads().len(), count);
     }
+    let mut escaped = admit.clone();
+    escaped["password"] = json!("\x01".repeat(3000));
+    assert_eq!(post(&app, &escaped, 200).await, vectors[1]["answer"]);
+    assert_eq!(reads(), ["SWITCH"]);
     let failed = intercepted(Some("SWITCH".into()));
     for request in [admit, mixed, empty] {
         post(&failed, request, 503).await;
@@ -111,6 +115,31 @@ async fn relay_check_contract() {
     }
     post(&intercepted(Some("META".into())), admit, 503).await;
     assert_eq!(reads().len(), 4);
+    let revocation = async |ttl: u64| {
+        account
+            .app
+            .db
+            .put_item()
+            .table_name(&account.app.config.table)
+            .item("pk", AttributeValue::S(account.pk()))
+            .item("sk", AttributeValue::S(format!("REVOKED#{}", device(1))))
+            .item("ttl", AttributeValue::N(ttl.to_string()))
+            .send()
+            .await
+            .unwrap();
+    };
+    let failed_meta = intercepted(Some("META".into()));
+    revocation(NOW + 1).await;
+    assert_eq!(
+        post(&failed_meta, mixed, 200).await["decisions"],
+        json!([false, false, false])
+    );
+    revocation(NOW - 1).await;
+    assert_eq!(
+        post(&failed_meta, mixed, 200).await["decisions"],
+        json!([null, false, false])
+    );
+    reads();
     let entries: Vec<_> = (1..=100)
         .map(|n| {
             json!({
@@ -135,6 +164,27 @@ async fn relay_check_contract() {
         .push(mixed["entries"][0].clone());
     post(&app, &batch, 400).await;
     assert!(reads().is_empty());
+    for (name, value) in [("signed_out_at", NOW), ("relay_blocked", 1)] {
+        account
+            .app
+            .db
+            .put_item()
+            .table_name(&account.app.config.table)
+            .item("pk", AttributeValue::S(account.pk()))
+            .item("sk", AttributeValue::S("META".into()))
+            .item(name, AttributeValue::N(value.to_string()))
+            .send()
+            .await
+            .unwrap();
+        for sk in ["DEVICE", "REVOKED"] {
+            let failed = intercepted(Some(format!("{sk}#{}", device(1))));
+            assert_eq!(
+                post(&failed, mixed, 200).await["decisions"],
+                json!([false, false, false])
+            );
+            assert_eq!(post(&failed, admit, 200).await, vectors[1]["answer"]);
+        }
+    }
     account
         .app
         .db
@@ -148,7 +198,7 @@ async fn relay_check_contract() {
     assert_eq!(post(&app, admit, 200).await, vectors[1]["answer"]);
     assert_eq!(
         post(&app, mixed, 200).await["decisions"],
-        json!([false, false, null])
+        json!([false, false, false])
     );
 }
 
@@ -312,4 +362,95 @@ async fn ticket_admission_and_recheck_see_removal_and_sign_out() {
             false
         );
     }
+}
+
+#[tokio::test]
+async fn relay_discovery_retries_an_unusable_ticket_parameter() {
+    use aws_sdk_ssm::config::{Credentials, Region};
+    use chord_account_api::relay_ticket::Tickets;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{Duration, sleep};
+
+    let Some(mut account) =
+        relay_account(&[("CHORD_RELAY_OWN_HOST", "link-1.account.example.com")]).await
+    else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    select(&account.app, "own").await;
+    let access = access_token(account.id, a, |_| {});
+    let request = account.event(a, "GET", "/v1/relay", None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = aws_sdk_ssm::Config::builder()
+        .behavior_version_latest()
+        .credentials_provider(Credentials::new("local", "local", None, None, "test"))
+        .region(Region::new("eu-north-1"))
+        .endpoint_url(format!("http://{}", listener.local_addr().unwrap()))
+        .build();
+    let client = aws_sdk_ssm::Client::from_conf(config);
+    let server = tokio::spawn(async move {
+        for kind in ["String", "String", "SecureString"] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let mut used = 0;
+            while !buf[..used].ends_with(b"}") {
+                let n = stream.read(&mut buf[used..]).await.unwrap();
+                assert_ne!(n, 0);
+                used += n;
+            }
+            assert!(String::from_utf8_lossy(&buf[..used]).contains(r#""WithDecryption":true"#));
+            let value =
+                json!({"current": base64::engine::general_purpose::STANDARD.encode([7;32])});
+            let body = json!({"Parameter":{"Type":kind,"Value":value.to_string()}}).to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    for required in [false, true] {
+        account.app.tickets = Some(Arc::new(Tickets::new(
+            client.clone(),
+            "ticket".into(),
+            required,
+        )));
+        let response = handle(&account.app, request.clone()).await;
+        assert_eq!(response["headers"]["cache-control"], "no-store");
+        let body: Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
+        assert!(body.get("ticket").is_none());
+        if required {
+            assert_eq!(response["statusCode"], 503);
+            assert_eq!(body["error"], "relay_unavailable");
+            assert_eq!(body["retry_after"], 2);
+            assert!(body.get("host").is_none());
+            assert_eq!(
+                handle(&account.app, request.clone()).await["statusCode"],
+                503
+            );
+        } else {
+            assert_eq!(response["statusCode"], 200);
+            assert_eq!(body["state"], "on");
+        }
+        admission(
+            &account.app,
+            &a.to_string(),
+            VERSION,
+            &access,
+            Some(!required),
+        )
+        .await;
+    }
+    sleep(Duration::from_secs(2)).await;
+    let config: RelayConfig = relay(&account, a, VERSION).await.ok(200);
+    server.await.unwrap();
+    admission(
+        &account.app,
+        &a.to_string(),
+        VERSION,
+        &config.ticket.unwrap(),
+        Some(true),
+    )
+    .await;
 }

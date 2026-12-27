@@ -4,8 +4,8 @@ use chord_account_wire::Id;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 
-use crate::check::SecureParameter;
 use crate::http::Claims;
+use crate::relay_secret::{self, Cache};
 
 const AUDIENCE: &str = "chord-relay";
 const LIFE: u64 = 900;
@@ -72,7 +72,11 @@ pub(crate) struct Ticket {
 }
 
 enum Source {
-    Parameter(SecureParameter<SigningKeys>),
+    Parameter {
+        client: aws_sdk_ssm::Client,
+        name: String,
+        cache: tokio::sync::Mutex<Cache<SigningKeys>>,
+    },
     Fixed(SigningKeys),
 }
 
@@ -92,7 +96,11 @@ impl std::fmt::Debug for Tickets {
 impl Tickets {
     pub fn new(client: aws_sdk_ssm::Client, name: String, required: bool) -> Self {
         Self {
-            source: Source::Parameter(SecureParameter::new(client, name, SigningKeys::parse)),
+            source: Source::Parameter {
+                client,
+                name,
+                cache: tokio::sync::Mutex::new(Cache::new()),
+            },
             required,
         }
     }
@@ -107,7 +115,17 @@ impl Tickets {
     async fn keys(&self) -> Option<SigningKeys> {
         match &self.source {
             Source::Fixed(keys) => Some(keys.clone()),
-            Source::Parameter(source) => source.get().await,
+            Source::Parameter {
+                client,
+                name,
+                cache,
+            } => {
+                cache
+                    .lock()
+                    .await
+                    .get(relay_secret::read(client, name, SigningKeys::parse))
+                    .await
+            }
         }
     }
 
@@ -133,11 +151,17 @@ impl Tickets {
         password: &str,
         now: u64,
     ) -> Result<Option<Ticket>, crate::admission::Failure> {
+        // Reject incompatible headers even during a parameter outage. The
+        // verifier always uses the stage keys and HS256.
+        if !matches!(jsonwebtoken::decode_header(password), Ok(h) if h.alg == Algorithm::HS256 && h.kid.is_none())
+        {
+            return Ok(None);
+        }
         let keys = self
             .keys()
             .await
             .ok_or(crate::admission::Failure::Unavailable(
-                "relay ticket keys unavailable",
+                "ticket_key_unavailable",
             ))?;
         Ok(keys.verify(password, now))
     }

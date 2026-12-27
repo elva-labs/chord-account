@@ -306,6 +306,7 @@ fn error_codes_and_their_statuses() {
         (ErrorCode::RateLimited, "rate_limited", 429),
         (ErrorCode::ClockSkew, "clock_skew", 400),
         (ErrorCode::Internal, "internal", 500),
+        (ErrorCode::RelayUnavailable, "relay_unavailable", 503),
     ];
     for (code, name, status) in codes {
         pin(&code, &format!("\"{name}\""));

@@ -50,6 +50,7 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "env-filter"] }
 
 [dev-dependencies]
+tokio = { version = "1.55.0", features = ["test-util"] }
 h2 = "0.4.21"
 http = "1.6.0"
 p256 = { version = "0.14.0", features = ["pem"] }

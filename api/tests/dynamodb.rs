@@ -2365,6 +2365,10 @@ async fn relay_reads_only_after_rollout_and_requires_every_read() {
     assert_eq!(handle(&enabled, get()).await["statusCode"], 200);
     assert!(seen.lock().unwrap().is_empty());
     enabled.config.relay.own_host = Some("link-1.account.example.com".into());
+    let mut unlisted = enabled.clone();
+    unlisted.config.relay.accounts = chord_account_api::config::Accounts::Listed(HashSet::new());
+    assert_eq!(handle(&unlisted, get()).await["statusCode"], 200);
+    assert!(seen.lock().unwrap().is_empty());
     assert_eq!(handle(&enabled, get()).await["statusCode"], 500);
     assert_eq!(*seen.lock().unwrap(), ["SWITCH"]);
     iot(&enabled, event(), Some(reason), "switch read failed").await;

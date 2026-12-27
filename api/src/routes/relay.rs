@@ -1,8 +1,8 @@
 //! Where and how a device connects to the relay, and whether it may.
 
 use chord_account_wire::{
-    MAX_BYTES_PER_SECOND, MAX_FRAME_BYTES, MAX_PUBLISHES_PER_SECOND, RELAY_PORT, RelayConfig,
-    RelayState, TOPIC_PREFIX, WEBSOCKET_PATH,
+    ErrorCode, MAX_BYTES_PER_SECOND, MAX_FRAME_BYTES, MAX_PUBLISHES_PER_SECOND, RELAY_PORT,
+    RelayConfig, RelayState, TOPIC_PREFIX, WEBSOCKET_PATH,
 };
 
 use super::Context;
@@ -31,12 +31,18 @@ pub async fn get(ctx: &Context<'_>) -> Result<Response> {
         &settings.host
     };
     let ticket = match &ctx.app.tickets {
-        Some(tickets) if state == RelayState::On => Some(
-            tickets
-                .issue(&ctx.caller.claims, ctx.now())
-                .await
-                .ok_or_else(|| ApiError::internal("relay ticket unavailable"))?,
-        ),
+        Some(tickets) if state == RelayState::On => {
+            let ticket = tickets.issue(&ctx.caller.claims, ctx.now()).await;
+            if ticket.is_none() && tickets.required {
+                let mut error = ApiError::new(
+                    ErrorCode::RelayUnavailable,
+                    "A relay ticket is temporarily unavailable. Retry relay discovery.",
+                );
+                error.body.retry_after = Some(crate::relay_secret::RETRY_SECONDS);
+                return Err(error);
+            }
+            ticket
+        }
         _ => None,
     };
     Response::ok(&RelayConfig {

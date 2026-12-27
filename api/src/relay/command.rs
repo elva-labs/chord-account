@@ -1,4 +1,6 @@
 //! Commands use a separate credential from admission checks.
+use crate::relay_secret::{self, Cache};
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
 use chord_account_wire::Id;
@@ -15,13 +17,18 @@ pub(super) enum Commands {
     Memory(Connections),
 }
 
-#[derive(Debug)]
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("relay command client")
+    }
+}
+
 pub(super) struct Client {
     http: reqwest::Client,
     url: String,
     ssm: aws_sdk_ssm::Client,
     parameter: String,
-    cache: Mutex<(Instant, Option<HeaderValue>)>,
+    cache: Mutex<Cache<HeaderValue>>,
 }
 
 #[derive(Deserialize)]
@@ -43,24 +50,12 @@ impl Client {
             url: format!("https://{host}:8443/command"),
             ssm,
             parameter,
-            cache: Mutex::new((Instant::now(), None)),
+            cache: Mutex::new(Cache::commands()),
         })
     }
 
-    async fn read(&self) -> Option<HeaderValue> {
-        let response = self
-            .ssm
-            .get_parameter()
-            .name(&self.parameter)
-            .with_decryption(true)
-            .send()
-            .await
-            .ok()?;
-        let p = response.parameter()?;
-        if p.r#type()? != &aws_sdk_ssm::types::ParameterType::SecureString {
-            return None;
-        }
-        let Parameter { current } = serde_json::from_str(p.value()?).ok()?;
+    fn parse(value: &str) -> Option<HeaderValue> {
+        let Parameter { current } = serde_json::from_str(value).ok()?;
         if current.len() < 32 || !current.bytes().all(|byte| byte.is_ascii_graphic()) {
             return None;
         }
@@ -70,13 +65,11 @@ impl Client {
     }
 
     async fn secret(&self) -> Option<HeaderValue> {
-        let mut cache = self.cache.lock().await;
-        if Instant::now() >= cache.0 {
-            let value = self.read().await;
-            let seconds = if value.is_some() { 60 } else { 5 };
-            *cache = (Instant::now() + Duration::from_secs(seconds), value);
-        }
-        cache.1.clone()
+        self.cache
+            .lock()
+            .await
+            .get(relay_secret::read(&self.ssm, &self.parameter, Self::parse))
+            .await
     }
 }
 
@@ -248,7 +241,8 @@ mod tests {
         .unwrap();
         assert_eq!(iot.published().len(), 1);
         assert!(log.text().contains("relay command failed"));
-        assert!(!format!("{relay:?}{}", log.text()).contains(SECRET));
+        let diagnostics = format!("{relay:?}{}", log.text());
+        assert!(!diagnostics.contains(SECRET) && !diagnostics.contains(&url));
     }
 
     #[tokio::test]

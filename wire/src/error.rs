@@ -14,7 +14,7 @@ pub struct ErrorBody {
     /// With `upgrade_required`, the oldest Chord the API accepts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_version: Option<String>,
-    /// With `rate_limited`, the seconds to wait before trying again.
+    /// With `rate_limited` or `relay_unavailable`, the seconds to wait before trying again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<u64>,
     /// With `clock_skew`, the API's time.
@@ -64,6 +64,7 @@ pub enum ErrorCode {
     RateLimited,
     ClockSkew,
     Internal,
+    RelayUnavailable,
     #[serde(other)]
     Unknown,
 }
@@ -87,6 +88,7 @@ impl ErrorCode {
             Self::UpgradeRequired => 426,
             Self::RateLimited => 429,
             Self::Internal | Self::Unknown => 500,
+            Self::RelayUnavailable => 503,
         }
     }
 }
