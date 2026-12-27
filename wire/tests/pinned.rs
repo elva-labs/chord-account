@@ -306,6 +306,7 @@ fn error_codes_and_their_statuses() {
         (ErrorCode::RateLimited, "rate_limited", 429),
         (ErrorCode::ClockSkew, "clock_skew", 400),
         (ErrorCode::Internal, "internal", 500),
+        (ErrorCode::RelayUnavailable, "relay_unavailable", 503),
     ];
     for (code, name, status) in codes {
         pin(&code, &format!("\"{name}\""));
@@ -1695,6 +1696,7 @@ fn unknown_values_read_as_unknown() {
 fn relay_config() -> RelayConfig {
     RelayConfig {
         state: RelayState::On,
+        ticket: None,
         host: "relay.example.com".into(),
         port: 443,
         websocket_path: "/mqtt".into(),
@@ -1705,6 +1707,37 @@ fn relay_config() -> RelayConfig {
         max_frame_bytes: 122_880,
         min_chord_version: "1.0.0-beta.20".into(),
     }
+}
+
+#[test]
+fn old_relay_readers_ignore_the_ticket() {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Released {
+        state: RelayState,
+        host: String,
+        port: u16,
+        websocket_path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        authorizer: Option<String>,
+        topic_prefix: String,
+        max_publishes_per_second: u32,
+        max_bytes_per_second: u32,
+        max_frame_bytes: u32,
+        min_chord_version: String,
+    }
+    let json = r#"{"state":"on","host":"relay.example.com","port":443,"websocket_path":"/mqtt","topic_prefix":"chord/v1","max_publishes_per_second":80,"max_bytes_per_second":409600,"max_frame_bytes":122880,"min_chord_version":"1.0.0-beta.20","ticket":"opaque"}"#;
+    pin(
+        &RelayConfig {
+            ticket: Some("opaque".into()),
+            ..relay_config()
+        },
+        json,
+    );
+    let old: Released = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        serde_json::to_value(old).unwrap(),
+        serde_json::to_value(relay_config()).unwrap()
+    );
 }
 
 #[test]

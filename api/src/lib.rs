@@ -12,6 +12,7 @@ pub mod http;
 pub mod push;
 pub mod queue;
 pub mod relay;
+pub mod relay_ticket;
 pub mod signing;
 pub mod storage;
 pub use chord_version as version;
@@ -55,6 +56,7 @@ pub struct App {
     /// The issuer's signing keys, which the relay's authorizer checks
     /// tokens with.
     pub keys: Keys,
+    pub tickets: Option<std::sync::Arc<relay_ticket::Tickets>>,
     /// Where messages to phones are queued.
     pub queue: Queue,
     /// What sends them to FCM, in the sender's function alone.

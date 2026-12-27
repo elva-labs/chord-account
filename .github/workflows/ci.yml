@@ -167,6 +167,15 @@ jobs:
           done
           npx cdk synth --ci -c stage=dev -c domain=chord-dev.example.com -c githubClientId=Iv1.example \
             -c ownRelay=true -c deployRole=arn:aws:iam::123456789012:role/chord-account-deploy
+          npx cdk synth --ci -c stage=dev -c ownRelay=true -c relayTickets=true -c requireRelayTickets=true -c minRelayChordVersion=1.2.3
+          npx cdk synth --ci -c stage=prod -c relayTickets=true
+          for enabled in false true; do
+            if refused=$(npx cdk synth --ci -c "relayTickets=$enabled" -c requireRelayTickets=true 2>&1); then
+              echo "::error::Required tickets need issuance and a nonzero minimum."
+              exit 1
+            fi
+            grep -q "Requiring relay tickets needs" <<<"$refused"
+          done
           # Production refuses the dev-only settings.
           for only in "ownRelay:The ownRelay setting" "relayProbe:The relay probe" "pushProof:The push proof"; do
             if refused=$(npx cdk synth --ci -c domain=account.example.com -c hostedZone=example.com \

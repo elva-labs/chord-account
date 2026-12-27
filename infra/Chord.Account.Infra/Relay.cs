@@ -86,6 +86,7 @@ internal sealed class Relay : Construct
         Authorizer.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
             Attributes("ACCOUNT#*", AuthorizerAttributes));
 
+        AllowTickets(Authorizer, settings);
         if (settings.OwnRelay)
         {
             var parameter = $"/chord-account/{settings.Stage}/relay/check";
@@ -101,6 +102,7 @@ internal sealed class Relay : Construct
                 ReservedConcurrency: 10, environment));
             check.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
                 Attributes("ACCOUNT#*", AuthorizerAttributes));
+            AllowTickets(check, settings);
             AllowSwitchRead(check, storage, settings);
             check.Allow(new[] { "ssm:GetParameter" },
                 new[] { $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}" });
@@ -156,7 +158,7 @@ internal sealed class Relay : Construct
             Ttl = Duration.Minutes(5),
         });
 
-        var alarms = AlarmTopic(this, "Alarms", settings, "Chord account: the relay's alarms");
+        Alarms = AlarmTopic(this, "Alarms", settings, "Chord account: the relay's alarms");
 
         Metric Iot(string name, string protocol) => new(new MetricProps
         {
@@ -197,7 +199,7 @@ internal sealed class Relay : Construct
                 DatapointsToAlarm = 2,
                 TreatMissingData = TreatMissingData.NOT_BREACHING,
             });
-            alarm.AddAlarmAction(new SnsAction(alarms));
+            alarm.AddAlarmAction(new SnsAction(Alarms));
         }
 
         // What the workflow that blocks or clears an account runs as.
@@ -259,6 +261,22 @@ internal sealed class Relay : Construct
 
     /// <summary>The attributes the block workflow writes: the keys and the block.</summary>
     public static readonly string[] BlockAttributes = { "pk", "sk", "relay_blocked" };
+
+    public static void AllowTickets(ServiceFunction function, Settings settings)
+    {
+        if (!settings.RelayTickets)
+        {
+            return;
+        }
+
+        var parameter = $"/chord-account/{settings.Stage}/relay/ticket";
+        function.Function.AddEnvironment("CHORD_RELAY_TICKET_PARAMETER", parameter);
+        function.Function.AddEnvironment("CHORD_RELAY_REQUIRE_TICKETS", settings.RequireRelayTickets ? "true" : "false");
+        function.Allow(new[] { "ssm:GetParameter" },
+            new[] { $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}" });
+    }
+
+    public Topic Alarms { get; }
 
     public ServiceFunction Authorizer { get; }
 

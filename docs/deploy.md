@@ -75,6 +75,9 @@ Repository variables, set under Settings, Secrets and variables, Actions, on the
 | `ACCOUNT_HOSTED_ZONE` | no | The hosted zone's name, when it is a parent of the domain. It defaults to the domain. |
 | `GH_APP_CLIENT_ID` | yes | The GitHub App's client id. The CDK app refuses a domain without it. |
 | `RESERVE_CONCURRENCY` | no | `true` makes the four functions reserve concurrency, which needs an account limit of at least 181 in `eu-north-1`. Unset, empty or `false`, they reserve none. |
+| `MIN_RELAY_CHORD_VERSION` | no | The minimum Chord version for both relays in this environment. Defaults to `0.0.0`. |
+| `RELAY_TICKETS` | no | Set to `true` after provisioning the stage’s [relay ticket key](design.md#relay-tickets). |
+| `REQUIRE_RELAY_TICKETS` | no | Set to `true` to refuse access tokens on both relays. Requires `RELAY_TICKETS`. |
 | `RELAY_ACCOUNTS` | no | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset or empty, none, and the relay is deployed but refuses every connection. |
 | `NOTIFICATION_ACCOUNTS` | no | The accounts notifications are on for, written as `RELAY_ACCOUNTS` is. Production uses the `prod` environment secret of the same name first and falls back to the variable when the secret is unset or empty. Keep lists of account ids in the secret so GitHub masks them in the public log. With both unset or empty, notifications are off. See [Notifications](#notifications) for the sender and privacy checks. |
 | `MESSAGE_ACCOUNTS` | no | The accounts the [mailbox for messages](design.md#messages) is on for, written as `RELAY_ACCOUNTS` is. As with `NOTIFICATION_ACCOUNTS`, the environment secret of the same name comes first, and a list of account ids belongs there. With both unset or empty, the mailbox is off for every account. |
@@ -96,6 +99,18 @@ The CDK app receives the domain, the hosted zone and the client id as context va
 With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent executions, the sync API 50, the sweep 1 and the relay's authorizer 10. The device code prune and the inbox worker reserve none. A reservation is a ceiling for the function and is taken out of the account's pool for the others, so a flood on one function cannot starve the rest, and the cost of a flood is bounded. Without it these functions share the account's concurrency limit, and a flood on one can use it up and throttle the others. Turning the variable on or off changes the functions at the next deploy. To turn it on, the account's limit has to be at least 181, because AWS keeps 100 unreserved; a deploy with a lower limit fails when Lambda rejects the reservation.
 
 The check for Chord’s own relay always reserves another 10 when enabled. The account then needs a concurrency limit of at least 110 with `RESERVE_CONCURRENCY` off or 191 with it on.
+
+### Relay tickets
+
+The stage’s SecureString `/chord-account/<stage>/relay/ticket` holds a JSON object with `current` and optionally `previous`. Each value is 32 independent random bytes encoded in standard base64. Only the key separates stages. Never copy a key between stages or reuse it for another purpose. See [relay tickets](design.md#relay-tickets) for routine rotation.
+
+1. Enable `RESERVE_CONCURRENCY` before production use. This limits the IoT authorizer to ten concurrent executions so repeated reads during a Parameter Store outage are less likely to exhaust the shared quota.
+2. Keep the switch on IoT Core. Enable `RELAY_TICKETS` alone and confirm that registered devices receive tickets without logging the response. In optional mode the relay alarm topic reports any response that omits a ticket because issuance failed. Devices then use their access tokens.
+3. In a separate deployment set `MIN_RELAY_CHORD_VERSION` to the first ticket-capable release and enable `REQUIRE_RELAY_TICKETS`. Deploying issuance and enforcement together can make the authorizer require tickets before the API issues them. **Requiring tickets cuts off every older Chord on both relays.** Older versions receive `upgrade_required` and the IoT host.
+
+Production may switch to Chord’s own relay only after the minimum has been raised and tickets are required. Older apps ignore the ticket and send their access token to the advertised host before the broker can refuse them. A nonzero minimum alone cannot identify a ticket-capable release. Both checks must understand any new ticket fields before the API sends them.
+
+For a leaked signing key replace `current` immediately and omit `previous`. Also replace the key this way when moving to IoT Core because Chord’s relay was compromised. Captured tickets work at either broker once the switch permits it. Checks stop accepting old tickets as their caches refresh, normally within a minute and within 15 minutes during an outage.
 
 ### Chord’s own relay
 
@@ -177,7 +192,7 @@ The `dev` environment has no deployment branch rule. It holds these variables, w
 | `AWS_ACCOUNT_ID` | The dev account's id. |
 | `AWS_DEPLOY_ROLE_ARN` | The dev account's deploy role, which the workflow assumes and passes to the CDK app as `deployRole`. |
 | `ACCOUNT_DOMAIN` | The stage's domain, such as `chord-dev.example.com`. It is also the hosted zone's name. |
-| `RELAY_ACCOUNTS`, `NOTIFICATION_ACCOUNTS`, `MESSAGE_ACCOUNTS`, `ALARM_EMAIL` | As for production, and optional. `MESSAGE_ACCOUNTS` can be a secret of the environment instead. The relay is always on for the probe's own account on this stage. |
+| `MIN_RELAY_CHORD_VERSION`, `RELAY_TICKETS`, `REQUIRE_RELAY_TICKETS`, `RELAY_ACCOUNTS`, `NOTIFICATION_ACCOUNTS`, `MESSAGE_ACCOUNTS`, `ALARM_EMAIL` | As for production, and optional. `MESSAGE_ACCOUNTS` can be a secret of the environment instead. The relay is always on for the probe's own account on this stage. |
 | `GOOGLE_WORKLOAD_IDENTITY_PROVIDER` | The workload identity provider the Deploy dev workflow signs in to Google through, as `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`. |
 | `GOOGLE_SERVICE_ACCOUNT` | The email of the service account that job acts as. |
 | `PUSH_PROOF` | Optional. `true` adds the [push proof](push-proof.md), a function that shows its role can send to phones through Firebase Cloud Messaging. The CDK app receives it as the context value `pushProof`, and refuses it for production. With it, the stage also has the role the Push proof workflow assumes. |
@@ -205,7 +220,8 @@ The relay is IoT Core at `relay.<domain>`, which the main stack sets up as the d
 | Context value | Value |
 | --- | --- |
 | `relayAccounts` | From `RELAY_ACCOUNTS`. `*`, or account ids separated by commas; synthesis fails on anything else. Not given, the relay is off for every account. |
-| `minRelayChordVersion` | The oldest Chord the relay accepts. `cdk.json` sets it to `0.0.0`. |
+| `relayTickets`, `requireRelayTickets` | From `RELAY_TICKETS` and `REQUIRE_RELAY_TICKETS`. Both default to false. |
+| `minRelayChordVersion` | From `MIN_RELAY_CHORD_VERSION`. Required tickets need a nonzero minimum. |
 | `relayBudget` | The monthly budget on the AWS account's IoT cost, in whole US dollars. `cdk.json` sets it to `20`. |
 | `alarmEmail` | From `ALARM_EMAIL`. |
 | `githubSubject` | The OIDC subject prefix of this repository, as [the deploy role](#the-deploy-role) describes it, which the block and probe roles trust with `:environment:<environment>` added. `cdk.json` sets it. |
@@ -219,11 +235,11 @@ The Relay block workflow, started by hand with the stage, an account id and `blo
 
 ### The relay probe
 
-The Relay probe workflow, which Deploy dev runs once the stacks are deployed and which can also be started by hand, checks the dev stage's relay from outside. As the probe's role it makes two accounts of its own, signs tokens for their devices with the stage's signing key, connects to `relay.<domain>`, and checks that the authorizer accepts a registered device of an account the relay is on for and refuses a missing, broken, expired or foreign token, another device's token, a missing or unreadable Chord version, an unregistered, removed or signed-out device, an account that does not exist, one the relay is off for, a blocked one and one whose `relay_blocked` is malformed, that a device is held to its own topics, and that the block script ends a connection. The workflow gives the probe the environment's `RELAY_ACCOUNTS`. When it is `*` the relay is on for every account and none is off, so the probe skips the check of an account the relay is off for, prints a line saying so, and runs every other check; with accounts listed, or none, it runs that check too. It removes what it wrote when it ends. The role exists on the dev stage alone.
+The Relay probe workflow, which Deploy dev runs once the stacks are deployed and which can also be started by hand, checks the dev stage's relay from outside. As the probe's role it makes two accounts of its own, signs tokens for their devices with the stage's signing key, connects to `relay.<domain>`, and checks that the authorizer accepts a registered device of an account the relay is on for and refuses a missing, broken, expired or foreign token, another device's token, a missing or unreadable Chord version, an unregistered, removed or signed-out device, an account that does not exist, one the relay is off for, a blocked one and one whose `relay_blocked` is malformed, that a device is held to its own topics, and that the block script ends a connection. With tickets enabled the probe admits devices before marking one removed, deleting another registration and advancing the sign-out time. It checks that the original tickets are refused. It obtains the MQTT passwords from `GET /v1/relay`, checks that the responses forbid caching and checks a valid access token against the stage’s ticket requirement. The workflow gives the probe the environment's `RELAY_ACCOUNTS`. When it is `*` the relay is on for every account and none is off, so the probe skips the check of an account the relay is off for, prints a line saying so, and runs every other check; with accounts listed, or none, it runs that check too. It removes what it wrote when it ends. The role exists on the dev stage alone.
 
 ### The authorizer
 
-It is given `CHORD_ACCOUNT_TABLE`, the relay's settings as the sync API is given them, `CHORD_ISSUER`, the issuer's URL, whose key set it reads, and `CHORD_RELAY_IOT_ARN`, the `arn:aws:iot:<region>:<account>` prefix its policies are written for. Its role allows `dynamodb:GetItem` on the account table, for keys under `ACCOUNT#` and the attributes the design names, and its own log group. It has 256 MB, five seconds and, when `RESERVE_CONCURRENCY` is on, a reserved concurrency of 10. It logs the reason for each refusal at info.
+It is given `CHORD_ACCOUNT_TABLE`, the relay's settings as the sync API is given them, `CHORD_ISSUER`, the issuer's URL, whose key set it reads, and `CHORD_RELAY_IOT_ARN`, the `arn:aws:iot:<region>:<account>` prefix its policies are written for. Its role allows `dynamodb:GetItem` on the account table, for keys under `ACCOUNT#` and the attributes the design names, and its own log group. With tickets enabled it can also read the stage’s ticket parameter. With the relay switch enabled it can read the switch item. It has 256 MB, five seconds and, when `RESERVE_CONCURRENCY` is on, a reserved concurrency of 10. It logs the reason for each refusal at info.
 
 ## Messages
 
@@ -326,6 +342,8 @@ Both are made from the API's program and are given the same variables.
 | `CHORD_RELAY_HOST` | `relay.<domain>`, which `GET /v1/relay` names. Unset, the relay is off for every account. |
 | `CHORD_RELAY_ACCOUNTS` | The accounts the relay is on for: `*` for every account, or account ids separated by commas. Unset, none. A value that is neither also means none, and the function logs an error when it starts. |
 | `CHORD_RELAY_MIN_VERSION` | The oldest Chord version the relay accepts: `0.0.0` when unset. |
+| `CHORD_RELAY_TICKET_PARAMETER` | The name of the stage’s [ticket parameter](#relay-tickets), absent when issuance is off. |
+| `CHORD_RELAY_REQUIRE_TICKETS` | Whether both relay checks require tickets. Defaults to false. |
 | `CHORD_RELAY_AUTHORIZER` | The authorizer a device names when it connects. Unset when the host's default authorizer applies. |
 | `CHORD_RELAY_DATA_ENDPOINT` | The AWS account's IoT data endpoint, a host name with no scheme, which the API sends `DeleteConnection` and its hints to, signed for the function's own region, so the endpoint is the one of the region the function runs in. Unset or not a host name, no connection is ended and no hint is sent. |
 

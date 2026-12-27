@@ -671,7 +671,16 @@ internal static partial class Checks
                 from resource in Many(statement["Resource"])
                 select $"{Render(action)} {Render(resource)}");
             // The expected grants name every wildcard there is: the two object prefixes.
-            Require(found.Distinct().Order().SequenceEqual(grants.Order()),
+            var ticketReader = settings.RelayTickets && name is "Api" or "RelayAuthorizer" or "RelayCheck";
+            var ticketParameter = $"/chord-account/{settings.Stage}/relay/ticket";
+            var expectedGrants = ticketReader
+                ? grants.Append($"ssm:GetParameter arn:AWS::Partition:ssm:AWS::Region:AWS::AccountId:parameter{ticketParameter}")
+                : grants;
+            Require(Variables(name)["CHORD_RELAY_TICKET_PARAMETER"]?.ToString() == (ticketReader ? ticketParameter : null)
+                    && Variables(name)["CHORD_RELAY_REQUIRE_TICKETS"]?.ToString()
+                        == (ticketReader ? (settings.RequireRelayTickets ? "true" : "false") : null),
+                $"{name} has the stage ticket settings only when it reads the ticket key");
+            Require(found.Distinct().Order().SequenceEqual(expectedGrants.Order()),
                 $"{name} has exactly its grants, and has: {string.Join(", ", found)}");
 
             string Condition(string action, string resource) => statements
@@ -784,6 +793,8 @@ internal static partial class Checks
             "only stages with their own relay send commands");
         var shared = api.DeepClone().AsObject();
         shared.Remove("CHORD_RELAY_OWN_HOST");
+        shared.Remove("CHORD_RELAY_TICKET_PARAMETER");
+        shared.Remove("CHORD_RELAY_REQUIRE_TICKETS");
         shared.Remove("CHORD_RELAY_COMMAND_HOST");
         shared.Remove("CHORD_RELAY_COMMAND_PARAMETER");
         foreach (var apple in settings.Apple)
@@ -793,7 +804,7 @@ internal static partial class Checks
             shared.Remove(apple.SecretVariable);
         }
 
-        Require(JsonNode.DeepEquals(shared, Variables("Sweeper")), "the sweep shares the API settings except APNs, the relay switch and relay commands");
+        Require(JsonNode.DeepEquals(shared, Variables("Sweeper")), "the sweep shares the API settings except APNs, the relay switch relay tickets and relay commands");
         Require(
             api["CHORD_NOTIFICATIONS_ACCOUNTS"]?.ToString() == (settings.NotificationAccounts.Length > 0 ? settings.NotificationAccounts : null)
                 && api["CHORD_NOTIFICATIONS_ENVIRONMENT"]?.ToString() == settings.Firebase?.Environment
@@ -829,6 +840,7 @@ internal static partial class Checks
                 "CHORD_ACCOUNT_TABLE", "CHORD_ISSUER", "CHORD_RELAY_HOST", "CHORD_RELAY_IOT_ARN",
                 "CHORD_RELAY_MIN_VERSION", "RUST_LOG",
             }.Concat(settings.OwnRelay ? new[] { "CHORD_RELAY_OWN_HOST" } : Array.Empty<string>())
+                .Concat(settings.RelayTickets ? new[] { "CHORD_RELAY_TICKET_PARAMETER", "CHORD_RELAY_REQUIRE_TICKETS" } : Array.Empty<string>())
                 .Concat(relayAccounts is null ? Array.Empty<string>() : new[] { "CHORD_RELAY_ACCOUNTS" }).Order())
                 && Text(authorizer["CHORD_ISSUER"]) == $"https://{settings.Domain}/",
             "the authorizer is given what it checks with and nothing else");
@@ -1069,6 +1081,14 @@ internal static partial class Checks
             Text(main.Named("RelayCertificate")["Properties"]!["DomainName"]) == settings.RelayDomain,
             $"the relay's certificate is for {settings.RelayDomain}");
 
+        var optionalTickets = settings.RelayTickets && !settings.RequireRelayTickets;
+        if (optionalTickets)
+        {
+            var fallback = main.Named("RelayTicketFallback")["Properties"]!;
+            Require(Render(fallback["LogGroupName"]) == "ApiLogs"
+                    && Text(fallback["FilterPattern"]).Contains("chord_relay_ticket_fallback"),
+                "the API log reports optional relay ticket failures");
+        }
         var alarms = main.OfType("AWS::CloudWatch::Alarm").Select(alarm => alarm.Resource["Properties"]!)
             .Select(alarm => $"{Text(alarm["Threshold"])} {Text(alarm["ComparisonOperator"])} "
                 + string.Join(' ', Many(alarm["AlarmActions"]).Select(Render)))
@@ -1083,7 +1103,8 @@ internal static partial class Checks
                 "0 GreaterThanThreshold NotificationAlarms",
                 "0 GreaterThanThreshold NotificationAlarms",
                 "1 LessThanThreshold NotificationAlarms",
-            }.Concat(!settings.HasSender ? Array.Empty<string>() : new[]
+            }.Concat(optionalTickets ? new[] { "0 GreaterThanThreshold RelayAlarms" } : Array.Empty<string>())
+            .Concat(!settings.HasSender ? Array.Empty<string>() : new[]
             {
                 "0 GreaterThanThreshold NotificationAlarms",
                 "0 GreaterThanThreshold NotificationAlarms",

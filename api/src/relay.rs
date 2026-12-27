@@ -79,7 +79,7 @@ impl Relay {
         ssm: aws_sdk_ssm::Client,
     ) -> Self {
         match command::Client::new(host, parameter, ssm) {
-            Ok(client) => self.own = Some(Arc::new(Commands::Http(client))),
+            Ok(client) => self.own = Some(Arc::new(Commands::Http(Box::new(client)))),
             Err(_) => tracing::warn!("relay command client unavailable"),
         }
         self

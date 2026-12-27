@@ -92,6 +92,28 @@ internal sealed class MainStack : Stack
         {
             relay.AllowSwitchReads(api, storage, settings);
         }
+        Relay.AllowTickets(api, settings);
+        if (settings.RelayTickets && !settings.RequireRelayTickets)
+        {
+            var filter = new MetricFilter(this, "RelayTicketFallback", new MetricFilterProps
+            {
+                LogGroup = api.Logs,
+                FilterPattern = FilterPattern.AllTerms("chord_relay_ticket_fallback"),
+                MetricNamespace = settings.Staged("chord-account"),
+                MetricName = "RelayTicketFallback",
+                MetricValue = "1",
+            });
+            var alarm = new Alarm(this, "RelayTicketFallbackAlarm", new AlarmProps
+            {
+                AlarmDescription = "The API could not issue a relay ticket. Devices may send access tokens to the relay.",
+                Metric = filter.Metric(new MetricOptions { Statistic = "Sum", Period = Duration.Minutes(1) }),
+                Threshold = 0,
+                ComparisonOperator = ComparisonOperator.GREATER_THAN_THRESHOLD,
+                EvaluationPeriods = 1,
+                TreatMissingData = TreatMissingData.NOT_BREACHING,
+            });
+            alarm.AddAlarmAction(new SnsAction(relay.Alarms));
+        }
         Relay.AllowEndingConnections(api);
         Relay.AllowHints(api);
         notifications.AllowQueueing(api);

@@ -50,6 +50,9 @@ jobs:
         env:
           ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
           RELAY_ACCOUNTS: ${{ vars.RELAY_ACCOUNTS }}
+          MIN_RELAY_CHORD_VERSION: ${{ vars.MIN_RELAY_CHORD_VERSION || '0.0.0' }}
+          RELAY_TICKETS: ${{ vars.RELAY_TICKETS || 'false' }}
+          REQUIRE_RELAY_TICKETS: ${{ vars.REQUIRE_RELAY_TICKETS || 'false' }}
           BLOCK_AWS_ACCESS_KEY_ID: ${{ steps.block.outputs.aws-access-key-id }}
           BLOCK_AWS_SECRET_ACCESS_KEY: ${{ steps.block.outputs.aws-secret-access-key }}
           BLOCK_AWS_SESSION_TOKEN: ${{ steps.block.outputs.aws-session-token }}

@@ -129,11 +129,11 @@ impl Keys {
         }))
     }
 
-    async fn get(&self, kid: &str) -> Result<DecodingKey, Failure> {
+    async fn get(&self, kid: &str) -> Result<HashMap<String, DecodingKey>, Failure> {
         const UNKNOWN: &str = "the token's key is unknown";
         let mut cache = self.0.cache.lock().await;
-        if let Some(key) = cache.keys.get(kid) {
-            return Ok(key.clone());
+        if cache.keys.contains_key(kid) {
+            return Ok(cache.keys.clone());
         }
         if let (Some(url), Some(http)) = (&self.0.url, &self.0.http)
             && cache.fetched.is_none_or(|at| at.elapsed() >= REFETCH_AFTER)
@@ -153,7 +153,11 @@ impl Keys {
         if !cache.readable {
             return Err(Unavailable(UNKNOWN));
         }
-        cache.keys.get(kid).cloned().ok_or(Refused(UNKNOWN))
+        cache
+            .keys
+            .contains_key(kid)
+            .then(|| cache.keys.clone())
+            .ok_or(Refused(UNKNOWN))
     }
 }
 
@@ -273,23 +277,12 @@ async fn switch(app: &App) -> Result<(Broker, u64), Failure> {
     }
 }
 
-/// Check a decoded access token against the CONNECT client id and version.
-pub async fn admit<'a>(
-    app: &'a App,
-    relay: impl Into<Assignment>,
+async fn access(
+    app: &App,
+    issuer: &str,
     token: &str,
-    client_id: Option<&str>,
-    chord_version: Option<&str>,
-) -> Result<Allowed<'a>, Failure> {
-    let settings = &app.config.relay;
-    let issuer = settings
-        .issuer
-        .as_deref()
-        .ok_or(Refused("the authorizer is not configured"))?;
-    if token.is_empty() {
-        return Err(Refused("no token"));
-    }
-
+    now: u64,
+) -> Result<(Id, Id, u64, u64), Failure> {
     // 1. The signature, against the issuer's key set.
     let header =
         jsonwebtoken::decode_header(token).map_err(|_| Refused("the token does not read"))?;
@@ -297,7 +290,7 @@ pub async fn admit<'a>(
         return Err(Refused("the token is not RS256"));
     }
     let kid = header.kid.ok_or(Refused("the token names no key"))?;
-    let key = app.keys.get(&kid).await?;
+    let keys = app.keys.get(&kid).await?;
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_issuer(&[issuer]);
     validation.set_audience(&[AUDIENCE]);
@@ -306,12 +299,16 @@ pub async fn admit<'a>(
     // The expiry is checked below against the function's clock.
     validation.validate_exp = false;
     validation.validate_nbf = false;
-    let claims = jsonwebtoken::decode::<Claims>(token, &key, &validation)
-        .map_err(|_| Refused("the token does not verify"))?
-        .claims;
+    // Only the issuer supplies RSA keys. Match the signed id after verification.
+    let claims = keys
+        .iter()
+        .find_map(|(id, key)| {
+            let data = jsonwebtoken::decode::<Claims>(token, key, &validation).ok()?;
+            (id == &kid).then_some(data.claims)
+        })
+        .ok_or(Refused("the token does not verify"))?;
 
     // 2. The claims.
-    let now = app.clock.now();
     if now >= claims.exp {
         return Err(Refused("the token has expired"));
     }
@@ -335,6 +332,39 @@ pub async fn admit<'a>(
     }
     .ok_or(Refused("the token has no auth_time"))?;
 
+    Ok((account, device, auth_time, claims.exp))
+}
+
+/// Check the CONNECT password against the CONNECT client id and version.
+pub async fn admit<'a>(
+    app: &'a App,
+    relay: impl Into<Assignment>,
+    token: &str,
+    client_id: Option<&str>,
+    chord_version: Option<&str>,
+) -> Result<Allowed<'a>, Failure> {
+    let settings = &app.config.relay;
+    let issuer = settings
+        .issuer
+        .as_deref()
+        .ok_or(Refused("the authorizer is not configured"))?;
+    if token.is_empty() {
+        return Err(Refused("no token"));
+    }
+
+    let now = app.clock.now();
+    let (account, device, auth_time, exp) = match &app.tickets {
+        None => access(app, issuer, token, now).await?,
+        Some(tickets) => match tickets.verify(token, now).await {
+            Ok(Some(t)) => (t.sub, t.did, t.auth_time, t.exp),
+            Ok(None) if tickets.required => {
+                return Err(Refused("ticket_required"));
+            }
+            Err(error) => return Err(error),
+            Ok(None) => access(app, issuer, token, now).await?,
+        },
+    };
+
     // 3. The client id.
     if client_id != Some(device.to_string().as_str()) {
         return Err(Refused("the client id is not the token's did"));
@@ -353,7 +383,7 @@ pub async fn admit<'a>(
         account,
         device,
         auth_time,
-        exp: claims.exp,
+        exp,
         settings,
     })
 }
