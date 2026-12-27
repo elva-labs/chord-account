@@ -514,14 +514,14 @@ internal sealed class MainStack : Stack
                 "dynamodb:UpdateItem",
             },
             new[] { storage.AccountTable.TableArn },
-            new Dictionary<string, object>
+            settings.OwnRelay ? new Dictionary<string, object>
             {
                 ["ForAllValues:StringNotEquals"] = new Dictionary<string, object>
                 {
                     ["dynamodb:LeadingKeys"] = new[] { "RELAY" },
                 },
                 ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
-            });
+            } : null);
         // The index holds an account's transcripts in the order the limit removes them.
         api.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
         // Reads an account's events and their count, and the stop switch.

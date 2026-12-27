@@ -687,8 +687,8 @@ internal static partial class Checks
                 var outsideRelay = Quoted("{'ForAllValues:StringNotEquals':{'dynamodb:LeadingKeys':['RELAY']},"
                     + "'Null':{'dynamodb:LeadingKeys':'false'}}");
                 Require(statements.Where(statement => Many(statement["Resource"]).Any(r => Render(r) == "StorageAccountTableV2"))
-                        .All(statement => statement["Condition"]?.ToJsonString() == outsideRelay),
-                    "the API's general account table grant excludes the relay switch");
+                        .All(statement => statement["Condition"]?.ToJsonString() == (settings.OwnRelay ? outsideRelay : null)),
+                    "the API's general account table grant excludes RELAY only when the switch is enabled");
                 Require(Condition("dynamodb:PutItem", "StorageNotificationsTable") == AccountPartitions
                         && Condition("dynamodb:UpdateItem", "StorageNotificationsTable") == AccountPartitions,
                     "the API writes only the accounts' partitions of the notifications table, and not the stop switch");
