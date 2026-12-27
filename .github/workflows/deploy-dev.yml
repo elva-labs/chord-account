@@ -24,8 +24,9 @@ jobs:
     runs-on: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@v1
         with:
+          toolchain: stable
           targets: aarch64-unknown-linux-musl
       - run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
       - uses: Swatinem/rust-cache@v2
@@ -184,7 +185,7 @@ jobs:
           service_account: ${{ vars.GOOGLE_SERVICE_ACCOUNT }}
       - uses: opentofu/setup-opentofu@v2
         with:
-          tofu_version: 1.13.12
+          tofu_version: 1.13.13
       - run: tofu init -input=false -lockfile=readonly -backend-config=backend-dev.hcl
       - run: tofu plan -input=false -var-file=tfvars-dev.tfvars -out=dev.tfplan
         env:
