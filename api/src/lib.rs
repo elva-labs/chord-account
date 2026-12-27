@@ -22,6 +22,7 @@ mod inbox;
 mod messages;
 mod notifications;
 mod rate;
+mod relay_secret;
 mod removals;
 mod routes;
 mod sender;

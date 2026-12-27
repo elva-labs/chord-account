@@ -1,5 +1,6 @@
 //! The private protocol between the relay and its function URL.
-use std::time::{Duration, Instant};
+use crate::relay_secret::{self, Cache};
+use std::time::Duration;
 
 use chord_account_wire::Id;
 use futures_util::{StreamExt, stream};
@@ -12,11 +13,12 @@ use crate::App;
 use crate::admission::{self, Assignment, Failure};
 
 const BODY_LIMIT: usize = 16 * 1024;
+// A CONNECT byte can become six JSON bytes, plus the surrounding fields.
+const ESCAPED_LIMIT: usize = 6 * BODY_LIMIT + 1024;
 const PARALLEL: usize = 10;
 const BATCH_LIMIT: usize = 100;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Parameter {
     current: String,
     previous: Option<String>,
@@ -50,7 +52,7 @@ impl Secrets {
 pub struct Check {
     client: aws_sdk_ssm::Client,
     name: String,
-    cache: tokio::sync::Mutex<(Instant, Option<Secrets>)>,
+    cache: tokio::sync::Mutex<Cache<Secrets>>,
 }
 
 impl Check {
@@ -58,43 +60,21 @@ impl Check {
         Self {
             client,
             name,
-            cache: tokio::sync::Mutex::new((Instant::now(), None)),
+            cache: tokio::sync::Mutex::new(Cache::new()),
         }
     }
 
     async fn read(&self) -> Option<Secrets> {
-        let output = self
-            .client
-            .get_parameter()
-            .name(&self.name)
-            .with_decryption(true)
-            .send()
-            .await
-            .ok()?;
-        let p = output.parameter()?;
-        if p.r#type()? != &aws_sdk_ssm::types::ParameterType::SecureString {
-            return None;
-        }
-        Secrets::parse(p.value()?)
+        relay_secret::read(&self.client, &self.name, Secrets::parse).await
     }
 
     pub async fn handle(&self, app: &App, event: Value) -> Value {
         if header(&event).is_none() {
             return error(403);
         }
-        let mut cache = self.cache.lock().await;
-        if Instant::now() >= cache.0 {
-            let secrets = tokio::time::timeout(Duration::from_secs(1), self.read())
-                .await
-                .ok()
-                .flatten();
-            let seconds = if secrets.is_some() { 60 } else { 5 };
-            *cache = (Instant::now() + Duration::from_secs(seconds), secrets);
-        }
-        let Some(secrets) = cache.1.clone() else {
+        let Some(secrets) = self.cache.lock().await.get(self.read()).await else {
             return error(503);
         };
-        drop(cache);
         secrets.handle(app, event).await
     }
 }
@@ -106,8 +86,10 @@ fn header(event: &Value) -> Option<&str> {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(tag = "op", rename_all = "lowercase")]
 enum Request {
+    #[serde(skip)]
+    OversizedAdmission,
     Admit {
         device: Id,
         version: String,
@@ -119,7 +101,6 @@ enum Request {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Entry {
     account: Id,
     device: Id,
@@ -136,6 +117,11 @@ impl Secrets {
         }
         let body = event["body"].as_str().ok_or(400u16)?;
         if body.len() > BODY_LIMIT {
+            if body.len() <= ESCAPED_LIMIT
+                && matches!(serde_json::from_str(body), Ok(Request::Admit { .. }))
+            {
+                return Ok(Request::OversizedAdmission);
+            }
             return Err(413);
         }
         let request = serde_json::from_str(body).map_err(|_| 400u16)?;
@@ -165,13 +151,17 @@ async fn respond(app: &App, request: Result<Request, u16>) -> Value {
         Ok(body) => {
             json!({"statusCode":200,"headers":{"content-type":"application/json","cache-control":"no-store"},"body":body.to_string()})
         }
-        Err(_) => error(503),
+        Err(failure) => {
+            tracing::warn!(reason = failure.reason(), "relay check unavailable");
+            error(503)
+        }
     }
 }
 
 async fn answer(app: &App, request: Request) -> Result<Value, Failure> {
     let (assignment, revision) = Assignment::own(app).await?;
     match request {
+        Request::OversizedAdmission => Ok(json!({"revision":revision,"grant":null})),
         Request::Admit {
             device,
             version,
@@ -211,25 +201,35 @@ async fn recheck(app: &App, assignment: Assignment, entries: Vec<Entry>) -> Vec<
     if assignment.moved() {
         return vec![Some(false); entries.len()];
     }
-    let mut decisions = vec![None; entries.len()];
     let now = app.clock.now();
+    batch(entries, |entry| async move {
+        match admission::check_account(
+            app,
+            assignment,
+            entry.account,
+            entry.device,
+            entry.auth_time,
+            now,
+        )
+        .await
+        {
+            Ok(()) => Some(true),
+            Err(Failure::Refused(_)) => Some(false),
+            Err(Failure::Unavailable(_)) => None,
+        }
+    })
+    .await
+}
+
+async fn batch<T, F: Future<Output = Option<bool>>>(
+    entries: Vec<T>,
+    check: impl Fn(T) -> F,
+) -> Vec<Option<bool>> {
+    let mut decisions = vec![None; entries.len()];
     let mut pending = stream::iter(entries.into_iter().enumerate())
-        .map(|(index, entry)| async move {
-            let decision = match admission::check_account(
-                app,
-                assignment,
-                entry.account,
-                entry.device,
-                entry.auth_time,
-                now,
-            )
-            .await
-            {
-                Ok(()) => Some(true),
-                Err(Failure::Refused(_)) => Some(false),
-                Err(Failure::Unavailable(_)) => None,
-            };
-            (index, decision)
+        .map(|(index, entry)| {
+            let result = check(entry);
+            async move { (index, result.await) }
         })
         .buffer_unordered(PARALLEL);
     // Keep completed results when a read stalls. The client waits four seconds.
@@ -245,6 +245,21 @@ async fn recheck(app: &App, assignment: Assignment, entries: Vec<Entry>) -> Vec<
 mod tests {
     use super::*;
     use aws_sdk_ssm::config::{Credentials, Region};
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_decisions_are_unknown_at_two_seconds() {
+        let start = tokio::time::Instant::now();
+        let results = batch((0..100).collect(), |n| async move {
+            if n > 0 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            Some(true)
+        })
+        .await;
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        assert_eq!(results[0], Some(true));
+        assert_eq!(results[1..], [None; 99]);
+    }
 
     #[test]
     fn authentication_precedes_body_parsing() {
@@ -270,12 +285,18 @@ mod tests {
             json!({"op":"other"}),
             json!({"op":"admit","device":"invalid","version":"1","password":"p"}),
             json!({"op":"recheck","entries":[{}]}),
-            json!({"op":"recheck","entries":[],"revision":7}),
         ] {
             event["body"] = json!(body.to_string());
             assert!(matches!(secrets.request(&event), Err(400)));
         }
         event["body"] = json!(r#"{"op":"recheck","entries":[]}"#);
+        assert!(secrets.request(&event).is_ok());
+        event["isBase64Encoded"] = json!(true);
+        assert!(matches!(secrets.request(&event), Err(400)));
+        event["isBase64Encoded"] = json!(false);
+        event["body"] = json!(
+            r#"{"op":"recheck","entries":[{"account":"AQEBAQEBAQEBAQEBAQEBAQ","device":"AQEBAQEBAQEBAQEBAQEBAQ","auth_time":1,"future":1}],"future":true}"#
+        );
         assert!(secrets.request(&event).is_ok());
         event["requestContext"]["http"]["method"] = json!("GET");
         assert!(matches!(secrets.request(&event), Err(400)));

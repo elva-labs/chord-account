@@ -94,7 +94,7 @@ internal sealed class Relay : Construct
                 ["CHORD_ACCOUNT_TABLE"] = storage.AccountTable.TableName,
                 ["CHORD_ISSUER"] = issuerUrl,
                 ["CHORD_RELAY_CHECK_PARAMETER"] = parameter,
-                ["RUST_LOG"] = "off",
+                ["RUST_LOG"] = "off,chord_account_api=warn",
             };
             var check = new ServiceFunction(this, "Check", new ServiceFunctionProps(
                 "Chord account relay check", codePath, MemorySize: 256, Timeout: Duration.Seconds(4),
@@ -104,8 +104,7 @@ internal sealed class Relay : Construct
             AllowSwitchRead(check, storage, settings);
             check.Allow(new[] { "ssm:GetParameter" },
                 new[] { $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}" });
-            var url = check.Function.AddFunctionUrl(new FunctionUrlOptions { AuthType = FunctionUrlAuthType.NONE });
-            _ = new CfnOutput(this, "CheckUrl", new CfnOutputProps { Value = url.Url });
+            _ = check.Function.AddFunctionUrl(new FunctionUrlOptions { AuthType = FunctionUrlAuthType.NONE });
         }
 
         var authorizer = new CfnAuthorizer(this, "IotAuthorizer", new CfnAuthorizerProps

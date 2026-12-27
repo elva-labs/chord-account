@@ -118,7 +118,6 @@ internal sealed class MainStack : Stack
                 Actions = new[] { "ssm:GetParameter" },
                 Resources = new[] { resource },
             }));
-            _ = new CfnOutput(this, "RelayCommandHost", new CfnOutputProps { Value = host });
             _ = new CfnOutput(this, "RelayCommandParameter", new CfnOutputProps { Value = parameter });
         }
         var inbox = InboxWorker(settings, storage, notifications);
@@ -533,14 +532,7 @@ internal sealed class MainStack : Stack
                 "dynamodb:UpdateItem",
             },
             new[] { storage.AccountTable.TableArn },
-            settings.OwnRelay ? new Dictionary<string, object>
-            {
-                ["ForAllValues:StringNotEquals"] = new Dictionary<string, object>
-                {
-                    ["dynamodb:LeadingKeys"] = new[] { "RELAY" },
-                },
-                ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
-            } : null);
+            OutsideRelay(settings));
         // The index holds an account's transcripts in the order the limit removes them.
         api.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
         // Reads an account's events and their count, and the stop switch.
@@ -569,6 +561,16 @@ internal sealed class MainStack : Stack
         return api;
     }
 
+    private static Dictionary<string, object>? OutsideRelay(Settings settings) =>
+            settings.OwnRelay ? new Dictionary<string, object>
+            {
+                ["ForAllValues:StringNotEquals"] = new Dictionary<string, object>
+                {
+                    ["dynamodb:LeadingKeys"] = new[] { "RELAY" },
+                },
+                ["Null"] = new Dictionary<string, object> { ["dynamodb:LeadingKeys"] = "false" },
+            } : null;
+
     private ServiceFunction Sweeper(Settings settings, Storage storage, Dictionary<string, string> environment)
     {
         // The schedule is the only caller. With reserved concurrency on, one run goes at a time.
@@ -587,7 +589,7 @@ internal sealed class MainStack : Stack
                 "dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query",
                 "dynamodb:UpdateItem",
             },
-            new[] { storage.AccountTable.TableArn });
+            new[] { storage.AccountTable.TableArn }, OutsideRelay(settings));
         sweeper.Allow(new[] { "dynamodb:Query" }, new[] { $"{storage.AccountTable.TableArn}/index/sweep" });
         // Deletes the events and the messages of a deleted account.
         sweeper.Allow(
