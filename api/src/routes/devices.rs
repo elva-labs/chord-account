@@ -443,6 +443,8 @@ pub async fn remove(ctx: &Context<'_>, device: Id) -> Result<Response> {
             store::revoked_item(&account, &device, ctx.now()),
         )?);
         if registered.is_some() {
+            // IoT takes a bare client id, so a signed statement alone cannot
+            // end a connection. Only end a device this write deletes.
             write.ends.push(device);
             write.items.push(feed::delete_existing(ctx.app, key)?);
             write.meta = MetaUpdate::default()

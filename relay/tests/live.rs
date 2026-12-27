@@ -1,23 +1,18 @@
 use chord_account_wire::*;
-use relay::{check::*, packet, server::Server};
+use relay::{check::*, packet};
 use rumqttc::{
     AsyncClient, Event, LastWill, MqttOptions, Packet, PublishOptions, QoS, TlsConfiguration,
     Transport,
 };
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     time::timeout,
 };
-use tokio_rustls::{
-    TlsConnector,
-    client::TlsStream,
-    rustls::{self, ClientConfig, RootCertStore, pki_types::PrivatePkcs8KeyDer},
-};
+use tokio_rustls::{TlsConnector, client::TlsStream};
 const A: Id = Fixed([1; 16]);
 const D: Id = Fixed([2; 16]);
-const SECRET: &str = "01234567890123456789012345678901";
 
 struct Fake;
 impl Check for Fake {
@@ -42,79 +37,12 @@ impl Check for Fake {
         })
     }
 }
-struct Lab {
-    port: u16,
-    command_port: u16,
-    roots: RootCertStore,
-}
+mod support;
+use support::*;
 impl Lab {
     async fn new() -> Self {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let mut roots = RootCertStore::empty();
-        roots.add(cert.cert.der().clone()).unwrap();
-        let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into();
-        let server = Server::new(
-            Fake,
-            "localhost".into(),
-            vec![SECRET.into()],
-            vec![cert.cert.der().clone()],
-            key,
-        )
-        .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let commands = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let command_port = commands.local_addr().unwrap().port();
-        tokio::spawn(server.serve(listener, commands));
-        Self {
-            port,
-            roots,
-            command_port,
-        }
+        Self::start(Fake).await
     }
-    fn config(&self, raw: bool) -> Arc<ClientConfig> {
-        let mut c = ClientConfig::builder_with_provider(
-            rustls::crypto::aws_lc_rs::default_provider().into(),
-        )
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(self.roots.clone())
-        .with_no_client_auth();
-        if raw {
-            c.alpn_protocols.push(b"mqtt".to_vec())
-        }
-        Arc::new(c)
-    }
-    async fn tls(&self, raw: bool) -> TlsStream<TcpStream> {
-        let tcp = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
-        TlsConnector::from(self.config(raw))
-            .connect("localhost".try_into().unwrap(), tcp)
-            .await
-            .unwrap()
-    }
-    async fn command(&self, secret: &str, body: &str) -> String {
-        let tcp = TcpStream::connect(("127.0.0.1", self.command_port))
-            .await
-            .unwrap();
-        let mut io = TlsConnector::from(self.config(false))
-            .connect("localhost".try_into().unwrap(), tcp)
-            .await
-            .unwrap();
-        io.write_all(format!("POST /command HTTP/1.1\r\nHost: localhost\r\nX-Relay-Secret: {secret}\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
-        let mut response = String::new();
-        io.read_to_string(&mut response).await.unwrap();
-        response
-    }
-}
-
-fn frame(kind: FrameKind) -> Vec<u8> {
-    FrameHeader {
-        kind,
-        session: NO_SESSION,
-        counter: 42,
-    }
-    .to_bytes()
-    .to_vec()
 }
 fn topic(d: Id) -> String {
     Topic::All {
@@ -193,32 +121,8 @@ async fn mqtt_client_on_both_carriers() {
     }
 }
 
-fn field(b: &[u8]) -> Vec<u8> {
-    let mut out = (b.len() as u16).to_be_bytes().to_vec();
-    out.extend(b);
-    out
-}
 fn connect(d: Id, token: &str) -> Vec<u8> {
-    let body = [
-        b"\x00\x04MQTT\x05\xce\0\x3c\x0a\x11\0\0\0\0\x27\0\x03\xc0\0".to_vec(),
-        field(d.to_string().as_bytes()),
-        vec![0],
-        field(topic(d).as_bytes()),
-        field(&frame(FrameKind::Gone)),
-        field(b"?v=1.0.0"),
-        field(token.as_bytes()),
-    ]
-    .concat();
-    assert!((128..256).contains(&body.len()));
-    [vec![16, body.len() as u8 | 128, 1], body].concat()
-}
-async fn expect(io: &mut TlsStream<TcpStream>, bytes: &[u8]) {
-    let mut b = vec![0; bytes.len()];
-    timeout(Duration::from_secs(5), io.read_exact(&mut b))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(b, bytes)
+    request(A, d, token)
 }
 async fn open(lab: &Lab, d: Id) -> TlsStream<TcpStream> {
     let mut io = lab.tls(true).await;
@@ -226,6 +130,17 @@ async fn open(lab: &Lab, d: Id) -> TlsStream<TcpStream> {
     expect(&mut io, &packet::connack(0)).await;
     io
 }
+#[tokio::test]
+async fn command_contract() {
+    let lab = Lab::new().await;
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../api/tests/vectors/relay/command.json")).unwrap();
+    for case in cases {
+        let response = lab.command(SECRET, &case["request"].to_string()).await;
+        assert!(response.starts_with(&format!("HTTP/1.1 {} ", case["status"])));
+    }
+}
+
 #[tokio::test]
 async fn refusal_and_command_secret() {
     let lab = Lab::new().await;
@@ -473,6 +388,7 @@ async fn backlog_is_paced_and_a_stalled_socket_does_not_block_a_peer() {
                 sender.write_all(&packet).await.unwrap()
             }
             sender.write_all(&[192, 0]).await.unwrap();
+            sender.flush().await.unwrap();
             expect(&mut sender, &[208, 0]).await;
         };
         let read = async {

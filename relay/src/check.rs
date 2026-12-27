@@ -123,24 +123,47 @@ impl Check for Https {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chord_account_wire::NO_SESSION;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
     #[test]
     fn check_contract() {
-        let a = Request::Admit(Admit {
-            device: NO_SESSION,
-            version: "1",
-            password: "test",
-        });
-        assert_eq!(
-            serde_json::to_value(a).unwrap(),
-            json!({"op":"admit","device":NO_SESSION,"version":"1","password":"test"})
-        );
-        let r = Request::Recheck(Recheck { entries: &[] });
-        assert_eq!(
-            serde_json::to_value(r).unwrap(),
-            json!({"op":"recheck","entries":[]})
-        );
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../../api/tests/vectors/relay/check.json")).unwrap();
+        for case in cases {
+            let request = &case["request"];
+            let answer = case["answer"].clone();
+            let encoded = match request["op"].as_str().unwrap() {
+                "admit" => {
+                    let response: Admission = serde_json::from_value(answer).unwrap();
+                    assert_eq!(
+                        response.grant.is_some(),
+                        case["answer"]["grant"].is_object()
+                    );
+                    json!(Request::Admit(Admit {
+                        device: serde_json::from_value(request["device"].clone()).unwrap(),
+                        version: request["version"].as_str().unwrap(),
+                        password: request["password"].as_str().unwrap(),
+                    }))
+                }
+                "recheck" => {
+                    let entries: Vec<_> = request["entries"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|entry| Entry {
+                            account: serde_json::from_value(entry["account"].clone()).unwrap(),
+                            device: serde_json::from_value(entry["device"].clone()).unwrap(),
+                            auth_time: entry["auth_time"].as_u64().unwrap(),
+                        })
+                        .collect();
+                    let response: Decisions = serde_json::from_value(answer).unwrap();
+                    assert_eq!(response.decisions.len(), entries.len());
+                    json!(Request::Recheck(Recheck { entries: &entries }))
+                }
+                _ => panic!("unknown check"),
+            };
+            assert_eq!(&encoded, request);
+        }
         assert!(serde_json::from_value::<Admission>(json!({"revision":1})).is_err());
         assert!(
             serde_json::from_value::<Admission>(json!({"revision":1,"grant":null}))

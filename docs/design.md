@@ -894,9 +894,13 @@ The relay posts JSON to the HTTPS function URL without following redirects. The 
 
 ### Commands to Chord’s own relay
 
-On a stage with Chord’s own relay enabled, the API and sweep send each disconnection and each eligible hint to both relays in parallel, whichever destination the switch selects. All calls for a committed write share one second, including the read of the command secret. Failure at either relay leaves the write committed. Devices catch up by reading the feed or mailbox, and admission checks enforce removals.
+On a stage with Chord’s own relay enabled, the API sends disconnections and eligible hints to both relays in parallel, whichever destination the switch selects. Hints share one second. Disconnections have three seconds, including IoT’s retries. Chord’s relay gets two attempts of up to 1.4 seconds each with 100 ms between them. The limits include reading the command secret. The API waits at most three seconds for all relay calls from one write.
 
-The API, sweep and block workflow can read the stage’s Parameter Store SecureString `/chord-account/<stage>/relay/command`. It holds a JSON object with a `current` secret of at least 32 printable ASCII characters without spaces. The functions refresh it under the same time limits as the [check secret](#the-check-for-chords-own-relay). During rotation the relay accepts both values until cached copies expire. This secret is independent of the check secret. Send it only in `X-Relay-Secret` on an HTTPS POST to `https://link-1.<domain>:8443/command`, with certificate verification enabled and redirects disabled.
+After three consecutive hint timeouts an API instance skips hints to Chord’s relay for ten seconds. It continues sending disconnections and IoT hints. Devices catch up by reading the feed or mailbox. A failed call leaves the write committed. The log records the relay, operation and failure category without device or account ids.
+
+The API and block workflow can read the stage’s Parameter Store SecureString `/chord-account/<stage>/relay/command`. It holds a JSON object with a `current` secret of at least 32 printable ASCII characters without spaces. The API refreshes it under the same time limits as the [check secret](#the-check-for-chords-own-relay). A disconnection with no usable secret retries the read even during the two-second wait. To rotate the secret, first configure the relay to accept both values, then update `current` in Parameter Store. Keep the old value on the relay for at least a minute after that update. During a Parameter Store outage, allow up to 15 minutes for cached copies to expire.
+
+This secret is independent of the check secret. Send it only in `X-Relay-Secret` on an HTTPS POST to `https://link-1.<domain>:8443/command`, with certificate verification enabled and redirects disabled.
 
 Each JSON body names the account in `account`. An `op` of `end` takes up to 24 device ids in `devices`. An `op` of `hint` takes either the feed `position` for all devices or one `device` for a mail hint. The relay builds the frame and topic. HTTP 200 confirms success. No response body or secret goes into logs.
 
@@ -1070,6 +1074,8 @@ When a device is removed, by any of the ways [Signing out](#signing-out), [The n
 3. The authorizer refuses it at the connection's next refresh, within about ten minutes.
 4. Its tokens stop working at the API at once and its refresh token at the next refresh, as for any removal.
 
+On Chord’s own relay, a missed disconnection takes effect at the next recheck, within about a minute. When the check is unavailable the relay closes the connection five minutes after the last successful check or at credential expiry, whichever comes first.
+
 A machine that signs in again is a new device with new keys. Blocking an account, below, ends its connections in the same way.
 
 ### Checking a record against another machine
@@ -1106,7 +1112,7 @@ where `version` is the highest version of the record the machine has read from t
 
 The broker enforces its own limits per connection: 100 publishes a second, 512 KB a second, a message of 128 KB, one connect a second per client id, and 100 unacknowledged QoS 1 messages each way. Nothing bounds an account as a whole, and the relay is free: there is no per-account cap. What stands against an account that costs too much:
 
-- **`relay_blocked`** in an account's `META`, which the authorizer reads at every connect and refresh. A value other than an absent attribute, 0 or 1 is logged as malformed and counts as a block, for the authorizer and for `GET /v1/relay` alike, so a bad write fails closed on the relay and leaves the account's other requests alone. A workflow started by hand sets or clears the attribute. To block an account it writes the block first, then reads the registered devices and calls IoT’s `DeleteConnection` for each. On a stage with Chord’s own relay it also sends the [end command](#commands-to-chords-own-relay) in parallel. Clearing the block allows fresh admission. While it is set, `GET /v1/relay` answers `blocked`.
+- **`relay_blocked`** in an account's `META`, which the authorizer reads at every connect and refresh. A value other than an absent attribute, 0 or 1 is logged as malformed and counts as a block, for the authorizer and for `GET /v1/relay` alike, so a bad write fails closed on the relay and leaves the account's other requests alone. A workflow started by hand sets or clears the attribute. To block an account it writes the block first, then reads the registered devices and calls IoT’s `DeleteConnection` for each. On a stage with Chord’s own relay it also sends the [end command](#commands-to-chords-own-relay) in parallel. The workflow tries each batch up to three times. Clearing the block allows fresh admission. While it is set, `GET /v1/relay` answers `blocked`.
 - **A budget** in AWS Budgets on the AWS account's IoT Core cost, a monthly amount set in configuration, which notifies the operators when the actual cost passes 80% of it and when the forecast passes all of it.
 - **CloudWatch alarms** on IoT's `PublishIn.Success`, `PublishOut.Success` and `Connect.Success`, each at half of its AWS account quota, which in eu-north-1 is 2,000 publishes in, 2,000 out and 100 connects a second. A quota is raised when an alarm fires twice in a week, or before a launch is announced, since a raise takes days.
 
