@@ -1,0 +1,53 @@
+name: Check alarm mail
+
+on:
+  workflow_call:
+    inputs:
+      stage:
+        required: true
+        type: string
+    secrets:
+      AWS_ACCOUNT_ID:
+        required: true
+      ALARM_EMAIL:
+        required: true
+  workflow_dispatch:
+  schedule:
+    - cron: '23 7 * * 1'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: ${{ fromJSON(inputs.stage && format('["{0}"]', inputs.stage) || '["prod","dev"]') }}
+    continue-on-error: ${{ inputs.stage != '' }}
+    runs-on: ubuntu-26.04
+    environment: ${{ matrix.stage }}
+    env:
+      ROLE: ${{ matrix.stage == 'prod' && 'chord-account-alarm-mail' || 'chord-account-alarm-mail-dev' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Mask the role before sign-in
+        env:
+          NUMBER: ${{ secrets.AWS_ACCOUNT_ID }}
+        run: echo "::add-mask::arn:aws:iam::${NUMBER}:role/$ROLE"
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/${{ env.ROLE }}
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+      - name: Renew missing subscriptions
+        env:
+          ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
+          STAGE: ${{ matrix.stage }}
+          STRICT: ${{ github.event_name == 'schedule' }}
+        run: python3 ops/alarm_mail.py
