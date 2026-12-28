@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -163,6 +164,33 @@ class Safety(unittest.TestCase):
             a.create()
 
     @patch.dict(os.environ, VERSION="1", LOAD_MODE="tickets")
+    @patch("worker.time.sleep")
+    @patch("worker.http.client.HTTPSConnection")
+    def test_discovery_retries_once_without_relaxing_checks(self, connection, sleep):
+        a = worker.Accounts.__new__(worker.Accounts)
+        a.domain, a.host, a.peers = "stage", "broker", [worker.pair(0)]
+        a.token = Mock(return_value="access")
+        reply = Mock(status=200)
+        reply.getheader.return_value = "no-store"
+        reply.read.return_value = json.dumps(dict(state="on", host=a.host, ticket="ticket"))
+        get = connection.return_value.getresponse
+        get.side_effect = [Mock(status=503), reply]
+        self.assertEqual(a.credential(0)["password"], "ticket")
+        self.assertEqual(get.call_count, 2)
+        a.token.assert_called_once()
+        sleep.assert_called_once()
+        get.reset_mock()
+        get.side_effect = [TimeoutError(), TimeoutError(), reply]
+        with self.assertRaisesRegex(limits.Stop, "discovery"):
+            a.credential(0)
+        self.assertEqual(get.call_count, 2)
+        get.reset_mock()
+        get.side_effect = [Mock(status=302), reply]
+        with self.assertRaises(RuntimeError):
+            a.credential(0)
+        self.assertEqual(get.call_count, 1)
+
+    @patch.dict(os.environ, VERSION="1", LOAD_MODE="tickets")
     def test_access_token_fallback_is_refused(self):
         a = worker.Accounts.__new__(worker.Accounts)
         a.peers = [worker.pair(0)]
@@ -198,6 +226,27 @@ class Safety(unittest.TestCase):
                         worker.drive(*args)
                 self.assertEqual(report["result"], result)
 
+    @patch("worker.time.sleep")
+    @patch("worker.time.monotonic", side_effect=[0, 0, 599, 600])
+    @patch("worker.active")
+    @patch("worker.finish", side_effect=limits.Stop("coverage"))
+    def test_final_metric_wait_is_bounded_and_checks_the_run(self, finish, active, clock, sleep):
+        args = (Mock(), None, None, PLAN, {}, 0, [])
+        with self.assertRaisesRegex(limits.Stop, "coverage"):
+            worker.collect(*args)
+        self.assertEqual(active.call_count, 3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [20, 1])
+        clock.side_effect = None
+        clock.return_value = 0
+        finish.side_effect = limits.Stop("cpu")
+        with self.assertRaisesRegex(limits.Stop, "cpu"):
+            worker.collect(*args)
+        self.assertEqual(sleep.call_count, 2)
+        finish.side_effect = limits.Stop("coverage")
+        active.side_effect = [None, limits.Stop("cancelled")]
+        with self.assertRaisesRegex(limits.Stop, "cancelled"):
+            worker.collect(*args)
+
     @patch.dict(os.environ, CHECK="test", CHECK_LOGS="logs", INSTANCE="host")
     @patch("worker.watch")
     def test_full_day_counts_complete_minutes_and_orders_cpu_samples(self, pressure):
@@ -212,7 +261,15 @@ class Safety(unittest.TestCase):
             dict(timestamp=datetime.fromtimestamp(t, timezone.utc), average=1 if t < 86100 else 5)
             for t in reversed(range(0, 86400, 300))])
         report = dict(steady_seconds=86400, steady_in_bytes=1000, steady_out_bytes=2000)
-        worker.finish(cw, host, PLAN, report, 0, [dict(memory=1, queue=1)] * 4320)
+        complete = host.get_instance_metric_data.return_value
+        # The newest five-minute CPU point appears only on the next read.
+        host.get_instance_metric_data.side_effect = [
+            dict(metricData=complete["metricData"][1:]), complete, complete, complete]
+        with patch("worker.active"), patch("worker.time.sleep") as sleep:
+            worker.collect(Mock(), cw, host, PLAN, report, 0, [dict(memory=1, queue=1)] * 4320)
+        sleep.assert_called_once_with(20)
+        calls = host.get_instance_metric_data.call_args_list
+        self.assertEqual(calls[:2], calls[2:])
         self.assertEqual(report["tail_cpu_percent"], 3)
         self.assertEqual(report["check_calls"], 2880)
         self.assertEqual(report["log_bytes"], 2880)
@@ -231,7 +288,11 @@ class Workflow(unittest.TestCase):
     def setUp(self):
         self.db, self.builds, stack = Mock(), Mock(), Mock()
         self.mode = dict(OutputKey="RelayLoadMode", OutputValue="tickets")
-        stack.describe_stacks.return_value = dict(Stacks=[dict(Outputs=[dict(OutputKey="AccountTable", OutputValue="t"), self.mode])])
+        self.outputs = [dict(OutputKey="AccountTable", OutputValue="t"), self.mode,
+                        dict(OutputKey="RelayLoadCommit", OutputValue="a"*40)]
+        stack.describe_stacks.return_value = dict(Stacks=[dict(Outputs=self.outputs)])
+        self.summary = self.enterContext(tempfile.NamedTemporaryFile())
+        self.enterContext(patch.dict(os.environ, GITHUB_STEP_SUMMARY=self.summary.name))
         boto = Mock()
         boto.client.side_effect = {"dynamodb": self.db, "codebuild": self.builds, "cloudformation": stack}.get
         self.enterContext(patch.dict(sys.modules, boto3=boto))
@@ -242,6 +303,17 @@ class Workflow(unittest.TestCase):
             watch.main()
         self.db.get_item.return_value = dict(Item={})
         with self.assertRaisesRegex(limits.Stop, "switch"):
+            watch.main()
+        self.db.put_item.assert_not_called()
+        self.builds.start_build.assert_not_called()
+
+    def test_missing_or_stale_stack_commit_prevents_start(self):
+        self.db.get_item.return_value = {}
+        self.outputs[-1]["OutputValue"] = "b"*40
+        with self.assertRaisesRegex(limits.Stop, "source"):
+            watch.main()
+        self.outputs.pop()
+        with self.assertRaisesRegex(limits.Stop, "source"):
             watch.main()
         self.db.put_item.assert_not_called()
         self.builds.start_build.assert_not_called()
@@ -278,7 +350,7 @@ class Workflow(unittest.TestCase):
         self.builds.batch_get_builds.return_value = dict(builds=[dict(buildStatus=status)])
         if not daily:
             self.row["report"] = dict(S=json.dumps(dict(result="pass", installed="a"*40)))
-        with patch("builtins.print"), patch.dict(os.environ, MINUTES="1440" if daily else "15"):
+        with patch("sys.stdout"), patch.dict(os.environ, MINUTES="1440" if daily else "15"):
             watch.main()
         self.builds.start_build.assert_called_once_with(projectName=limits.PROJECT)
         self.assertEqual(self.db.update_item.call_count, 1)
@@ -295,11 +367,16 @@ class Workflow(unittest.TestCase):
         item = self.launch(True)
         self.assertGreater(int(item["endsAt"]["N"]), time.time()+86400)
         summary.assert_not_called()
-        self.row["report"] = dict(S=json.dumps(dict(result="pass", installed="a"*40)))
+        self.assertIn(b"No result yet", self.summary.read())
         self.db.get_item.side_effect = None
         self.db.get_item.return_value = dict(Item=self.row)
-        self.builds.batch_get_builds.return_value = dict(builds=[dict(buildStatus="SUCCEEDED")])
         sys.argv[1] = "report"
+        self.outputs[-1]["OutputValue"] = "b"*40
+        watch.main()
+        self.assertIn(b"No result yet", self.summary.read())
+        self.db.delete_item.assert_not_called()
+        self.row["report"] = dict(S=json.dumps(dict(result="pass", installed="a"*40)))
+        self.builds.batch_get_builds.return_value = dict(builds=[dict(buildStatus="SUCCEEDED")])
         summary.side_effect = OSError()
         with self.assertRaises(OSError):
             watch.main()
@@ -333,15 +410,13 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.db.delete_item.call_args.kwargs["ExpressionAttributeValues"][":o"], self.row["owner"])
 
     def test_no_tickets_diagnostic_and_fixed_build_failure(self):
-        import tempfile
         self.mode["OutputValue"] = "access"
         with patch.dict(os.environ, ALLOW_WITHOUT_TICKETS="true"):
             item = self.launch(True)
-        with tempfile.NamedTemporaryFile() as output, patch.dict(os.environ, GITHUB_STEP_SUMMARY=output.name):
-            watch.summary(item, "passed", dict(result="pass", installed="b"*40))
-            text = output.read().decode()
-            self.assertIn("does not count", text)
-            self.assertIn("b"*40, text)
+        watch.summary(item, "passed", dict(result="pass", installed="b"*40))
+        text = self.summary.read().decode()
+        self.assertIn("does not count", text)
+        self.assertIn("b"*40, text)
         with patch("builtins.print") as log:
             watch.phases(dict(phases=[dict(phaseType="INSTALL", phaseStatus="FAILED", message="private"),
                                       dict(phaseType="private", phaseStatus="FAILED")]))

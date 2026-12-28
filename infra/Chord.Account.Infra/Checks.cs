@@ -103,7 +103,11 @@ internal static partial class Checks
         var edge = Read(settings.EdgeStackName);
         var main = Read(settings.MainStackName);
 
+        var outputs = Json(stacks[settings.MainStackName].TemplateFile)["Outputs"]!;
         var loadEnabled = settings.OwnRelay && settings.Stage == "dev";
+        var commit = System.Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "unverified";
+        Require(outputs["RelayLoadCommit"]?["Value"]?.ToString() == (loadEnabled ? commit : null),
+            "only the dev load stack reports the deployment commit");
         Require(main.OfType("AWS::CodeBuild::Project").Count() == (loadEnabled ? 1 : 0)
             && main.OfType("AWS::IAM::Role").Count(role => Short(role.Id) is "LoadRunner" or "LoadWorker") == (loadEnabled ? 2 : 0),
             "only the dev relay has a load project and its two roles");
@@ -116,7 +120,7 @@ internal static partial class Checks
                 "one fixed dev worker holds the connections without build logs");
             var mode = settings.RelayAccounts != "*" ? "listed" : settings.RelayTickets ? "tickets" : "access";
             var loadVariables = load["Environment"]!["EnvironmentVariables"]!.AsArray();
-            Require(Text(Json(stacks[settings.MainStackName].TemplateFile)["Outputs"]!["RelayLoadMode"]!["Value"]) == mode
+            Require(Text(outputs["RelayLoadMode"]!["Value"]) == mode
                 && Text(loadVariables.Single(v => Text(v!["Name"]) == "LOAD_MODE")!["Value"]) == mode,
                 "the runner and worker check the deployed enrolment and ticket mode");
         }
@@ -124,8 +128,7 @@ internal static partial class Checks
         if (settings.OwnRelay)
         {
             var url = main.OfType("AWS::Lambda::Url").Single().Id;
-            var outputs = Json(stacks[settings.MainStackName].TemplateFile)["Outputs"]!.ToJsonString();
-            Require(!outputs.Contains(url, StringComparison.Ordinal), "no stack output exposes the check URL");
+            Require(!outputs.ToJsonString().Contains(url, StringComparison.Ordinal), "no stack output exposes the check URL");
         }
         Edge(edge, settings);
         Require(!main.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");

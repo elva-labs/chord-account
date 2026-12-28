@@ -39,6 +39,10 @@ internal sealed class RelayLoad : Construct
         });
         var mode = settings.RelayAccounts != "*" ? "listed" : settings.RelayTickets ? "tickets" : "access";
         _ = new CfnOutput(scope, "RelayLoadMode", new CfnOutputProps { Value = mode });
+        _ = new CfnOutput(scope, "RelayLoadCommit", new CfnOutputProps
+        {
+            Value = System.Environment.GetEnvironmentVariable("GITHUB_SHA") ?? "unverified",
+        });
         var table = storage.AccountTable;
         var project = new CfnProject(this, "Project", new CfnProjectProps
         {

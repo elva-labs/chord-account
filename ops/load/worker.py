@@ -83,7 +83,15 @@ class Accounts(RelayAuth):
     def credential(self, i):
         issued = int(time.time())
         token = self.token(*self.peers[i], client_id="relay-load")
-        password = self.discover(token, ENV["VERSION"], False)
+        # Leave room for both attempts in the supplier's 20-second allowance.
+        for attempt in range(2):
+            try:
+                password = self.discover(token, ENV["VERSION"], False, timeout=8)
+                break
+            except (OSError, http.client.HTTPException, json.JSONDecodeError):
+                if attempt:
+                    raise Stop("discovery") from None
+                time.sleep(1)
         if (password != token) != (ENV["LOAD_MODE"] == "tickets"):
             raise Stop("tickets")
         return dict(index=i, password=password, issued=issued)
@@ -286,6 +294,27 @@ def finish(cw, lightsail, plan, report, begin, rows):
     steady(rows, cpu, plan["seconds"], report)
 
 
+def collect(accounts, cw, lightsail, plan, report, begin, rows):
+    def check_run():
+        active(accounts.db, accounts.table, accounts.owner)
+
+    while time.time() < begin + plan["seconds"] + 360:
+        check_run()
+        time.sleep(20)
+    # Providers can publish the last interval late. Keep the measurement bounds fixed.
+    deadline = time.monotonic() + 600
+    while True:
+        check_run()
+        try:
+            finish(cw, lightsail, plan, report, begin, rows)
+            return
+        except Stop as error:
+            remaining = deadline - time.monotonic()
+            if str(error) != "coverage" or remaining <= 0:
+                raise
+            time.sleep(min(20, remaining))
+
+
 def run():
     import boto3
     from botocore.config import Config
@@ -323,11 +352,7 @@ def run():
         finally:
             signal.alarm(0)
             accounts.clean()
-        while time.time() < begin + plan["seconds"] + 360:
-            active(db, table, owner)
-            time.sleep(20)
-        active(db, table, owner)
-        finish(cw, service("lightsail"), plan, report, begin, rows)
+        collect(accounts, cw, service("lightsail"), plan, report, begin, rows)
         report["result"] = "pass"
     except Exception as error:
         report["result"] = str(error) if isinstance(error, Stop) else "operation"

@@ -51,33 +51,32 @@ impl Timings {
         self.streams.entry(stream).or_default().record(delay);
     }
 
-    fn worst(&self) -> (u64, u64, u64) {
-        let (delay, window) = self
-            .windows
+    fn worst_window(&self) -> (u64, u64) {
+        self.windows
             .iter()
             .map(|(i, s)| (s.percentile(95), i + 1))
             .max()
-            .unwrap_or_default();
-        let stream = self
-            .streams
+            .unwrap_or_default()
+    }
+
+    fn worst_stream(&self) -> u64 {
+        self.streams
             .values()
             .map(|s| s.percentile(95))
             .max()
-            .unwrap_or_default();
-        (delay, window, stream)
+            .unwrap_or_default()
     }
 
     fn exceeds(&self, limit: u64) -> bool {
-        let (window, _, stream) = self.worst();
-        window.max(stream).max(self.all.percentile(95)) > limit
+        self.all.percentile(95) > limit || self.worst_window().0 > limit
     }
 
     fn report(&self) -> Value {
         let mut report = self.all.report();
-        let (delay, window, stream) = self.worst();
+        let (delay, window) = self.worst_window();
         report["worst_window"] = json!(window);
         report["worst_window_p95_ms"] = json!(delay);
-        report["worst_stream_p95_ms"] = json!(stream);
+        report["worst_stream_p95_ms"] = json!(self.worst_stream());
         report
     }
 }
@@ -115,7 +114,7 @@ impl Totals {
         }) {
             return Err("rate");
         }
-        if self.echo.exceeds(echo_limit) {
+        if self.echo.exceeds(echo_limit) || self.echo.worst_stream() > echo_limit {
             return Err("echo");
         }
         if self.connect.exceeds(setup_limit) {
@@ -185,6 +184,28 @@ fn bursts_and_outliers_cannot_hide_in_a_day() {
     t.connect
         .record(Duration::from_secs(300), 0, Duration::from_secs(2));
     assert_eq!(t.check(100, 1, 2000, 1000), Err("setup"));
+}
+
+#[test]
+fn isolated_slow_setups_are_visible_without_failing_the_pair() {
+    // At 2,000 connections a short run gives each pair only four to six setups.
+    for (every, slow_ms, limit) in [(4300, 1100, 1000), (100, 180, 160)] {
+        let mut t = Totals::default();
+        for i in 0..4300 {
+            let delay = if i % every == 0 { slow_ms } else { 100 };
+            let pair = i % 2000 / 2;
+            t.connect.record(
+                Duration::from_secs(i as u64 / 3),
+                pair,
+                Duration::from_millis(delay),
+            );
+        }
+        let report = t.connect.report();
+        assert_eq!(report["p95_ms"], 100);
+        assert_eq!(report["worst_window_p95_ms"], 100);
+        assert_eq!(report["worst_stream_p95_ms"], slow_ms);
+        assert_eq!(t.check(0, 0, 100, limit), Ok(()));
+    }
 }
 
 #[test]

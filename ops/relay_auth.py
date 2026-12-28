@@ -48,14 +48,16 @@ class RelayAuth:
         )["Signature"]
         return f"{signing_input}.{b64url(signature)}"
 
-    def discover(self, access, version, required):
+    def discover(self, access, version, required, *, timeout=WAIT):
         # A redirect must never forward the access token.
-        connection = http.client.HTTPSConnection(self.domain, timeout=WAIT)
+        connection = http.client.HTTPSConnection(self.domain, timeout=timeout)
         try:
             connection.request("GET", "/v1/relay", headers={
                 "Authorization": f"Bearer {access}", "Chord-Version": version,
             })
             response = connection.getresponse()
+            if response.status >= 500:
+                raise http.client.HTTPException("relay discovery unavailable")
             if response.status != 200 or "no-store" not in response.getheader("Cache-Control", ""):
                 raise RuntimeError(f"relay discovery failed or was cacheable (HTTP {response.status})")
             answer = json.load(response)

@@ -67,6 +67,11 @@ def summary(row, status, report):
         print("```", file=out)
 
 
+def pending(message):
+    with open(ENV["GITHUB_STEP_SUMMARY"], "a") as out:
+        print(f"**No result yet.** {message}", file=out)
+
+
 def guard(table, owner):
     return dict(TableName=table, Key=CONTROL, ConditionExpression="#o=:o",
                 ExpressionAttributeNames={"#o": "owner"}, ExpressionAttributeValues={":o": owner})
@@ -131,6 +136,8 @@ def main():
     if action == "run":
         if row:
             raise Stop("pending")
+        if settings.get("RelayLoadCommit") != ENV["GITHUB_SHA"]:
+            raise Stop("source")
         detach = start(db, builds, table, owner, settings.get("RelayLoadMode"))
     elif action == "report" and row:
         owner = row["owner"]
@@ -147,10 +154,10 @@ def main():
         if build["buildStatus"] != "IN_PROGRESS":
             break
         if action == "report":
-            print("Still running. Use report again after cleanup.")
+            pending("Still running. Use report again after cleanup.")
             return
         if detach and "ready" in row:
-            print("Full load reached. Use report after the run.")
+            pending("Full load reached. Use report after the run.")
             return
         time.sleep(20)
     # A worker can finish between the control read and the build status call.
