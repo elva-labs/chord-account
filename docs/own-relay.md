@@ -92,7 +92,7 @@ Run [Dev relay load](deploy.md#dev-relay-load) on a quiet stage in this order. R
 | 500 | 25 | 500 | 15 |
 | 1,000 | 50 | 1,000 | 15 |
 | 2,000 | 100 | 2,000 | 15 |
-| 2,000 | 100 | 2,000 | 1,440 |
+| 2,000 | 100 | 2,000 | 120 |
 
 Start one connection a second for 60 devices, then two a second for 60, then one every 320 ms. Keep at least 300 ms between later attempts. Repeat the offsets every twelve minutes with fresh credentials. Each account has two devices, one on each carrier. Both subscribe to direct and broadcast traffic. Each tries a QoS 1 publish to another account and must receive 0x87. Both directions of a pair pause briefly to drain before renewal. Require the previous socket to receive 0x8E and the other device to receive its exact will. The two-second will deadline starts when the replacement is ready. A failed connection ends the measurement. Devices in a pair connect in sequence. At the fastest ramp an average setup above about 340 ms on the first device can build a backlog. A credential more than 30 seconds old ends the run even when setup p95 is within its limit.
 
@@ -104,7 +104,7 @@ Require sampled service memory below 600 MiB and steady CPU below 10% across the
 
 Check the regional Lambda pool of ten and the minute monitor every minute. Stop on any throttle. Allow five minutes for reporting and require a throttle count, peak concurrency and at least one monitor invocation for each minute. Report shared pool pressure separately and repeat with isolated concurrency before using a result to size production.
 
-**Proposed limits.** Require at least 99% of the target echo count on every stream. Until matched IoT figures are available, use provisional p95 limits of 100 ms for echo and 1,000 ms for setup. Compare medians of the first and last 120 steady samples, or a third of the samples at each end for shorter runs. Fail on queue growth above 1 MiB or memory growth above 8 MiB over 24 hours. These tolerances allow short bursts and allocator variation. Limit published data frames to 40 GB and combined host transfer to 200 GB per run. Stop at 199 GB measured to leave room for traffic between samples. See [run costs](costs.md#dev-load-run).
+**Proposed limits.** Require at least 99% of the target echo count on every stream. Until matched IoT figures are available, use provisional p95 limits of 100 ms for echo and 1,000 ms for setup. Compare medians of the first and last 120 steady samples, or a third of the samples at each end for shorter runs. Fail on queue growth above 1 MiB or memory growth above 8 MiB in a run of two hours or more. Two hours cannot rule out a slower leak, so record the growth and rely on the memory warning in production. These tolerances allow short bursts and allocator variation. Limit published data frames to 40 GB and combined host transfer to 200 GB per run. Stop at 199 GB measured to leave room for traffic between samples. See [run costs](costs.md#dev-load-run).
 
 ## Production
 

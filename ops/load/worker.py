@@ -229,6 +229,9 @@ def drive(accounts, cw, secret, plan, report, commit):
                     pool.submit(lambda: events.put(client.stdout.readline()))
                     continue
                 if not line:
+                    # Below zero is the signal that ended it.
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        report["exit"] = client.wait(timeout=5)
                     raise Stop("client")
                 report.update(json.loads(line))
                 if report["result"] != "pass":

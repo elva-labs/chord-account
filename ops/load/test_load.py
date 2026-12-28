@@ -53,6 +53,12 @@ class Limits(unittest.TestCase):
             with self.assertRaisesRegex(limits.Stop, failure):
                 limits.sample(start, start, dict(row, **changes))
 
+    def test_two_hours_check_growth(self):
+        rows = [dict(memory=1, queue=1)] * 180 + [dict(memory=9 * limits.MIB, queue=1)] * 180
+        limits.steady(rows, [9, 9], 900, {})
+        with self.assertRaisesRegex(limits.Stop, "growth"):
+            limits.steady(rows, [9, 9], 7200, {})
+
     def test_day(self):
         rows = [dict(memory=1, queue=1)] * 4200
         limits.steady(rows, [9, 10], 86400, {})
@@ -79,6 +85,10 @@ class Limits(unittest.TestCase):
                                    reasons={"142": 1, "private": 1}, loss="private"))
         self.assertNotIn("private", json.dumps(report))
         self.assertEqual(report["reasons"], {"142": 1})
+        crash = dict(result="client", exit=-9, at="index/dep-1.2.3/src/state.rs:7")
+        self.assertEqual(watch.public(crash), crash)
+        for at in (None, 7, "private words:7", "https://private:7"):
+            self.assertNotIn("at", watch.public(dict(crash, at=at)))
 
 
 class Safety(unittest.TestCase):
