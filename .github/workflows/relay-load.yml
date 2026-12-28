@@ -3,6 +3,14 @@ name: Dev relay load
 on:
   workflow_dispatch:
     inputs:
+      action:
+        type: choice
+        options: [run, report, stop]
+        required: true
+      allow_without_tickets:
+        description: Allow a diagnostic run without tickets that does not count
+        type: boolean
+        default: false
       connections:
         type: choice
         options: ['500', '1000', '2000']
@@ -21,22 +29,13 @@ permissions:
   contents: read
   id-token: write
 
-concurrency:
-  group: relay-load-dev
-  cancel-in-progress: false
-
 jobs:
-  watch:
+  load:
     if: github.repository == 'elva-labs/chord-account' && github.ref == 'refs/heads/main'
     environment: dev
     runs-on: ubuntu-26.04
     timeout-minutes: 350
-    # The first watcher starts the worker. Later watchers renew its lease or exit on completion.
-    strategy:
-      max-parallel: 1
-      matrix:
-        watch: [1, 2, 3, 4, 5]
-    steps: &steps
+    steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -51,19 +50,16 @@ jobs:
           allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
           mask-aws-account-id: true
           role-duration-seconds: 21600
-      - name: Manage the dev load lease
+      - name: Manage the dev load run
         env:
           CONNECTIONS: ${{ inputs.connections }}
           STREAMS: ${{ inputs.streams }}
           MINUTES: ${{ inputs.duration }}
           IOT_ECHO: ${{ vars.RELAY_IOT_ECHO_P95_MS }}
           IOT_SETUP: ${{ vars.RELAY_IOT_SETUP_P95_MS }}
-        run: python3 ops/load/watch.py "${{ github.job }}"
-
-  finish:
-    needs: watch
-    if: always() && github.repository == 'elva-labs/chord-account' && github.ref == 'refs/heads/main'
-    environment: dev
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    steps: *steps
+          ACTION: ${{ inputs.action }}
+          ALLOW_WITHOUT_TICKETS: ${{ inputs.allow_without_tickets }}
+        run: python3 ops/load/watch.py "$ACTION"
+      - name: Stop this dispatch on cancellation
+        if: cancelled() && inputs.action == 'run'
+        run: python3 ops/load/watch.py cancel

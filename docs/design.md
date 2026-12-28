@@ -918,7 +918,7 @@ Each JSON body names the account in `account`. An `op` of `end` takes up to 24 d
 
 ### Dev load measurements
 
-Only dev with its own relay adds a fixed set of 1,000 synthetic accounts to relay eligibility. Each id has the 14 ASCII bytes `chord-load-dev` and a two-byte big-endian index from zero. The two device ids use `load-device-v1` and their own indices. There is no GitHub link. The worker creates only `META` and `DEVICE` items with an additional `syntheticRelayLoad` run marker and a 28-hour `ttl`. It refuses to overwrite an existing item and deletes only items with its own marker. Each admission goes through ordinary discovery and the stage’s credential and registration checks.
+The dev load run requires the relay to be on for everyone. It uses up to 1,000 synthetic accounts. Each id has the 14 ASCII bytes `chord-load-dev` and a two-byte big-endian index from zero. The two device ids use `load-device-v1` and their own indices. There is no GitHub link. The worker creates only `META` and `DEVICE` items with an additional `syntheticRelayLoad` run marker and a 28-hour `ttl`. The active worker may replace rows marked by an interrupted load run. It refuses to overwrite an unmarked item and deletes only items with its own marker. Each admission goes through ordinary discovery and the stage’s credential and registration checks.
 
 Only dev installs the statistics credential. Without it the command listener refuses statistics requests. On dev, `GET /stats` requires a separate read-only secret in `X-Relay-Secret`. The stage stores it in the SecureString `/chord-account/dev/relay/stats`. It cannot authorize commands or checks. The response forbids caching and contains only the installed commit, elapsed milliseconds since the first sample, host network byte counters excluding loopback, service memory, open sessions, charged queue bytes and cumulative recheck attempts, failures, entries and elapsed milliseconds. See [measurement limits](own-relay.md#measuring-on-dev).
 
@@ -1994,7 +1994,7 @@ The API and the issuer share one DynamoDB table with a string partition key `pk`
 | `pk` | `sk` | Holds | Expires |
 |---|---|---|---|
 | `RELAY` | `SWITCH` | the only item in this partition. `destination` is a string, `iot` or `own`. `revision` is a nonnegative integer that increases on every destination write. The relay monitor stores its sequence in `serialNo` and a JSON string in `monitor` with the move time, whether the move was automatic, active warnings and their last report times, health streak, outage and automatic return days, pending notifications and their attempt times, drain status and transfer totals. | |
-| `RELAY_LOAD` | `RUN` | dev only. The workflow run and attempt in `owner`, `commit`, switch `revision`, numeric load settings in `plan`, `workerBuild`, `leaseUntil` in Unix seconds and the aggregate `report`. The workflow removes it on completion. | after 28 hours |
+| `RELAY_LOAD` | `RUN` | dev only. The workflow run and attempt in `owner`, `commit`, switch `revision`, load settings and ticket mode in `plan`, `workerBuild`, fixed deadline `endsAt` and full load time `ready` in Unix seconds, and the aggregate `report`. The workflow removes it after writing the summary or to stop an active run. | seven days after the deadline |
 | `GITHUB#<hash>` | `LINK` | the account id, created | |
 | `ACCOUNT#<id>` | `META` | the account; see below | |
 | `ACCOUNT#<id>` | `KEYS` | the ASPK, its Ed25519 half as `aspk` and its ML-DSA-65 half as `aspk_ml_dsa`; the keyring, the newest epoch | |

@@ -344,7 +344,6 @@ internal sealed class Relay : Construct
 
     private static void AllowSwitchRead(ServiceFunction reader, Storage storage, Settings settings)
     {
-        reader.Function.AddEnvironment("CHORD_RELAY_LOAD_STAGE", settings.Stage);
         reader.Function.AddEnvironment("CHORD_RELAY_OWN_HOST", $"link-1.{settings.Domain}");
         reader.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
             Attributes("RELAY", new[] { "pk", "sk", "destination", "revision" }));

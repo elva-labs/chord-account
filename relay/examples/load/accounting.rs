@@ -182,9 +182,20 @@ fn bursts_and_outliers_cannot_hide_in_a_day() {
     assert_eq!(t.echo.all.percentile(95), 10);
     assert_eq!(t.check(100, 1, 100, 1000), Err("echo"));
     assert_eq!(t.echo.report()["worst_stream_p95_ms"], 1900);
-    t.echo.streams.remove(&99);
-    assert_eq!(t.check(100, 1, 100, 1000), Err("rate"));
     t.connect
         .record(Duration::from_secs(300), 0, Duration::from_secs(2));
-    assert_eq!(t.check(99, 1, 2000, 1000), Err("setup"));
+    assert_eq!(t.check(100, 1, 2000, 1000), Err("setup"));
+}
+
+#[test]
+fn one_silent_stream_fails_at_ninety_nine_percent_total_rate() {
+    let mut t = Totals::default();
+    for stream in 0..99 {
+        for _ in 0..10 {
+            t.echo
+                .record(Duration::ZERO, stream, Duration::from_millis(10));
+        }
+    }
+    assert_eq!(t.check(99, 10, 100, 1000), Ok(()));
+    assert_eq!(t.check(100, 10, 100, 1000), Err("rate"));
 }

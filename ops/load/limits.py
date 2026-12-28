@@ -43,18 +43,30 @@ def read(db, table):
     return db.get_item(TableName=table, ConsistentRead=True, Key=CONTROL).get("Item", {})
 
 
-def lease(db, table, owner):
+def active(db, table, owner):
     row = read(db, table)
-    if row.get("owner") != owner or int(row["leaseUntil"]["N"]) <= time.time():
+    if row.get("owner") != owner or int(row["endsAt"]["N"]) <= time.time():
         raise Stop("cancelled")
     if switch(db, table) != row["revision"]:
         raise Stop("switch")
     return row
 
 
+def tickets(mode, allow):
+    if mode == "tickets":
+        return True
+    if mode != "access":
+        raise Stop("enrolment")
+    if not allow:
+        raise Stop("tickets")
+    return False
+
+
 def pressure(throttles, minutes, expected):
     if any(throttles.values()):
         raise Stop("throttles")
+    if any(t not in throttles for t in expected):
+        raise Stop("coverage")
     if any(minutes.get(t, 0) < 1 for t in expected):
         raise Stop("monitor")
 
@@ -62,10 +74,22 @@ def pressure(throttles, minutes, expected):
 def sample(first, last, current):
     if current["uptime_ms"] <= last["uptime_ms"] or any(current[k] < last[k] for k in ("in", "out")):
         raise Stop("restart")
+    if current["uptime_ms"] - last["uptime_ms"] > 60000:
+        raise Stop("coverage")
+    if current["failed_rechecks"] != first["failed_rechecks"]:
+        raise Stop("recheck")
     if sum(current[k] - first[k] for k in ("in", "out")) >= CAP - 1_000_000_000:
         raise Stop("transfer")
     if current["memory"] >= 600 * MIB:
         raise Stop("memory")
+
+
+def rechecks(count, report):
+    expected = count * report["steady_seconds"] / 60
+    # The first recheck cycle can still be working through a ramp snapshot.
+    if (abs(report["entries"] - expected) > count + 100
+            or report["rechecks"] * 100 < report["entries"]):
+        raise Stop("coverage")
 
 
 def steady(rows, cpu, seconds, report):

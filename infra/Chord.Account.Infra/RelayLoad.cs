@@ -37,6 +37,8 @@ internal sealed class RelayLoad : Construct
                 },
             }),
         });
+        var mode = settings.RelayAccounts != "*" ? "listed" : settings.RelayTickets ? "tickets" : "access";
+        _ = new CfnOutput(scope, "RelayLoadMode", new CfnOutputProps { Value = mode });
         var table = storage.AccountTable;
         var project = new CfnProject(this, "Project", new CfnProjectProps
         {
@@ -60,7 +62,7 @@ internal sealed class RelayLoad : Construct
                     ["CHECK"] = check.Function.FunctionName, ["CHECK_LOGS"] = check.Logs.LogGroupName,
                     ["INSTANCE"] = server.Instance, ["MONITOR"] = settings.Staged("chord-relay-monitor"),
                     ["VERSION"] = settings.MinRelayChordVersion == "0.0.0" ? "1.0.0" : settings.MinRelayChordVersion,
-                    ["TICKETS"] = settings.RelayTickets ? "yes" : "no",
+                    ["LOAD_MODE"] = mode,
                 }.Select(pair => new CfnProject.EnvironmentVariableProperty { Name = pair.Key, Value = pair.Value }).ToArray(),
             },
         });

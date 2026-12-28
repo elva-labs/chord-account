@@ -112,6 +112,11 @@ internal static partial class Checks
                 && Text(load["TimeoutInMinutes"]) == "1620" && Text(load["Source"]!["Type"]) == "NO_SOURCE"
                 && Text(load["LogsConfig"]!["CloudWatchLogs"]!["Status"]) == "DISABLED",
                 "one fixed dev worker holds the connections without build logs");
+            var mode = settings.RelayAccounts != "*" ? "listed" : settings.RelayTickets ? "tickets" : "access";
+            var loadVariables = load["Environment"]!["EnvironmentVariables"]!.AsArray();
+            Require(Text(Json(stacks[settings.MainStackName].TemplateFile)["Outputs"]!["RelayLoadMode"]!["Value"]) == mode
+                && Text(loadVariables.Single(v => Text(v!["Name"]) == "LOAD_MODE")!["Value"]) == mode,
+                "the runner and worker check the deployed enrolment and ticket mode");
             var url = main.OfType("AWS::Lambda::Url").Single().Id;
             var outputs = Json(stacks[settings.MainStackName].TemplateFile)["Outputs"]!.ToJsonString();
             Require(!outputs.Contains(url, StringComparison.Ordinal), "no stack output exposes the check URL");
@@ -824,7 +829,6 @@ internal static partial class Checks
                 && api["CHORD_RELAY_COMMAND_PARAMETER"]?.ToString() == (settings.OwnRelay ? $"/chord-account/{settings.Stage}/relay/command" : null),
             "only stages with their own relay send commands");
         var shared = api.DeepClone().AsObject();
-        shared.Remove("CHORD_RELAY_LOAD_STAGE");
         shared.Remove("CHORD_RELAY_OWN_HOST");
         shared.Remove("CHORD_RELAY_TICKET_PARAMETER");
         shared.Remove("CHORD_RELAY_REQUIRE_TICKETS");
@@ -872,7 +876,7 @@ internal static partial class Checks
             {
                 "CHORD_ACCOUNT_TABLE", "CHORD_ISSUER", "CHORD_RELAY_HOST", "CHORD_RELAY_IOT_ARN",
                 "CHORD_RELAY_MIN_VERSION", "RUST_LOG",
-            }.Concat(settings.OwnRelay ? new[] { "CHORD_RELAY_OWN_HOST", "CHORD_RELAY_LOAD_STAGE" } : Array.Empty<string>())
+            }.Concat(settings.OwnRelay ? new[] { "CHORD_RELAY_OWN_HOST" } : Array.Empty<string>())
                 .Concat(settings.RelayTickets ? new[] { "CHORD_RELAY_TICKET_PARAMETER", "CHORD_RELAY_REQUIRE_TICKETS" } : Array.Empty<string>())
                 .Concat(relayAccounts is null ? Array.Empty<string>() : new[] { "CHORD_RELAY_ACCOUNTS" }).Order())
                 && Text(authorizer["CHORD_ISSUER"]) == $"https://{settings.Domain}/",
@@ -1253,7 +1257,7 @@ internal static partial class Checks
                 && worker.Where(g => g.StartsWith("dynamodb:PutItem ", StringComparison.Ordinal)
                     || g.StartsWith("dynamodb:DeleteItem ", StringComparison.Ordinal))
                     .All(g => g.Contains("????", StringComparison.Ordinal)),
-                "the load worker can write only synthetic accounts and the load lease");
+                "the load worker can write only synthetic accounts and the load control row");
             GitHubRole("OwnRelease", settings.Staged("chord-account-relay-release"), new[]
             {
                 "acm:ExportCertificate OwnCertificate", "lambda:GetFunctionUrlConfig RelayCheckFunction",

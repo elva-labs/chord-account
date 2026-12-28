@@ -402,25 +402,12 @@ fn relay_settings(lookup: &impl Fn(&str) -> Option<String>) -> Result<RelaySetti
         }
         host
     });
-    let mut enrolled = accounts(lookup, "CHORD_RELAY_ACCOUNTS");
-    // The full synthetic list exceeds Lambda's environment size limit.
-    if set("CHORD_RELAY_LOAD_STAGE").as_deref() == Some("dev")
-        && set("CHORD_RELAY_OWN_HOST").is_some()
-        && let Accounts::Listed(list) = &mut enrolled
-    {
-        for n in 0u16..1000 {
-            let mut id = [0; 16];
-            id[..14].copy_from_slice(b"chord-load-dev");
-            id[14..].copy_from_slice(&n.to_be_bytes());
-            list.insert(id.into());
-        }
-    }
     Ok(RelaySettings {
         host: set("CHORD_RELAY_HOST").unwrap_or_default(),
         own_host: set("CHORD_RELAY_OWN_HOST"),
         authorizer: set("CHORD_RELAY_AUTHORIZER"),
         min_version,
-        accounts: enrolled,
+        accounts: accounts(lookup, "CHORD_RELAY_ACCOUNTS"),
         data_endpoint,
         issuer: set("CHORD_ISSUER"),
         iot_arn: set("CHORD_RELAY_IOT_ARN"),
@@ -449,22 +436,6 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         Config::from_lookup(|name| vars.get(name).cloned())
-    }
-
-    #[test]
-    fn only_the_dev_relay_enrols_the_load_pairs() {
-        for (stage, own, expected) in [("dev", "link", 1000), ("prod", "link", 0), ("dev", "", 0)] {
-            let settings = relay_settings(&|name| match name {
-                "CHORD_RELAY_LOAD_STAGE" => Some(stage.to_owned()),
-                "CHORD_RELAY_OWN_HOST" => Some(own.to_owned()),
-                _ => None,
-            })
-            .unwrap();
-            let Accounts::Listed(ids) = settings.accounts else {
-                panic!()
-            };
-            assert_eq!(ids.len(), expected);
-        }
     }
 
     #[test]

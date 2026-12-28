@@ -18,7 +18,7 @@ pub struct State {
     last: Option<Instant>,
 }
 impl State {
-    fn capacity(&self, key: (chord_account_wire::Id, chord_account_wire::Id)) -> Result<(), u8> {
+    fn capacity(&self, key: Key) -> Result<(), u8> {
         if self.router.peers.len() >= MAX_PEERS && !self.router.peers.contains_key(&key) {
             stats::count(&stats::CAPACITY);
             return Err(0x88);
