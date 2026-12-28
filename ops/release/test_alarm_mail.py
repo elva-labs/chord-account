@@ -156,7 +156,7 @@ class Forward(unittest.TestCase):
         db.update_item.side_effect = RuntimeError()
         with contextlib.redirect_stdout(io.StringIO()) as log:
             forward.deliver(record, db, sns, 3, model)
-        self.assertEqual(log.getvalue(), "error\n")
+        self.assertEqual(log.getvalue(), "RuntimeError\nerror\n")
         self.assertEqual(sns.publish.call_count, 3)
         self.assertIn("Written without the model (error).", sns.publish.call_args.kwargs["Message"])
 
@@ -266,7 +266,7 @@ class Forward(unittest.TestCase):
                             "error": "error", "throttled": "throttled"}.get(reason, "invalid")
                 with contextlib.redirect_stdout(io.StringIO()) as log:
                     forward.deliver(record, Mock(), sns, 1, model)
-                self.assertEqual(log.getvalue(), expected + "\n")
+                self.assertEqual(log.getvalue(), ("RuntimeError\n" if expected == "error" else "") + expected + "\n")
                 model.return_value.converse.assert_called_once()
                 sns.publish.assert_called_once_with(TopicArn="target", Subject="[production] " + title,
                     Message=body + f"\nWritten without the model ({expected}).")

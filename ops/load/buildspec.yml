@@ -19,7 +19,7 @@ phases:
   build:
     commands:
       - cd "$CODEBUILD_SRC_DIR/source"
-      - python3 -m pip install --only-binary=:all: --require-hashes -r ops/release/requirements.txt
+      - "python3 -m pip install --only-binary=:all: --require-hashes -r ops/release/requirements.txt"
   post_build:
     commands:
       - test "$CODEBUILD_BUILD_SUCCEEDING" = 1

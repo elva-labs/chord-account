@@ -85,6 +85,17 @@ impl Answer {
     }
 }
 
+/// Has every thread want every log line. Whether a line is wanted is kept
+/// for the whole process, and may first be asked on the thread of a test
+/// that captures nothing, whose no would hide the line from one that does.
+fn want_every_line() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::subscriber::set_global_default(tracing_subscriber::registry())
+            .expect("no other global subscriber");
+    });
+}
+
 /// What is logged on the test's thread, at the level the functions log at.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -92,6 +103,7 @@ struct Captured(Arc<Mutex<Vec<u8>>>);
 impl Captured {
     /// Captures until the guard is dropped.
     fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        want_every_line();
         let captured = Self::default();
         let writer = captured.clone();
         let subscriber = tracing_subscriber::fmt()

@@ -124,6 +124,7 @@ async fn queue_routes_each_environment_preserves_refresh_and_expiry_and_reports_
         queue: Queue::None,
     };
     let batch = json!({"Records":[{"eventSource":"aws:sqs","body":serde_json::to_string(&message).unwrap()}]});
+    crate::testing::want_every_line();
     let log = Log::default();
     let writer = log.clone();
     let _guard = tracing::subscriber::set_default(

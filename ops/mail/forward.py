@@ -100,6 +100,8 @@ def curate(db, now, model, category, state, since, figures=None):
             return fallback("throttled")
         if "Timeout" in code:
             return fallback("timeout")
+        # An error code is a fixed name of AWS's or Python's, never a message.
+        print(re.sub(r"[^A-Za-z]", "", code)[:60])
         return fallback("error")
     try:
         if reply.get("stopReason") in ("content_filtered", "guardrail_intervened", "refusal"):

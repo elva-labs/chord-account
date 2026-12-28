@@ -14,6 +14,17 @@ import worker
 PLAN = dict(connections=2000, streams=100, seconds=86400, echo_limit=100, setup_limit=1000)
 
 
+class Buildspec(unittest.TestCase):
+    def test_every_command_is_text(self):
+        # YAML reads an unquoted ": " as a key and its value, and CodeBuild then refuses the file.
+        with open(os.path.join(os.path.dirname(__file__), "buildspec.yml"), encoding="utf-8") as file:
+            commands = [line.strip()[2:] for line in file if line.startswith("      - ")]
+        self.assertGreater(len(commands), 5)
+        for command in commands:
+            if command != "|" and command[0] not in "\"'":
+                self.assertNotRegex(command, r":(\s|$)|\s#")
+
+
 class Limits(unittest.TestCase):
     def test_only_the_three_steps_within_budget(self):
         for count in (500, 1000, 2000):
