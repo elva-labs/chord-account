@@ -519,8 +519,22 @@ impl<'a> Run<'a> {
     }
 }
 
+/// The crate, file and line of a panic. Its message may quote what was
+/// received, and stays out of the report.
+fn place(file: &str, line: u32) -> String {
+    let parts: Vec<_> = file.split(['/', '\\']).collect();
+    format!(
+        "{}:{line}",
+        parts[parts.len().saturating_sub(4)..].join("/")
+    )
+}
+
 fn main() {
-    std::panic::set_hook(Box::new(|_| std::process::exit(1)));
+    std::panic::set_hook(Box::new(|panic| {
+        let at = panic.location().map(|l| place(l.file(), l.line()));
+        println!("{}", serde_json::json!({"result": "client", "at": at}));
+        std::process::exit(1)
+    }));
     let mut lines = std::io::stdin().lock().lines();
     let plan: Plan = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
     drop(lines);
@@ -571,6 +585,15 @@ mod support;
 mod tests {
     use super::*;
     use relay::check::*;
+
+    #[test]
+    fn a_panic_names_its_crate_file_and_line() {
+        assert_eq!(
+            place("/root/.cargo/registry/src/index/dep-1.2.3/src/state.rs", 7),
+            "index/dep-1.2.3/src/state.rs:7"
+        );
+        assert_eq!(place("main.rs", 7), "main.rs:7");
+    }
 
     struct CheckHere;
     impl Check for CheckHere {

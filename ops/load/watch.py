@@ -26,7 +26,7 @@ def public(report):
         peak_memory_bytes peak_queue_bytes steady_in_bytes steady_out_bytes rechecks entries recheck_ms failed_rechecks
         check_calls check_ms log_bytes min_burst_percent depleted_cpu_percent cpu_samples tail_cpu_percent steady_cpu_percent
         memory_growth_bytes queue_growth_bytes monthly_gb_1 monthly_usd_1 monthly_gb_100 monthly_usd_100
-        steady_seconds check_seconds""".split()
+        steady_seconds check_seconds exit""".split()
     reasons = """pass source tickets enrolment recheck throttles monitor restart transfer memory coverage cpu growth queue cancelled switch
         cleanup discovery telemetry occupancy ramp credentials client duration operation incomplete
         loss rate echo setup takeover carrier subscribe publish isolation closed backpressure corruption
@@ -34,6 +34,8 @@ def public(report):
     result = report.get("result")
     safe = {"result": result if result in reasons else "operation"}
     safe.update({k: report[k] for k in fields if type(report.get(k)) in (int, float)})
+    if re.fullmatch(r"[\w./-]{1,200}:[0-9]{1,6}", str(report.get("at"))):
+        safe["at"] = report["at"]
     for name in ("connect", "delivery", "echo", "reasons"):
         if name in report:
             keys = ("samples", "p50_ms", "p95_ms", "p99_ms", "max_ms",

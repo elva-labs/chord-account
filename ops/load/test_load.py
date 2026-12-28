@@ -79,6 +79,10 @@ class Limits(unittest.TestCase):
                                    reasons={"142": 1, "private": 1}, loss="private"))
         self.assertNotIn("private", json.dumps(report))
         self.assertEqual(report["reasons"], {"142": 1})
+        crash = dict(result="client", exit=-9, at="index/dep-1.2.3/src/state.rs:7")
+        self.assertEqual(watch.public(crash), crash)
+        for at in (None, 7, "private words:7", "https://private:7"):
+            self.assertNotIn("at", watch.public(dict(crash, at=at)))
 
 
 class Safety(unittest.TestCase):
