@@ -424,7 +424,10 @@ class Workflow(unittest.TestCase):
         self.mode["OutputValue"] = "access"
         with patch.dict(os.environ, ALLOW_WITHOUT_TICKETS="true"):
             item = self.launch(True)
-        watch.summary(item, "passed", dict(result="pass", installed="b"*40))
+        with patch("builtins.print", wraps=print) as log:
+            watch.summary(item, "passed", dict(result="pass", installed="b"*40, private="secret"))
+        logged = [call.args[0] for call in log.call_args_list if "file" not in call.kwargs]
+        self.assertEqual([json.loads(line) for line in logged], [dict(result="pass")])
         text = self.summary.read().decode()
         self.assertIn("does not count", text)
         self.assertIn("b"*40, text)

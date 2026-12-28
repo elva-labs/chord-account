@@ -62,9 +62,12 @@ def summary(row, status, report):
             print("Access tokens only. This diagnostic run does not count for production.", file=out)
         if not plan["matched"]:
             print("Provisional delay limits. A matched IoT comparison is still required.", file=out)
+        result = json.dumps(public(report), indent=2, sort_keys=True)
         print("\n```json", file=out)
-        print(json.dumps(public(report), indent=2, sort_keys=True), file=out)
+        print(result, file=out)
         print("```", file=out)
+    # The API serves the log but not the summary page.
+    print(result, flush=True)
 
 
 def pending(message):
