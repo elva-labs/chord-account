@@ -14,18 +14,17 @@ account, no account exists that it is off for, and the check of one is skipped w
     python3 ops/relay-probe.py <domain> <main stack>
 """
 
-import base64
 import hashlib
-import http.client
 import json
 import os
-import secrets
 import ssl
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
+
+from relay_auth import RelayAuth, new_id
 
 import boto3
 import paho.mqtt.client as mqtt
@@ -41,15 +40,7 @@ WAIT = 15
 OFF_CHECK = "an account the relay is off for"
 
 
-def b64url(data):
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-
-def new_id():
-    return b64url(secrets.token_bytes(16))
-
-
-class Probe:
+class Probe(RelayAuth):
     def __init__(self, domain, stack):
         self.domain = domain
         self.issuer = f"https://{domain}/"
@@ -102,52 +93,8 @@ class Probe:
 
     # Tokens, signed as the issuer signs them.
 
-    def token(self, account, device, **changes):
-        now = int(time.time())
-        claims = {
-            "iss": self.issuer,
-            "aud": "chord-account-api",
-            "sub": account,
-            "did": device,
-            "scope": "openid offline_access chord.sync",
-            "client_id": "relay-probe",
-            "iat": now,
-            "nbf": now,
-            "exp": now + 900,
-            "auth_time": now - 60,
-            "jti": new_id(),
-        }
-        for name, value in changes.items():
-            if value is None:
-                claims.pop(name, None)
-            else:
-                claims[name] = value
-        header = {"alg": "RS256", "kid": self.kid, "typ": "at+jwt"}
-        signing_input = f"{b64url(json.dumps(header).encode())}.{b64url(json.dumps(claims).encode())}"
-        signature = self.kms.sign(
-            KeyId=self.signing_key,
-            Message=hashlib.sha256(signing_input.encode()).digest(),
-            MessageType="DIGEST",
-            SigningAlgorithm="RSASSA_PKCS1_V1_5_SHA_256",
-        )["Signature"]
-        return f"{signing_input}.{b64url(signature)}"
-
     def ticket(self, access):
-        # A redirect must never forward the access token.
-        connection = http.client.HTTPSConnection(self.domain, timeout=WAIT)
-        try:
-            connection.request("GET", "/v1/relay", headers={
-                "Authorization": f"Bearer {access}", "Chord-Version": VERSION.removeprefix("?v="),
-            })
-            response = connection.getresponse()
-            if response.status != 200 or "no-store" not in response.getheader("Cache-Control", ""):
-                raise RuntimeError(f"relay discovery failed or was cacheable (HTTP {response.status})")
-            answer = json.load(response)
-            if answer["state"] != "on" or answer["host"] != self.host or not answer.get("ticket"):
-                raise RuntimeError("expected a ticket for the selected relay")
-            return answer["ticket"]
-        finally:
-            connection.close()
+        return self.discover(access, VERSION.removeprefix("?v="), True)
 
     # Connections.
 

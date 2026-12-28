@@ -220,6 +220,8 @@ def release(remote, outputs, tls, ssm, rotate):
     files = dict(tls, environment=f"RELAY_HOST={host}\nCHECK_URL={url}\n".encode(),
                  signers=b"ci " + Path("out/signing-key.pub").read_bytes(),
                  installer=Path("ops/host/install.sh").read_bytes())
+    if material.stage() == "dev":
+        files["stats"] = material.read(ssm, "stats")["current"].encode()
     installer = "bash /etc/chord/installer "
     first = True
 

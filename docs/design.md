@@ -916,6 +916,12 @@ This secret is independent of the check secret. Send it only in `X-Relay-Secret`
 
 Each JSON body names the account in `account`. An `op` of `end` takes up to 24 device ids in `devices`. An `op` of `hint` takes either the feed `position` for all devices or one `device` for a mail hint. The relay builds the frame and topic. HTTP 200 confirms success. No response body or secret goes into logs.
 
+### Dev load measurements
+
+The dev load run requires both relay eligibility and the switch selection for Chord’s own relay to cover every account. The dev stack publishes the deployment commit when the load project is enabled. The runner requires that commit to match the dispatch before starting the worker. The runner and worker read the switch with strong consistency. The run uses up to 1,000 synthetic accounts. Each id has the 14 ASCII bytes `chord-load-dev` and a two-byte big-endian index from zero. The two device ids use `load-device-v1` and their own indices. There is no GitHub link. The worker creates only `META` and `DEVICE` items with an additional `syntheticRelayLoad` run marker and a 28-hour `ttl`. The active worker may replace rows marked by an interrupted load run. It refuses to overwrite an unmarked item and deletes only items with its own marker. Each admission goes through ordinary discovery and the stage’s credential and registration checks.
+
+Only dev installs the statistics credential. Without it the command listener refuses statistics requests. On dev, `GET /stats` requires a separate read-only secret in `X-Relay-Secret`. The stage stores it in the SecureString `/chord-account/dev/relay/stats`. It cannot authorize commands or checks. The response forbids caching and contains only the installed commit, elapsed milliseconds since the first sample, host network byte counters excluding loopback, service memory, open sessions, charged queue bytes and cumulative recheck attempts, failures, entries and elapsed milliseconds. See [measurement limits](own-relay.md#measuring-on-dev).
+
 ### Frames
 
 Every MQTT payload is one frame:
@@ -1989,6 +1995,7 @@ The API and the issuer share one DynamoDB table with a string partition key `pk`
 |---|---|---|---|
 | `RELAY` | `SWITCH` | the only item in this partition. `destination` is a string, `iot` or `own`. `revision` is a nonnegative integer that increases on every destination write. `enrolment` holds either `*` or up to 32 comma-separated lowercase SHA-256 digests of canonical account id strings. Only dev treats a missing enrolment as all accounts. The relay monitor stores its sequence in `serialNo` and a JSON string in `monitor` with the move time, whether the move was automatic, active warnings and their last report times, health streak, outage and automatic return days, pending notifications and their attempt times, drain status and transfer totals. | |
 | `IOT#<UTC hour>` | `<device>` | The latest IoT grant for that client id in this hour since the Unix epoch. `ownerHash` is the same account digest used for enrolment. The return to own queries the current and preceding hours, newest first, skipping expired grants and accounts staying on IoT. | `ttl` at 20 minutes from the grant, covering the 15 minute credential and IoT’s minimum disconnect timer |
+| `RELAY_LOAD` | `RUN` | dev only. The workflow run and attempt in `owner`, `commit`, switch `revision`, load settings and ticket mode in `plan`, `workerBuild`, fixed deadline `endsAt` and full load time `ready` in Unix seconds, and the aggregate `report`. The workflow removes it after writing the summary or to stop an active run. | seven days after the deadline |
 | `GITHUB#<hash>` | `LINK` | the account id, created | |
 | `ACCOUNT#<id>` | `META` | the account; see below | |
 | `ACCOUNT#<id>` | `KEYS` | the ASPK, its Ed25519 half as `aspk` and its ML-DSA-65 half as `aspk_ml_dsa`; the keyring, the newest epoch | |

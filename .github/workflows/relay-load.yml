@@ -1,0 +1,65 @@
+name: Dev relay load
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [run, report, stop]
+        required: true
+      allow_without_tickets:
+        description: Allow a diagnostic run without tickets that does not count
+        type: boolean
+        default: false
+      connections:
+        type: choice
+        options: ['500', '1000', '2000']
+        required: true
+      streams:
+        type: choice
+        options: ['25', '50', '100']
+        required: true
+      duration:
+        description: Minutes at full load (15 to 1440)
+        type: number
+        required: true
+        default: 15
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  load:
+    if: github.repository == 'elva-labs/chord-account' && github.ref == 'refs/heads/main'
+    environment: dev
+    runs-on: ubuntu-26.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - run: pip install --only-binary=":all:" --require-hashes -r ops/release/requirements.txt
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-load-dev
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+          role-duration-seconds: 21600
+      - name: Manage the dev load run
+        env:
+          CONNECTIONS: ${{ inputs.connections }}
+          STREAMS: ${{ inputs.streams }}
+          MINUTES: ${{ inputs.duration }}
+          IOT_ECHO: ${{ vars.RELAY_IOT_ECHO_P95_MS }}
+          IOT_SETUP: ${{ vars.RELAY_IOT_SETUP_P95_MS }}
+          ACTION: ${{ inputs.action }}
+          ALLOW_WITHOUT_TICKETS: ${{ inputs.allow_without_tickets }}
+        run: python3 ops/load/watch.py "$ACTION"
+      - name: Stop this dispatch on cancellation
+        if: cancelled() && inputs.action == 'run'
+        run: python3 ops/load/watch.py cancel

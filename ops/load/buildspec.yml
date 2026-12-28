@@ -1,0 +1,27 @@
+version: 0.2
+env:
+  shell: bash
+phases:
+  install:
+    commands:
+      - |
+        commit=$(aws dynamodb get-item --table-name "$TABLE" --consistent-read \
+          --key '{"pk":{"S":"RELAY_LOAD"},"sk":{"S":"RUN"}}' --query 'Item.commit.S' --output text)
+        [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || exit 1
+        git clone --quiet --filter=blob:none --no-checkout --single-branch --branch main https://github.com/elva-labs/chord-account.git source
+        git -C source merge-base --is-ancestor "$commit" origin/main || exit 1
+        git -C source checkout --quiet --detach "$commit"
+  pre_build:
+    commands:
+      - cd "$CODEBUILD_SRC_DIR/source"
+      - rustup update stable --no-self-update
+      - cargo +stable build -j 2 --locked --release -p relay --example load
+  build:
+    commands:
+      - cd "$CODEBUILD_SRC_DIR/source"
+      - python3 -m pip install --only-binary=:all: --require-hashes -r ops/release/requirements.txt
+  post_build:
+    commands:
+      - test "$CODEBUILD_BUILD_SUCCEEDING" = 1
+      - cd "$CODEBUILD_SRC_DIR/source"
+      - ulimit -c 0 && ulimit -n 8192 && python3 ops/load/worker.py

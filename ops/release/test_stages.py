@@ -131,6 +131,8 @@ class Stages(unittest.TestCase):
         self.assertIn("group: relay-switch-${{ inputs.stage }}", switch_workflow)
         release = Path(".github/workflows/relay-release.yml").read_text()
         preparation, install = release.split("  install:\n")
+        self.assertIn("RELAY_STAGE: ${{ needs.settings.outputs.stage }}", preparation)
+        self.assertIn("STAGE: ${{ needs.settings.outputs.stage }}", install)
         self.assertNotIn("concurrency:", preparation)
         self.assertIn("concurrency:", install)
         self.assertIn("needs.settings.outputs.enabled == 'true'", install)

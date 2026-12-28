@@ -5,13 +5,27 @@ use std::{
 };
 use tokio::time::{Instant, sleep, timeout};
 
+pub const MAX_PEERS: usize = 2000;
+
 #[derive(Default)]
 pub struct State {
     pub router: Router,
+    pub rechecks: u64,
+    pub failed_rechecks: u64,
+    pub recheck_ms: u64,
+    pub entries: u64,
     revision: u64,
     last: Option<Instant>,
 }
 impl State {
+    fn capacity(&self, key: Key) -> Result<(), u8> {
+        if self.router.peers.len() >= MAX_PEERS && !self.router.peers.contains_key(&key) {
+            stats::count(&stats::CAPACITY);
+            return Err(0x88);
+        }
+        Ok(())
+    }
+
     pub fn healthy(&self) -> bool {
         self.last
             .is_some_and(|t| t.elapsed() < Duration::from_secs(90))
@@ -96,7 +110,11 @@ impl<C: Check> Broker<C> {
     }
     pub async fn admit(&self, c: Connect<'_>) -> Result<Session, u8> {
         let key = (c.account, c.device);
-        let g = self.state.lock().unwrap().router.begin(key);
+        let g = {
+            let mut state = self.state.lock().unwrap();
+            state.capacity(key)?;
+            state.router.begin(key)
+        };
         let _pending = Pending(&self.state, key, g);
         let checked = Instant::now();
         let response = timeout(
@@ -132,6 +150,7 @@ impl<C: Check> Broker<C> {
             expiry: identity.expiry,
             checked,
         };
+        state.capacity(key)?;
         state.router.install(key, g, grant, c.will)
     }
     fn snapshot(&self) -> Vec<(Entry, Generation)> {
@@ -153,12 +172,16 @@ impl<C: Check> Broker<C> {
             })
             .collect()
     }
+    fn failed_recheck(&self) {
+        stats::count(&stats::RECHECK_FAILED);
+        self.state.lock().unwrap().failed_rechecks += 1;
+    }
     async fn batch(&self, batch: &[(Entry, Generation)]) {
         if !self.attempt(batch).await {
-            crate::stats::count(&crate::stats::RECHECK_FAILED);
+            self.failed_recheck();
             sleep(Duration::from_secs(4)).await;
             if !self.attempt(batch).await {
-                crate::stats::count(&crate::stats::RECHECK_FAILED);
+                self.failed_recheck();
             }
         }
     }
@@ -170,6 +193,12 @@ impl<C: Check> Broker<C> {
             self.check.recheck(Recheck { entries: &entries }),
         )
         .await;
+        {
+            let mut s = self.state.lock().unwrap();
+            s.rechecks += 1;
+            s.recheck_ms += checked.elapsed().as_millis() as u64;
+            s.entries += batch.len() as u64;
+        }
         stats::count(&stats::RECHECK_COUNT);
         stats::RECHECK_MS.fetch_add(
             checked.elapsed().as_millis() as u64,
@@ -250,14 +279,17 @@ mod tests {
     use tokio::sync::Notify;
     const A: Id = Fixed([1; 16]);
     const D: Id = Fixed([2; 16]);
+
     #[derive(Default)]
     struct Fake {
         response: Mutex<Option<Decisions>>,
+        calls: Mutex<usize>,
         started: Notify,
         resume: Notify,
     }
     impl Check for Fake {
         async fn admit(&self, r: Admit<'_>) -> Option<Admission> {
+            *self.calls.lock().unwrap() += 1;
             if r.password == "junk" {
                 return Some(Admission {
                     revision: 2,
@@ -301,6 +333,48 @@ mod tests {
             decisions: vec![allowed],
         });
     }
+    #[tokio::test(start_paused = true)]
+    async fn retries_count_as_failed_rechecks() {
+        let b = Broker::new(Fake::default());
+        b.batch(&[]).await;
+        assert_eq!(b.state.lock().unwrap().failed_rechecks, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_broker_allows_takeover_only() {
+        let b = Broker::new(Fake::default());
+        let mut sessions = vec![b.admit(connect("valid")).await.unwrap()];
+        for n in 1..MAX_PEERS {
+            let key = (Fixed((n as u128).to_be_bytes()), D);
+            let mut s = b.state.lock().unwrap();
+            let g = s.router.begin(key);
+            sessions.push(
+                s.router
+                    .install(
+                        key,
+                        g,
+                        Grant {
+                            auth_time: 1,
+                            expiry: now() + 900,
+                            version: "1".into(),
+                            checked: Instant::now(),
+                        },
+                        connect("valid").will,
+                    )
+                    .unwrap(),
+            );
+        }
+        for _ in 0..50 {
+            let mut extra = connect("valid");
+            extra.device = A;
+            assert!(matches!(b.admit(extra).await, Err(0x88)));
+        }
+        assert_eq!(*b.check.calls.lock().unwrap(), 1);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(b.admit(connect("valid")).await.is_ok());
+        assert_eq!(*sessions[0].stop.borrow(), 0x8e);
+    }
+
     #[tokio::test]
     async fn end_during_admit() {
         let b = Broker::new(Fake::default());
