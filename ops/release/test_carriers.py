@@ -23,7 +23,7 @@ class Carriers(unittest.TestCase):
             with self.subTest(enabled=enabled, required=required), patch.dict(sys.modules, modules), \
                  patch.dict(os.environ, ACCOUNT_DOMAIN="example.invalid", RELAY_TICKETS=enabled,
                             REQUIRE_RELAY_TICKETS=required, MIN_RELAY_CHORD_VERSION=version), \
-                 patch("time.sleep"):
+                 patch.object(sys, "path", [str(Path("ops").resolve()), *sys.path]), patch("time.sleep"):
                 spec = importlib.util.spec_from_file_location("probe", Path("ops/relay-probe.py"))
                 probe = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(probe)

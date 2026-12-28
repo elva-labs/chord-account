@@ -26,6 +26,7 @@ pub struct Server<C> {
     tls: TlsAcceptor,
     host: String,
     secrets: Vec<String>,
+    reader: Option<String>,
     controls: Arc<Semaphore>,
     partial: Arc<Semaphore>,
 }
@@ -67,7 +68,7 @@ fn cgroup_bytes(max: &str, current: &str, stat: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn memory_bytes() -> Option<u64> {
+pub(crate) fn memory_bytes() -> Option<u64> {
     // Unified cgroup v2 accounts for the service including socket memory.
     let path = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
@@ -101,7 +102,7 @@ fn memory_bytes() -> Option<u64> {
         .and_then(|kib| kib.checked_mul(1024))
 }
 #[cfg(not(target_os = "linux"))]
-fn memory_bytes() -> Option<u64> {
+pub(crate) fn memory_bytes() -> Option<u64> {
     None
 }
 pub(crate) fn memory_ok() -> bool {
@@ -134,9 +135,18 @@ impl<C: Check> Server<C> {
             tls: TlsAcceptor::from(Arc::new(config)),
             host,
             secrets,
+            reader: None,
             controls: Arc::new(Semaphore::new(16 << 20)),
             partial: Arc::new(Semaphore::new(64 << 20)),
         }))
+    }
+    pub fn enable_stats(server: &mut Arc<Self>, secret: String) -> io::Result<()> {
+        let server = Arc::get_mut(server).ok_or_else(invalid)?;
+        if secret.len() < 32 || server.secrets.contains(&secret) {
+            return Err(invalid());
+        }
+        server.reader = Some(secret);
+        Ok(())
     }
     async fn socket(
         &self,
@@ -168,6 +178,7 @@ impl<C: Check> Server<C> {
                 && !http::handle(
                     &mut tls,
                     commands.then_some(self.secrets.as_slice()),
+                    self.reader.as_deref(),
                     &self.broker.state,
                     deadline,
                 )
@@ -297,7 +308,7 @@ impl Limits {
         let (slots, pending, rate, per_source, per_pending) = if commands {
             (512, 512, 256, 32, 16)
         } else {
-            (2000, 512, 50, 5, 8)
+            (crate::policy::MAX_PEERS + 512, 512, 50, 5, 8)
         };
         Self {
             slots: Arc::new(Semaphore::new(slots)),

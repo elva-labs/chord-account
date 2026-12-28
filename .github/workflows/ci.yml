@@ -36,6 +36,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: python3 -B -m unittest discover ops -p test_watch.py
       - run: python3 -B -m unittest discover ops/release
+      - run: python3 -B -m unittest discover ops/load
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked

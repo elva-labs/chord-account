@@ -13,6 +13,8 @@ EnvironmentFile=/etc/chord/environment
 LoadCredential=key:/etc/chord/key
 LoadCredential=cert:/etc/chord/cert
 LoadCredential=check:/etc/chord/check
+LoadCredential=stats:/etc/chord/stats
+Environment=STATS_SECRET_FILE=%d/stats
 LoadCredential=command:/etc/chord/command
 Environment=KEY_FILE=%d/key CERT_FILE=%d/cert CHECK_SECRET_FILE=%d/check COMMAND_SECRET_FILE=%d/command
 Restart=on-failure

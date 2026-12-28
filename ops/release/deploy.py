@@ -217,7 +217,7 @@ def archive(files):
 def release(remote, outputs, tls, ssm, rotate):
     host = "link-1." + os.environ["ACCOUNT_DOMAIN"]
     url = outputs["RelayCheckUrl"]
-    files = dict(tls, environment=f"RELAY_HOST={host}\nCHECK_URL={url}\n".encode(),
+    files = dict(tls, stats=material.read(ssm, "stats")["current"].encode(), environment=f"RELAY_HOST={host}\nCHECK_URL={url}\n".encode(),
                  signers=b"ci " + Path("out/signing-key.pub").read_bytes(),
                  installer=Path("ops/host/install.sh").read_bytes())
     installer = "bash /etc/chord/installer "

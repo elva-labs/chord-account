@@ -105,8 +105,9 @@ enum Action {
     Upgrade(String),
     Status(u16),
     Command(usize),
+    Stats,
 }
-fn parse(bytes: &[u8], secrets: &[String]) -> io::Result<Action> {
+fn parse(bytes: &[u8], secrets: &[String], reader: Option<&str>) -> io::Result<Action> {
     let mut slots = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut slots);
     if request.parse(bytes).map_err(|_| invalid())? != httparse::Status::Complete(bytes.len())
@@ -137,6 +138,13 @@ fn parse(bytes: &[u8], secrets: &[String]) -> io::Result<Action> {
         .map_err(|_| invalid())?;
     match (request.method, request.path) {
         (Some("GET"), Some("/health")) if len == 0 => Ok(Action::Status(200)),
+        (Some("GET"), Some("/stats")) if len == 0 => {
+            let supplied = header("x-relay-secret")?.unwrap_or_default();
+            if reader.is_some_and(|s| bool::from(s.as_bytes().ct_eq(supplied.as_bytes()))) {
+                return Ok(Action::Stats);
+            }
+            Ok(Action::Status(403))
+        }
         (Some("POST"), Some("/command")) => {
             let supplied = header("x-relay-secret")?.unwrap_or_default();
             let mut valid = subtle::Choice::from(0);
@@ -184,6 +192,7 @@ fn parse(bytes: &[u8], secrets: &[String]) -> io::Result<Action> {
 pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut BufReader<S>,
     secrets: Option<&[String]>,
+    reader: Option<&str>,
     state: &Mutex<State>,
     deadline: Instant,
 ) -> io::Result<bool> {
@@ -204,7 +213,12 @@ pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         bytes.extend_from_slice(&buf[..n]);
         io.consume(n);
     }
-    let status = match parse(&bytes, secrets.unwrap_or_default())? {
+    let mut body = String::new();
+    let status = match parse(&bytes, secrets.unwrap_or_default(), secrets.and(reader))? {
+        Action::Stats => {
+            body = crate::stats::snapshot(state)?;
+            200
+        }
         Action::Upgrade(_) | Action::Status(200) if secrets.is_some() => 404,
         Action::Status(403) if secrets.is_none() => 404,
         Action::Status(403) => {
@@ -240,7 +254,7 @@ pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     io.write_all(
-        format!("HTTP/1.1 {status} \r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+        format!("HTTP/1.1 {status} \r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",body.len()).as_bytes(),
     )
     .await?;
     io.shutdown().await?;
@@ -260,8 +274,23 @@ mod tests {
             "X-Relay-Secret: a\r\n b",
         ] {
             let request = format!("POST /command HTTP/1.1\r\nHost: localhost\r\n{header}\r\n\r\n");
-            assert!(parse(request.as_bytes(), &[]).is_err());
+            assert!(parse(request.as_bytes(), &[], None).is_err());
         }
+    }
+    #[test]
+    fn stats_and_commands_have_separate_permissions() {
+        let keys = ["command".to_string()];
+        let get = b"GET /stats HTTP/1.1\r\nHost: local\r\nX-Relay-Secret: reader\r\n\r\n";
+        let post=b"POST /command HTTP/1.1\r\nHost: local\r\nX-Relay-Secret: reader\r\nContent-Length: 1\r\n\r\n";
+        assert!(matches!(
+            parse(get, &keys, Some("reader")),
+            Ok(Action::Stats)
+        ));
+        assert!(matches!(parse(get, &keys, None), Ok(Action::Status(403))));
+        assert!(matches!(
+            parse(post, &keys, Some("reader")),
+            Ok(Action::Status(403))
+        ));
     }
     #[test]
     fn probe_charges_live_queue_and_removes_subscription() {

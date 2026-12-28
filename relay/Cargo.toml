@@ -27,3 +27,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 rcgen = "0.14.12"
 rumqttc-v5-next = { version = "0.35.0", features = ["websocket"] }
 tokio = { version = "1.55.1", features = ["test-util"] }
+
+[[example]]
+name = "load"
+test = true

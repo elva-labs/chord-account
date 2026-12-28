@@ -5,9 +5,14 @@ use std::{
 };
 use tokio::time::{Instant, sleep, timeout};
 
+pub const MAX_PEERS: usize = 2000;
+
 #[derive(Default)]
 pub struct State {
     pub router: Router,
+    pub rechecks: u64,
+    pub recheck_ms: u64,
+    pub entries: u64,
     revision: u64,
     last: Option<Instant>,
 }
@@ -132,6 +137,11 @@ impl<C: Check> Broker<C> {
             expiry: identity.expiry,
             checked,
         };
+        // The live health probe installs a temporary peer under this same lock.
+        if state.router.peers.len() >= MAX_PEERS && !state.router.peers.contains_key(&key) {
+            stats::count(&stats::CAPACITY);
+            return Err(0x88);
+        }
         state.router.install(key, g, grant, c.will)
     }
     fn snapshot(&self) -> Vec<(Entry, Generation)> {
@@ -170,6 +180,12 @@ impl<C: Check> Broker<C> {
             self.check.recheck(Recheck { entries: &entries }),
         )
         .await;
+        {
+            let mut s = self.state.lock().unwrap();
+            s.rechecks += 1;
+            s.recheck_ms += checked.elapsed().as_millis() as u64;
+            s.entries += batch.len() as u64;
+        }
         stats::count(&stats::RECHECK_COUNT);
         stats::RECHECK_MS.fetch_add(
             checked.elapsed().as_millis() as u64,
@@ -250,6 +266,8 @@ mod tests {
     use tokio::sync::Notify;
     const A: Id = Fixed([1; 16]);
     const D: Id = Fixed([2; 16]);
+    pub const MAX_PEERS: usize = 2000;
+
     #[derive(Default)]
     struct Fake {
         response: Mutex<Option<Decisions>>,
@@ -301,6 +319,38 @@ mod tests {
             decisions: vec![allowed],
         });
     }
+    #[tokio::test(start_paused = true)]
+    async fn full_broker_allows_takeover_only() {
+        let b = Broker::new(Fake::default());
+        let mut sessions = vec![b.admit(connect("valid")).await.unwrap()];
+        for n in 1..MAX_PEERS {
+            let key = (Fixed((n as u128).to_be_bytes()), D);
+            let mut s = b.state.lock().unwrap();
+            let g = s.router.begin(key);
+            sessions.push(
+                s.router
+                    .install(
+                        key,
+                        g,
+                        Grant {
+                            auth_time: 1,
+                            expiry: now() + 900,
+                            version: "1".into(),
+                            checked: Instant::now(),
+                        },
+                        connect("valid").will,
+                    )
+                    .unwrap(),
+            );
+        }
+        let mut extra = connect("valid");
+        extra.device = A;
+        assert!(matches!(b.admit(extra).await, Err(0x88)));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(b.admit(connect("valid")).await.is_ok());
+        assert_eq!(*sessions[0].stop.borrow(), 0x8e);
+    }
+
     #[tokio::test]
     async fn end_during_admit() {
         let b = Broker::new(Fake::default());

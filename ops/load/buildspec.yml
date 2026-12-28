@@ -1,0 +1,10 @@
+version: 0.2
+phases:
+  build:
+    commands:
+      - git clone --quiet --depth=1 --branch main https://github.com/elva-labs/chord-account.git source
+      - cd source
+      - rustup update stable --no-self-update
+      - cargo +stable build -j 2 --locked --release -p relay --example load
+      - python3 -m pip install --only-binary=:all: --require-hashes -r ops/release/requirements.txt
+      - ulimit -c 0 && ulimit -n 8192 && python3 ops/load/worker.py

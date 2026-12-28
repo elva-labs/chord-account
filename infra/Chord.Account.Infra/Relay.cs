@@ -87,7 +87,7 @@ internal sealed class Relay : Construct
             Attributes("ACCOUNT#*", AuthorizerAttributes));
 
         AllowTickets(Authorizer, settings);
-        Function? checkFunction = null;
+        ServiceFunction? checkFunction = null;
         if (settings.OwnRelay)
         {
             var parameter = $"/chord-account/{settings.Stage}/relay/check";
@@ -109,7 +109,7 @@ internal sealed class Relay : Construct
                 new[] { $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{parameter}" });
             Tags.Of(check.Function).Add(Notifications.CostTagKey, "relay-check");
             Tags.Of(check.Logs).Add(Notifications.CostTagKey, "relay-check");
-            checkFunction = check.Function;
+            checkFunction = check;
             _ = check.Function.AddFunctionUrl(new FunctionUrlOptions { AuthType = FunctionUrlAuthType.NONE });
         }
 
@@ -166,8 +166,9 @@ internal sealed class Relay : Construct
 
         if (checkFunction is not null)
         {
-            var server = new OwnRelay(Stack.Of(this), settings, zone, checkFunction, Alarms);
-            _ = new RelayMonitor(Stack.Of(this), settings, storage, server, DataEndpoint, Alarms, checkFunction);
+            var server = new OwnRelay(Stack.Of(this), settings, zone, checkFunction.Function, Alarms);
+            _ = new RelayLoad(Stack.Of(this), settings, storage, server, checkFunction);
+            _ = new RelayMonitor(Stack.Of(this), settings, storage, server, DataEndpoint, Alarms, checkFunction.Function);
         }
 
         Metric Iot(string name, string protocol) => new(new MetricProps
@@ -343,6 +344,7 @@ internal sealed class Relay : Construct
 
     private static void AllowSwitchRead(ServiceFunction reader, Storage storage, Settings settings)
     {
+        reader.Function.AddEnvironment("CHORD_RELAY_LOAD_STAGE", settings.Stage);
         reader.Function.AddEnvironment("CHORD_RELAY_OWN_HOST", $"link-1.{settings.Domain}");
         reader.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
             Attributes("RELAY", new[] { "pk", "sk", "destination", "revision" }));

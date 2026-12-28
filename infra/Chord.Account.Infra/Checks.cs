@@ -103,8 +103,15 @@ internal static partial class Checks
         var edge = Read(settings.EdgeStackName);
         var main = Read(settings.MainStackName);
 
+        Require(main.OfType("AWS::CodeBuild::Project").Count() == (settings.OwnRelay ? 1 : 0),
+            "only the dev relay has a load worker");
         if (settings.OwnRelay)
         {
+            var load = main.Single("AWS::CodeBuild::Project");
+            Require(settings.Stage == "dev" && Text(load["ConcurrentBuildLimit"]) == "1"
+                && Text(load["TimeoutInMinutes"]) == "1620" && Text(load["Source"]!["Type"]) == "NO_SOURCE"
+                && Text(load["LogsConfig"]!["CloudWatchLogs"]!["Status"]) == "DISABLED",
+                "one fixed dev worker holds the connections without build logs");
             var url = main.OfType("AWS::Lambda::Url").Single().Id;
             var outputs = Json(stacks[settings.MainStackName].TemplateFile)["Outputs"]!.ToJsonString();
             Require(!outputs.Contains(url, StringComparison.Ordinal), "no stack output exposes the check URL");
@@ -817,6 +824,7 @@ internal static partial class Checks
                 && api["CHORD_RELAY_COMMAND_PARAMETER"]?.ToString() == (settings.OwnRelay ? $"/chord-account/{settings.Stage}/relay/command" : null),
             "only stages with their own relay send commands");
         var shared = api.DeepClone().AsObject();
+        shared.Remove("CHORD_RELAY_LOAD_STAGE");
         shared.Remove("CHORD_RELAY_OWN_HOST");
         shared.Remove("CHORD_RELAY_TICKET_PARAMETER");
         shared.Remove("CHORD_RELAY_REQUIRE_TICKETS");
@@ -864,7 +872,7 @@ internal static partial class Checks
             {
                 "CHORD_ACCOUNT_TABLE", "CHORD_ISSUER", "CHORD_RELAY_HOST", "CHORD_RELAY_IOT_ARN",
                 "CHORD_RELAY_MIN_VERSION", "RUST_LOG",
-            }.Concat(settings.OwnRelay ? new[] { "CHORD_RELAY_OWN_HOST" } : Array.Empty<string>())
+            }.Concat(settings.OwnRelay ? new[] { "CHORD_RELAY_OWN_HOST", "CHORD_RELAY_LOAD_STAGE" } : Array.Empty<string>())
                 .Concat(settings.RelayTickets ? new[] { "CHORD_RELAY_TICKET_PARAMETER", "CHORD_RELAY_REQUIRE_TICKETS" } : Array.Empty<string>())
                 .Concat(relayAccounts is null ? Array.Empty<string>() : new[] { "CHORD_RELAY_ACCOUNTS" }).Order())
                 && Text(authorizer["CHORD_ISSUER"]) == $"https://{settings.Domain}/",
@@ -1221,6 +1229,31 @@ internal static partial class Checks
         if (settings.OwnRelay)
         {
             var parameter = $"arn:AWS::Partition:ssm:AWS::Region:AWS::AccountId:parameter/chord-account/{settings.Stage}/relay";
+            var control = Quoted("{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':'RELAY_LOAD'},"
+                + "'Null':{'dynamodb:LeadingKeys':'false'}}");
+            var readSwitch = AccountAttributes("'pk','sk','destination','revision'")
+                .Replace("ACCOUNT#*", "RELAY", StringComparison.Ordinal);
+            GitHubRole("LoadRunner", "chord-account-relay-load-dev", new[]
+            {
+                $"cloudformation:DescribeStacks {stack}",
+                "codebuild:BatchGetBuilds LoadProject",
+                "codebuild:StartBuild LoadProject " + Quoted("{'Null':{'codebuild:source.buildspec':'true',"
+                    + "'codebuild:source.location':'true','codebuild:environment.image':'true',"
+                    + "'codebuild:environment.environmentVariables.name':'true'}}"),
+                $"dynamodb:GetItem StorageAccountTableV2 {readSwitch}",
+                $"dynamodb:GetItem StorageAccountTableV2 {control}",
+                $"dynamodb:UpdateItem StorageAccountTableV2 {control}",
+                $"dynamodb:PutItem StorageAccountTableV2 {control}",
+                $"dynamodb:DeleteItem StorageAccountTableV2 {control}",
+            });
+            var worker = RoleGrants("LoadWorker");
+            Require(worker.Length == 9 && worker.Contains($"ssm:GetParameter {parameter}/stats")
+                && worker.Contains($"dynamodb:GetItem StorageAccountTableV2 {readSwitch}")
+                && worker.Contains($"dynamodb:UpdateItem StorageAccountTableV2 {control}")
+                && worker.Where(g => g.StartsWith("dynamodb:PutItem ", StringComparison.Ordinal)
+                    || g.StartsWith("dynamodb:DeleteItem ", StringComparison.Ordinal))
+                    .All(g => g.Contains("????", StringComparison.Ordinal)),
+                "the load worker can write only synthetic accounts and the load lease");
             GitHubRole("OwnRelease", settings.Staged("chord-account-relay-release"), new[]
             {
                 "acm:ExportCertificate OwnCertificate", "lambda:GetFunctionUrlConfig RelayCheckFunction",
@@ -1230,6 +1263,7 @@ internal static partial class Checks
                 $"ssm:GetParameter {parameter}/check", $"ssm:GetParameter {parameter}/command",
                 $"ssm:PutParameter {parameter}/check", $"ssm:PutParameter {parameter}/command",
                 $"ssm:PutParameter {parameter}/ssh-until", "sns:GetTopicAttributes RelayAlarms",
+                $"ssm:GetParameter {parameter}/stats", $"ssm:PutParameter {parameter}/stats",
                 $"ssm:GetParameter {parameter}/ticket", $"ssm:PutParameter {parameter}/ticket",
             });
             GitHubRole("WatchOperator", settings.Staged("chord-account-relay-switch"),

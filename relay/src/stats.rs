@@ -47,6 +47,35 @@ pub fn count(event: &AtomicU64) {
     event.fetch_add(1, Relaxed);
 }
 
+/// Only aggregate service and host counters are available to the load reader.
+pub(crate) fn snapshot(state: &std::sync::Mutex<crate::policy::State>) -> std::io::Result<String> {
+    use crate::{router::GLOBAL, stream::invalid};
+    use std::{fs, sync::LazyLock, time::Instant};
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    let elapsed = START.elapsed().as_millis();
+    let mut network = [0u64; 2];
+    for line in fs::read_to_string("/proc/net/dev")?.lines().skip(2) {
+        let (name, counts) = line.split_once(':').ok_or_else(invalid)?;
+        if name.trim() != "lo" {
+            let mut fields = counts.split_whitespace();
+            for (dest, skip) in network.iter_mut().zip([0, 7]) {
+                *dest += fields
+                    .nth(skip)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .ok_or_else(invalid)?;
+            }
+        }
+    }
+    let memory = crate::server::memory_bytes().ok_or_else(invalid)?;
+    let s = state.lock().unwrap();
+    Ok(serde_json::json!({
+        "uptime_ms": elapsed, "in": network[0], "out": network[1],
+        "memory": memory, "rechecks": s.rechecks, "recheck_ms": s.recheck_ms, "entries": s.entries,
+        "open": s.router.peers.len(), "queue": GLOBAL - s.router.global.available_permits(),
+    })
+    .to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
