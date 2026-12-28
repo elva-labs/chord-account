@@ -82,6 +82,10 @@ fn socket(
         .set_keep_alive(KEEP_ALIVE_SECONDS)
         .set_session_expiry_interval(Some(0))
         .set_max_packet_size(Some(245760))
+        // The client sets aside a slot for each publish that may wait for its
+        // acknowledgement: 16 MB a connection at the default of 65,535. Only
+        // one publish a connection is acknowledged at all.
+        .set_outgoing_inflight_upper_limit(10)
         .set_credentials(format!("?v={}", plan.version), c.password)
         .set_last_will(LastWill::new(
             Topic::All { account, from }.to_string(),
