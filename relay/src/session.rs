@@ -257,8 +257,15 @@ pub async fn run<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         result = traffic => match result {
             Ok(will) => { close_ws = ws; will }
             Err(e) => {
-                crate::stats::count(&crate::stats::LOSS);
-                close_ws = ws && e.kind() == io::ErrorKind::ConnectionAborted;
+                // The reader can find the session removed before this task
+                // sees the stop, which is set by then and says why.
+                let stopped = *session.stop.borrow();
+                if stopped == 0 {
+                    crate::stats::count(&crate::stats::LOSS);
+                    close_ws = ws && e.kind() == io::ErrorKind::ConnectionAborted;
+                } else {
+                    reason = Some(stopped);
+                }
                 true
             }
         }
@@ -632,5 +639,74 @@ mod tests {
             .await;
             assert!(see.queue.try_recv().is_err(), "{what}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_packet_read_during_a_takeover_still_gets_the_reason() {
+        use std::{
+            pin::Pin,
+            sync::Arc,
+            task::{Context, Poll},
+        };
+        use tokio::{io::ReadBuf, sync::Semaphore};
+        // Takes the device over from inside the read that brings a PINGREQ,
+        // after this turn has already looked for a stop.
+        struct Replaced<'a>(&'a Mutex<State>, Key, bool);
+        impl AsyncRead for Replaced<'_> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.2 {
+                    return Poll::Pending;
+                }
+                self.2 = true;
+                self.0.lock().unwrap().router.remove(self.1, 0x8e, true);
+                buf.put_slice(&[0xc0, 0]);
+                Poll::Ready(Ok(()))
+            }
+        }
+        let state = Mutex::new(State::default());
+        let key = (NO_SESSION, NO_SESSION);
+        let session = {
+            let router = &mut state.lock().unwrap().router;
+            let g = router.begin(key);
+            let grant = Grant {
+                auth_time: 0,
+                expiry: u64::MAX,
+                version: "1".into(),
+                checked: Instant::now(),
+            };
+            let will = FrameHeader {
+                kind: FrameKind::Gone,
+                session: NO_SESSION,
+                counter: 1,
+            };
+            router.install(key, g, grant, will).unwrap()
+        };
+        let (controls, rx) = mpsc::channel(100);
+        let budget = Arc::new(Semaphore::new(1 << 20));
+        let (w, mut client) = tokio::io::duplex(64);
+        run(
+            Input::new(
+                tokio::io::BufReader::new(Replaced(&state, key, false)),
+                false,
+                controls,
+                budget.clone(),
+                budget,
+            ),
+            w,
+            rx,
+            session,
+            &state,
+        )
+        .await;
+        let mut sent = Vec::new();
+        client.read_to_end(&mut sent).await.unwrap();
+        assert_eq!(
+            sent,
+            [packet::connack(0).as_slice(), &[0xe0, 2, 0x8e, 0]].concat()
+        );
     }
 }
