@@ -34,16 +34,19 @@ def validated(reply):
     block, = (item for item in message["content"] if set(item) != {"reasoningContent"})
     if message["role"] != "assistant" or set(block) != {"text"} or len(block["text"]) > 1024:
         raise ValueError()
-    words = json.loads(block["text"], object_pairs_hook=unique)
+    # A mail subject is ASCII, and a model may fence its JSON or use typographic signs.
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", block["text"].strip())
+    text = text.translate({0x2018: "'", 0x2019: "'", 0x2013: "-", 0x2014: "-"})
+    words = json.loads(text, object_pairs_hook=unique)
     if not isinstance(words, dict) or set(words) != FIELDS:
         raise ValueError()
     for value in words.values():
         if (not isinstance(value, str) or not 1 <= len(value) <= 200
-                or not re.fullmatch(r"[a-zA-Z ,.!?;:()'’\-]+", value)
+                or not re.fullmatch(r"[a-zA-Z ,.!?;:()'\-]+", value)
                 or not re.search("[a-zA-Z]", value)
                 or re.search(r"\.\w|:\S|\b(?:https?|www|mailto|ftp)\b", value, re.I)):
             raise ValueError()
-        if re.search(r"\bI (?:cannot|can['’]t|am unable to) (?:help|assist|comply|provide|fulfill)\b", value, re.I):
+        if re.search(r"\bI (?:cannot|can't|am unable to) (?:help|assist|comply|provide|fulfill)\b", value, re.I):
             raise PermissionError()
     return words
 

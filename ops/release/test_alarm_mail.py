@@ -202,6 +202,13 @@ class Forward(unittest.TestCase):
         with self.assertRaises(ValueError):
             forward.validated(reply)
 
+    def test_typographic_signs_and_a_fence_become_an_ascii_subject(self):
+        reply = self.reply()
+        block = reply["output"]["message"]["content"][-1]
+        words = dict(json.loads(block["text"]), subject="The relay\u2019s checks \u2013 failing")
+        block["text"] = "```json\n" + json.dumps(words, ensure_ascii=False) + "\n```"
+        self.assertEqual(forward.validated(reply)["subject"], "The relay's checks - failing")
+
     @patch.dict(os.environ, STAGE="dev")
     def test_global_input_is_closed_for_each_message_family(self):
         model = Mock()
