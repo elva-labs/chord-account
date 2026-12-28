@@ -2150,6 +2150,7 @@ Nothing that leads the sweep to an object comes due while a URL to put that obje
 
 ### Other tables
 
+- **The alarm mail table**, keyed by a string `category`, holds the [delivery identifiers and daily counts](#alarm-mail).
 - **The issuer's OpenIddict table**, with the key schema and indexes the `Community.OpenIddict.AmazonDynamoDB` package defines, holding applications, scopes, authorizations and token entries.
 - **The issuer's key table**, keyed by a string `id`, holding the Data Protection key ring, readable only by the issuer. Each item is one element of the ring: its name in `id` and its XML in `xml`, with the key's secret wrapped by KMS `Encrypt` under the encryption context `purpose = chord-issuer-data-protection`. The issuer reads the table with `Scan`. The first key comes to exist when the first instance finds the ring empty: it stores the key under the fixed `id` `first-key` with `PutItem` on `attribute_not_exists(id)`, so of instances that start on an empty ring at once only one key is stored, and each instance takes that key once it reads the ring again. Later keys are stored under their own names.
 
@@ -2201,6 +2202,14 @@ A request reaches the issuer at its HTTP API's own host, because CloudFront send
 API Gateway reads the issuer's discovery document and key set at the domain when it creates or updates the JWT authorizer, and refuses the authorizer when they do not answer. A stack dependency orders creation but does not wait for a new distribution or new records to answer, so the main stack holds a custom resource that waits, after the distribution and the records, until the issuer answers at the domain: the discovery document names the issuer, its key set is under the issuer's URL, and the key set holds a key. It waits up to 12 minutes, and fails at once when the document names an address elsewhere. The authorizer depends on it.
 
 Nothing is deployed from a laptop. The Deploy workflow builds the API and the issuer and deploys both stacks from `main` once the repository's variables are set; the [deploy notes](deploy.md) list them and what the AWS account needs. A dev stage, a second deployment in an AWS account of its own, is deployed from any branch by a workflow started by hand; it shares only the GitHub App with production, and the deploy notes say how it is set up.
+
+### Alarm mail
+
+Each stage has a single email subscription on its edge budget topic. The stage’s three alarm topics and two budget inputs invoke one Lambda function in us-east-1. The function publishes only to that stage’s email topic. Its own delivery alarm publishes there directly. Failed asynchronous invocations go to a dead-letter queue. The [deployment checks](deploy.md#alarm-mail) verify the subscriptions and invocation permissions.
+
+For alarm mail alone, the function may send a recognised category, stage, state, UTC time and bounded numeric metric fields to Amazon Ergo 1.0 through the global inference profile in Stockholm. Processing may take place outside the EU. The request excludes raw message text, alarm names, dimensions, log lines, identifiers and user data. The model supplies short wording, likely impact and action. Code supplies the stage, identities, timestamps, state, figures and destinations. A reply outside the schema, an unavailable model or an exhausted allowance gives plain mail. A separate DynamoDB table counts attempts per UTC day with a conditional increment before each call. The count expires after the next day.
+
+Every state change gets its own mail. Relay moves and daily reminders use fixed wording and bypass the model. The same table records SNS message identifiers. A conditional write claims one identifier for a minute and successful publication extends its expiry to thirty days to cover delivery retries. The expiry doubles as the table TTL. A table outage allows delivery, so duplicates are possible.
 
 ## Threats
 

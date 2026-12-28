@@ -2,16 +2,25 @@ name: Check alarm mail
 
 on:
   workflow_call:
-    inputs:
-      stage:
-        required: true
-        type: string
     secrets:
       AWS_ACCOUNT_ID:
         required: true
       ALARM_EMAIL:
         required: true
+    inputs:
+      stage:
+        required: true
+        type: string
   workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [check, test, renew]
+        default: check
+      stage:
+        type: choice
+        options: [prod, dev]
+        default: prod
   schedule:
     - cron: '23 7 * * 1'
 
@@ -26,7 +35,6 @@ jobs:
       fail-fast: false
       matrix:
         stage: ${{ fromJSON(inputs.stage && format('["{0}"]', inputs.stage) || '["prod","dev"]') }}
-    continue-on-error: ${{ inputs.stage != '' }}
     runs-on: ubuntu-26.04
     environment: ${{ matrix.stage }}
     env:
@@ -45,9 +53,10 @@ jobs:
           aws-region: eu-north-1
           allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
           mask-aws-account-id: true
-      - name: Renew missing subscriptions
+      - name: Verify all five inputs
         env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
           ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
           STAGE: ${{ matrix.stage }}
-          STRICT: ${{ github.event_name == 'schedule' }}
+          ACTION: ${{ github.event_name == 'workflow_dispatch' && inputs.action || 'check' }}
         run: python3 ops/alarm_mail.py

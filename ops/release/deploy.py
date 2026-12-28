@@ -284,8 +284,14 @@ def main(action):
         firewall(api, name)
         return
     if action == "subscription":
-        attrs = boto3.client("sns").get_topic_attributes(TopicArn=outputs["RelayAlarmTopic"])["Attributes"]
-        if int(attrs["SubscriptionsConfirmed"]) < 1:
+        local = boto3.client("sns").list_subscriptions_by_topic(TopicArn=outputs["RelayAlarmTopic"])
+        path = any(s["Protocol"] == "lambda" and s["Endpoint"] == outputs["MailForwarder"]
+                   and s["SubscriptionArn"].startswith("arn:") for s in local["Subscriptions"])
+        central = boto3.client("sns", region_name="us-east-1").list_subscriptions_by_topic(
+            TopicArn=outputs["CentralTopic"])
+        path = path and any(s["Protocol"] == "email" and s["SubscriptionArn"].startswith("arn:")
+                            for s in central["Subscriptions"])
+        if not path:
             with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                 print("unconfirmed=true", file=output)
         return

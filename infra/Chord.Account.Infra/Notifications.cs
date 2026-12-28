@@ -190,6 +190,7 @@ internal sealed class Notifications : Construct
             TreatMissingData = TreatMissingData.NOT_BREACHING,
         });
         deadLetters.AddAlarmAction(new SnsAction(alarms));
+        deadLetters.AddOkAction(new SnsAction(alarms));
         ErrorAlarm(this, "SenderErrorsAlarm", Sender, "the notification sender", alarms);
 
         // The sender finishes with a message a provider refused, so a broken trust fails no invocation and fills no
@@ -220,6 +221,7 @@ internal sealed class Notifications : Construct
             TreatMissingData = TreatMissingData.NOT_BREACHING,
         });
         refusedAlarm.AddAlarmAction(new SnsAction(alarms));
+        refusedAlarm.AddOkAction(new SnsAction(alarms));
     }
 
     /// <summary>The attributes the stop switch's workflow writes: the keys and the switch.</summary>
@@ -267,6 +269,7 @@ internal sealed class Notifications : Construct
             TreatMissingData = TreatMissingData.NOT_BREACHING,
         });
         alarm.AddAlarmAction(new SnsAction(topic));
+        alarm.AddOkAction(new SnsAction(topic));
     }
 
     /// <summary>
@@ -274,7 +277,7 @@ internal sealed class Notifications : Construct
     /// cost passes 80% of 50 dollars and when its forecast passes all of it. The tag counts only once it is activated
     /// as a cost allocation tag in the AWS account's billing settings.
     /// </summary>
-    public static void Budget(Construct scope, Settings settings)
+    public static Topic Budget(Construct scope, Settings settings)
     {
         var topic = Relay.BudgetTopic(scope, "NotificationBudgetTopic", settings, "Chord account: the notifications' budget");
         _ = new CfnBudget(scope, "NotificationBudget", new CfnBudgetProps
@@ -296,6 +299,7 @@ internal sealed class Notifications : Construct
                 Relay.BudgetNotification("FORECASTED", 100, topic),
             },
         });
+        return topic;
     }
 
     private static Dictionary<string, object> Attributes(string[] leadingKeys, string[] attributes) => new()

@@ -288,7 +288,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - run: |
-          echo "::error::Installation verified. Confirm the relay alarm subscription by email."
+          echo "::error::Installation verified. Check the stage email and relay forwarder subscriptions."
           exit 1
 
   alarm-mail:

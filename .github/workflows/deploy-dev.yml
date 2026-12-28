@@ -115,8 +115,8 @@ jobs:
         working-directory: .
       - name: Require the variables
         run: |
-          if [[ "$OWN_RELAY" == true && "${{ secrets.ALARM_EMAIL == '' }}" == true ]]; then
-            echo "::error::Set ALARM_EMAIL before enabling the relay."
+          if [[ "${{ secrets.ALARM_EMAIL == '' }}" == true ]]; then
+            echo "::error::The dev ALARM_EMAIL secret is required."
             exit 1
           fi
           if [[ "${{ inputs.rebuild }}" == true && "$OWN_RELAY" != true ]]; then exit 1; fi
@@ -277,7 +277,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - run: |
-          echo "::error::Installation verified. Confirm the relay alarm subscription by email."
+          echo "::error::Installation verified. Check the stage email and relay forwarder subscriptions."
           exit 1
 
   alarm-mail:

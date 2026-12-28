@@ -28,7 +28,7 @@ internal sealed class Relay : Construct
     public const int ConnectQuota = 100;
 
     public Relay(Construct scope, string id, Settings settings, Storage storage, string issuerUrl, IHostedZone zone,
-        string codePath)
+        string codePath, string centralTopic)
         : base(scope, id)
     {
         var stack = Stack.Of(this);
@@ -168,12 +168,12 @@ internal sealed class Relay : Construct
 
         if (checkFunction is not null)
         {
-            var server = new OwnRelay(Stack.Of(this), settings, zone, checkFunction.Function, Alarms);
+            var server = new OwnRelay(Stack.Of(this), settings, zone, checkFunction.Function, Alarms, centralTopic);
             if (settings.Stage == "dev")
             {
                 _ = new RelayLoad(Stack.Of(this), settings, storage, server, checkFunction);
             }
-            _ = new RelayMonitor(Stack.Of(this), settings, storage, server, DataEndpoint, Alarms, checkFunction.Function);
+            _ = new RelayMonitor(Stack.Of(this), settings, storage, server, DataEndpoint, Alarms, checkFunction.Function, centralTopic);
         }
 
         Metric Iot(string name, string protocol) => new(new MetricProps
@@ -216,6 +216,7 @@ internal sealed class Relay : Construct
                 TreatMissingData = TreatMissingData.NOT_BREACHING,
             });
             alarm.AddAlarmAction(new SnsAction(Alarms));
+            alarm.AddOkAction(new SnsAction(Alarms));
         }
 
         // What the workflow that blocks or clears an account runs as.
@@ -412,9 +413,20 @@ internal sealed class Relay : Construct
     public static Topic Operators(Construct scope, string id, Settings settings, string name)
     {
         var topic = new Topic(scope, id, new TopicProps { DisplayName = name, EnforceSSL = true });
-        if (settings.AlarmEmail is { } email)
+        if (id == "BudgetTopic" && settings.AlarmEmail is { } email)
         {
-            topic.AddSubscription(new EmailSubscription(email));
+            if (settings.IsProduction)
+            {
+                topic.AddSubscription(new EmailSubscription(email));
+            }
+            else
+            {
+                // A fixed subscription identity for the stage, independent of any pending budget subscription.
+                _ = new CfnSubscription(scope, "StageAlarmEmail", new CfnSubscriptionProps
+                {
+                    TopicArn = topic.TopicArn, Protocol = "email", Endpoint = email,
+                });
+            }
         }
 
         return topic;
@@ -425,14 +437,15 @@ internal sealed class Relay : Construct
     /// passes 80% of the amount and when its forecast passes all of it. AWS Budgets is in us-east-1 alone, so the
     /// edge stack holds it, with a topic of its own.
     /// </summary>
-    public static void Budget(Construct scope, Settings settings)
+    public static Topic Budget(Construct scope, Settings settings)
     {
-        var topic = BudgetTopic(scope, "BudgetTopic", settings, "Chord account: the relay's budget");
+        var topic = BudgetTopic(scope, "RelayBudgetInput", settings, "Chord account: the relay's budget");
         _ = new CfnBudget(scope, "RelayBudget", new CfnBudgetProps
         {
             Budget = new CfnBudget.BudgetDataProperty
             {
-                BudgetName = settings.RelayName,
+                // Changing subscribers replaces the budget, so its name must change with them.
+                BudgetName = settings.Staged("chord-relay-mail"),
                 BudgetType = "COST",
                 TimeUnit = "MONTHLY",
                 BudgetLimit = new CfnBudget.SpendProperty { Amount = settings.RelayBudget, Unit = "USD" },
@@ -465,6 +478,7 @@ internal sealed class Relay : Construct
                 BudgetNotification("FORECASTED", 100, topic),
             },
         });
+        return topic;
     }
 
     /// <summary>A topic that notifies the operators, which AWS Budgets may publish to for the stack's account.</summary>

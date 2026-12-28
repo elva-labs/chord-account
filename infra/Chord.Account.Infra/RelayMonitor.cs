@@ -13,7 +13,7 @@ namespace Chord.Account.Infra;
 internal sealed class RelayMonitor : Construct
 {
     internal RelayMonitor(Construct scope, Settings settings, Storage storage, OwnRelay server,
-        string endpoint, Topic topic, Function check) : base(scope, "Watch")
+        string endpoint, Topic topic, Function check, string centralTopic) : base(scope, "Watch")
     {
         var table = storage.AccountTable;
         Function Worker(string name, string handler, int seconds)
@@ -76,7 +76,10 @@ internal sealed class RelayMonitor : Construct
         probe.AddEnvironment("DRAIN", drain.FunctionName);
         Allow(probe, "lambda:InvokeFunction", writer.FunctionArn);
         Allow(probe, "lambda:InvokeFunction", drain.FunctionArn);
-        Allow(probe, "sns:Publish sns:GetTopicAttributes", topic.TopicArn);
+        Allow(probe, "sns:Publish sns:ListSubscriptionsByTopic", topic.TopicArn);
+        probe.AddEnvironment("FORWARDER", AlarmDelivery.Arn(settings));
+        Allow(probe, "sns:ListSubscriptionsByTopic", centralTopic);
+        probe.AddEnvironment("CENTRAL", centralTopic);
         var served = $"/chord-account/{settings.Stage}/relay/served";
         var marker = $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{served}";
         writer.AddEnvironment("SERVED", served);
@@ -113,6 +116,7 @@ internal sealed class RelayMonitor : Construct
                 TreatMissingData = heartbeat ? TreatMissingData.BREACHING : TreatMissingData.NOT_BREACHING,
             });
             alarm.AddAlarmAction(new SnsAction(topic));
+            alarm.AddOkAction(new SnsAction(topic));
         }
         var minute = new MetricOptions { Period = Duration.Minutes(1), Statistic = "Sum" };
         Watch("Heartbeat", probe.MetricInvocations(minute), heartbeat: true);

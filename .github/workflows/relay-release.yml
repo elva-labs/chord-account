@@ -177,5 +177,5 @@ jobs:
       - name: Require confirmed relay mail
         if: steps.subscription.outputs.unconfirmed == 'true' && github.workflow != 'Deploy dev' && github.workflow != 'Deploy'
         run: |
-          echo "::error::Installation verified. Confirm the relay alarm subscription by email."
+          echo "::error::Installation verified. Check the stage email and relay forwarder subscriptions."
           exit 1

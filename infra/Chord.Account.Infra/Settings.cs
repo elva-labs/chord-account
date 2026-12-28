@@ -249,6 +249,9 @@ internal sealed partial record Settings(
 
     public string EdgeStackName => Staged("ChordAccountEdge");
 
+    public string BudgetArn(string prefix) =>
+        $"arn:{Aws.PARTITION}:sns:{EdgeRegion}:{Aws.ACCOUNT_ID}:{EdgeStackName}-{prefix}*";
+
     public string MainStackName => Staged("ChordAccount");
 
     /// <summary>

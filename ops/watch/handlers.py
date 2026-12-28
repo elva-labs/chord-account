@@ -205,9 +205,18 @@ def served():
         return False
 
 
+def subscribed(api, topic, protocol, endpoint=None):
+    return any(item["Protocol"] == protocol and item["SubscriptionArn"].startswith("arn:")
+               and (endpoint is None or item["Endpoint"] == endpoint)
+               for item in api.list_subscriptions_by_topic(TopicArn=topic)["Subscriptions"])
+
+
+def forwarding():
+    return subscribed(client("sns"), ENV["TOPIC"], "lambda", ENV["FORWARDER"])
+
+
 def confirmed():
-    attributes = client("sns").get_topic_attributes(TopicArn=ENV["TOPIC"])["Attributes"]
-    return int(attributes["SubscriptionsConfirmed"]) > 0
+    return forwarding() and subscribed(client("sns", region_name="us-east-1"), ENV["CENTRAL"], "email")
 
 
 def run(event, metrics):
@@ -291,20 +300,25 @@ def run(event, metrics):
 
     changed = False
     if due:
+        # A failed lookup must not prevent a publish. Only returns require central confirmation.
         try:
-            if confirmed():
-                for entry in due:
-                    client("sns").publish(TopicArn=ENV["TOPIC"], Subject=f"Chord relay {ENV['STAGE']}",
-                                          Message=message(ENV["STAGE"], entry[:3], cost))
-                    mail.remove(entry)
-                    changed = True
-            else:
-                # No publish was attempted. Check for confirmation next minute.
-                for entry in due:
-                    del entry[3:]
-                changed = True
+            ready = forwarding()
         except Exception:
-            pass
+            ready = True
+        for entry in due:
+            if not ready:
+                del entry[3:]
+                changed = True
+                continue
+            try:
+                since = entry[2] if entry[0] == "daily" else entry[1]
+                detail = message(ENV["STAGE"], entry[:3], cost).split(" ", 2)[2]
+                client("sns").publish(TopicArn=ENV["TOPIC"], Message=json.dumps(dict(
+                    move=entry[0], detail=detail, since=datetime.fromtimestamp(since, timezone.utc).isoformat())))
+                mail.remove(entry)
+                changed = True
+            except Exception:
+                pass
     if mail:
         metrics["MailPending"] = 1
     if state.get("drain"):
