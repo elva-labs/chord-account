@@ -305,11 +305,11 @@ Three CloudWatch alarms on IoT's publish and connect rates are $0.10 each, $0.30
 
 ### Alarm mail
 
-[Alarm mail](deploy.md#alarm-mail) adds a CloudWatch metric math alarm per stage. At $0.10 per standard metric, four metrics cost $0.40 a month per stage before free allowances. The totals exclude this. SNS delivery, Lambda invocations, DynamoDB requests for five-minute windows and SQS dead letters should cost less than a cent each at a few hundred notices a month.
+[Alarm mail](deploy.md#alarm-mail) adds a CloudWatch metric math alarm per stage. At $0.10 per standard metric, four metrics cost $0.40 a month per stage before free allowances. The totals exclude this. SNS delivery, Lambda invocations, DynamoDB requests for delivery identifiers and call counts and SQS dead letters should cost less than a cent each at a few hundred notices a month.
 
-[Amazon Ergo 1.0 on the global profile](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html) costs $1 per million input tokens and $3 per million output tokens, including reasoning. At 100 calls per stage per month with 400 input and 300 output tokens each, inference costs $0.13 per stage.
+[Amazon Ergo 1.0 on the global profile](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html) costs $1 per million input tokens and $3 per million output tokens, including reasoning. At 100 calls per stage per month with 400 input and 1,000 output tokens each, estimated inference costs are $0.34 per stage, or $0.68 for both.
 
-The forwarder reserves each attempt before calling, including failures. At 20 attempts per UTC day for 31 days, each stage can make 620 calls. At the full 512 output tokens each that is 317,440 output tokens, or $0.95232. The prompt, schema and event together are limited to 1,024 UTF-8 bytes. Allowing 1,536 input tokens per call including formatting gives a worst-case estimate of **$1.91 per stage** rounded up, or **$3.81 across both stages**. Bedrock does not support counting tokens in advance for this model. The input allowance is a costing assumption, so the estimate is not a billing limit. These figures exclude the fixed monitoring costs above.
+The forwarder reserves each attempt before calling, including failures. At 10 attempts per UTC day for 31 days, each stage can make 310 calls. At the full 8,192 output tokens each that is 2,539,520 output tokens, or $7.61856. The prompt and event together are limited to 1,024 UTF-8 bytes. Allowing 1,536 input tokens per call including formatting gives a worst-case estimate of **$8.10 per stage** rounded up, or **$16.19 across both stages**. Bedrock does not support counting tokens in advance for this model. The input allowance is a costing assumption, so the estimate is not a billing limit. These figures exclude the fixed monitoring costs above.
 
 ## A relay on Lightsail
 

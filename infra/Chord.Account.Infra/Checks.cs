@@ -161,9 +161,12 @@ internal static partial class Checks
                 Render(p["Endpoint"]) == $"arn:AWS::Partition:lambda:us-east-1:AWS::AccountId:function:{AlarmDelivery.Name(settings)}"),
             "every input invokes the stage forwarder");
         Require(edge.Named("MailForwarder")["Properties"]!["DeadLetterConfig"] != null
+            && Text(edge.Named("MailForwarder")["Properties"]!["Timeout"]) == "60"
             && Text(edge.Named("MailForwarderEventInvokeConfig")["Properties"]!["MaximumRetryAttempts"]) == "2",
             "mail retries and has a dead-letter queue");
         Require(edge.Resources["BudgetTopic70908724"]?["Type"]?.ToString() == "AWS::SNS::Topic"
+            && edge.Named("MailTrouble")["Properties"]!["Metrics"]!.AsArray()
+                .Any(metric => metric?["MetricStat"]?["Metric"]?["MetricName"]?.ToString() == "NumberOfMessagesSent")
             && Render(edge.Named("MailTrouble")["Properties"]!["AlarmActions"]!.AsArray().Single()) == "BudgetTopic",
             "the stage delivery alarm bypasses the forwarder on the existing topic");
         var topicPolicy = Statements(edge.Named("BudgetTopicPolicy")["Properties"]!).ToList();

@@ -31,6 +31,18 @@ class AlarmMail(unittest.TestCase):
             alarm_mail.aws("eu-north-1", "sns", "subscribe", Endpoint="private@example.invalid")
         self.assertFalse(request.exists())
 
+    @patch.object(alarm_mail, "aws")
+    def test_extra_email_report_is_private(self, aws):
+        for protocol, endpoint in [("email", "address"), ("lambda", "worker")]:
+            for extra in ("email", "email-json"):
+                aws.return_value = {"Subscriptions": [
+                    dict(Protocol=protocol, Endpoint=endpoint, SubscriptionArn="arn:aws:sns:region:stage:sub"),
+                    dict(Protocol=extra, Endpoint="private", SubscriptionArn="PendingConfirmation")]}
+                with contextlib.redirect_stdout(io.StringIO()) as log:
+                    self.assertTrue(alarm_mail.subscribed("arn:aws:sns:region:stage", protocol, endpoint))
+                self.assertIn("::warning::", log.getvalue())
+                self.assertNotIn("private", log.getvalue())
+
     @patch.dict(os.environ, AWS_ACCOUNT_ID="owner")
     @patch.object(alarm_mail, "outputs")
     @patch.object(alarm_mail, "aws")
@@ -63,14 +75,20 @@ class AlarmMail(unittest.TestCase):
 
     @patch.object(alarm_mail, "outputs")
     @patch.object(alarm_mail, "aws")
+    @patch.dict(os.environ, AWS_ACCOUNT_ID="owner")
     def test_only_manual_renewal_requests_confirmation(self, aws, outputs):
         topic = "arn:aws:sns:us-east-1:owner:central"
-        outputs.return_value = {"CentralTopic": topic}
-        aws.return_value = {"Subscriptions": [dict(Protocol="email", Endpoint="address",
-                                                   SubscriptionArn="PendingConfirmation")]}
-        with self.assertRaises(SystemExit):
+        topics = [f"arn:aws:sns:region:owner:input{i}" for i in range(5)]
+        outputs.return_value = {"CentralTopic": topic, "AlarmTopics": ",".join(topics[:3]),
+                                "BudgetInputs": ",".join(topics[3:])}
+        pending = {"Subscriptions": [dict(Protocol="email", Endpoint="address",
+                                         SubscriptionArn="PendingConfirmation")]}
+        aws.side_effect = [pending] + [{"Subscriptions": []}] * 4 + [pending, pending, {}]
+        with contextlib.redirect_stdout(io.StringIO()) as log, self.assertRaisesRegex(SystemExit, "Confirm"):
             alarm_mail.check("dev", "check")
-        self.assertEqual(aws.call_count, 1)
+        self.assertIn("::warning::", log.getvalue())
+        self.assertEqual(aws.call_count, 6)
+        self.assertTrue(all(call.args[2] == "list-subscriptions-by-topic" for call in aws.call_args_list))
         with contextlib.redirect_stdout(io.StringIO()):
             alarm_mail.check("dev", "renew")
         aws.assert_called_with("us-east-1", "sns", "subscribe", TopicArn=topic,
@@ -97,29 +115,28 @@ class AlarmMail(unittest.TestCase):
                 self.assertEqual(output.read_text(), "unconfirmed=true\n" if count == "0" else "")
 
 
-@patch.dict(os.environ, STAGE="prod", TABLE="windows", CENTRAL="target", MAIL_PROFILE="global.fixture")
+@patch.dict(os.environ, STAGE="prod", TABLE="mail", CENTRAL="target", MAIL_PROFILE="global.fixture")
 class Forward(unittest.TestCase):
     def record(self, message, source="RelayAlarms"):
         return dict(TopicArn="topic:" + source, MessageId="id", Timestamp="2026-01-01T10:00:00Z",
                     Message=message if isinstance(message, str) else json.dumps(message))
 
-    def test_moves_and_notices_bypass_cooldown(self):
+    def test_moves_and_reminders_bypass_model(self):
         db, sns = Mock(), Mock()
         model = Mock()
-        for kind in ("iot", "own"):
+        for kind in ("iot", "own", "daily"):
             record = self.record(dict(move=kind, detail="health"))
             forward.deliver(record, db, sns, 1, model)
-            forward.deliver(record, db, sns, 2, model)
-        self.assertEqual(sns.publish.call_count, 4)
+        self.assertEqual(sns.publish.call_count, 3)
         self.assertEqual(sns.publish.call_args_list[0].kwargs["Subject"], "[production] Relay: failed over to IoT Core")
-        db.update_item.assert_not_called()
+        self.assertIn("still on IoT Core", sns.publish.call_args.kwargs["Subject"])
         model.assert_not_called()
 
     def test_no_message_headers_or_links(self):
         text = "Watch\r\nBcc: other@invalid https://host.invalid www.example.invalid"
         for message in (text, dict(AlarmName=text, NewStateValue="ALARM", NewStateReason=text),
                         dict(move="iot", detail=text)):
-            title, body, _ = forward.render(self.record(message))
+            title, body = forward.render(self.record(message))
             self.assertNotIn("Watch", title)
             self.assertIn("Watch", body)
             for unsafe in ("Bcc:", "@", "://", ".invalid", "\r"):
@@ -127,32 +144,27 @@ class Forward(unittest.TestCase):
         self.assertIn("forecast", forward.render(self.record("forecast", "NotificationBudgetTopic"))[0])
         self.assertIn("TEST", forward.render(self.record("CHORD_ALARM_MAIL_TEST"))[0])
 
-    def test_alarm_window_does_not_swallow_retries_or_recovery(self):
-        db, sns = Mock(), Mock()
-        db.exceptions.ConditionalCheckFailedException = ValueError
-        windows = iter([None, None, None, ValueError(), None, None])
-        def update(**request):
-            if "attempts" in request["UpdateExpression"]:
-                raise ValueError()
-            outcome = next(windows)
-            if outcome:
-                raise outcome
-        db.update_item.side_effect = update
+    def test_failed_publication_releases_claim_and_table_failure_allows_delivery(self):
+        db, sns, model = Mock(), Mock(), Mock()
+        record = self.record(self.examples[0])
+        model.return_value.converse.return_value = self.reply()
         sns.publish.side_effect = [RuntimeError(), None, None]
-        record = self.record(dict(AlarmName="Check", NewStateValue="ALARM"))
         with self.assertRaises(RuntimeError):
-            forward.deliver(record, db, sns, 1)
-        forward.deliver(record, db, sns, 2)
-        forward.deliver(self.record(dict(AlarmName="CheckErrors", NewStateValue="ALARM")), db, sns, 3)
-        forward.deliver(self.record(dict(AlarmName="Check", NewStateValue="OK")), db, sns, 4)
+            forward.deliver(record, db, sns, 1, model)
+        self.assertEqual(db.update_item.call_args.kwargs["ExpressionAttributeValues"][":end"], {"N": "0"})
+        forward.deliver(record, db, sns, 2, model)
+        db.update_item.side_effect = RuntimeError()
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            forward.deliver(record, db, sns, 3, model)
+        self.assertEqual(log.getvalue(), "error\n")
         self.assertEqual(sns.publish.call_count, 3)
-        self.assertIn("recovered", sns.publish.call_args.kwargs["Subject"])
+        self.assertIn("Written without the model (error).", sns.publish.call_args.kwargs["Message"])
 
     examples = json.loads(Path(__file__).with_name("mail_examples.json").read_text())
 
     def reply(self, **changes):
         words = dict(subject="Connection checks are failing", explanation="The check did not succeed",
-                     meaning="Connections may be delayed", action="Review service health", group="availability")
+                     meaning="Connections may be delayed", action="Review service health")
         words.update(changes)
         return {"stopReason": "end_turn", "output": {"message": {
             "role": "assistant", "content": [{"text": json.dumps(words)}]}}}
@@ -167,18 +179,14 @@ class Forward(unittest.TestCase):
         forward.deliver(self.record(event), Mock(), sns, 1, model)
         call = model.return_value.converse.call_args.kwargs
         self.assertEqual(call["modelId"], "global.fixture")
-        self.assertEqual(call["inferenceConfig"], {"maxTokens": 512})
-        output = call["outputConfig"]["textFormat"]
-        self.assertEqual(output["type"], "json_schema")
-        schema = json.loads(output["structure"]["jsonSchema"]["schema"])
-        self.assertFalse(schema["additionalProperties"])
-        self.assertEqual(set(schema["required"]), {"subject", "explanation", "meaning", "action", "group"})
-        self.assertEqual(schema["properties"]["group"]["enum"], list(forward.GROUPS))
+        self.assertEqual(call["inferenceConfig"], {"maxTokens": 8192})
+        self.assertNotIn("outputConfig", call)
+        self.assertIn("JSON", call["system"][0]["text"])
         self.assertEqual(json.loads(call["messages"][0]["content"][0]["text"]), {
             "category": "connection check errors", "state": "ALARM", "stage": "prod",
             "since": "2026-12-19 13:42:00 UTC", "metrics": {"Threshold": 1}})
         mail = sns.publish.call_args.kwargs
-        self.assertEqual(mail["Subject"], "[production] Relay: Connection checks are failing")
+        self.assertEqual(mail["Subject"], "[production] ALARM Relay: Connection checks are failing")
         for value in ("WatchCheckErrors", "ALARM", "13:42:00 UTC", "Threshold 1", "Connections may be delayed"):
             self.assertIn(value, mail["Message"])
 
@@ -197,11 +205,12 @@ class Forward(unittest.TestCase):
     @patch.dict(os.environ, STAGE="dev")
     def test_global_input_is_closed_for_each_message_family(self):
         model = Mock()
+        model.return_value.converse.return_value = self.reply()
         private = "private@invalid arn:aws:logs: 192.0.2.1"
         for message, source, category, state in [
             (dict(move="warning", detail="memory limit " + private, since=private),
              "RelayAlarms", "memory limit", "warning"),
-            (dict(move="daily", detail=private), "RelayAlarms", "metered relay fallback", "reminder"),
+            ("CHORD_ALARM_MAIL_TEST", "RelayAlarms", "alarm mail test", "test"),
             ("forecast " + private, "NotificationBudgetTopic", "Notifications budget", "forecast"),
             (private, "RelayBudgetInput", "Relay budget", "actual"),
         ]:
@@ -219,14 +228,15 @@ class Forward(unittest.TestCase):
         event = dict(self.examples[0], AlarmName="NotificationsDeadLettersAlarm",
                      Trigger=dict.fromkeys(["Threshold", "Period", "EvaluationPeriods", "DatapointsToAlarm"], 9999999.999))
         model = Mock()
+        model.return_value.converse.return_value = self.reply()
         forward.deliver(self.record(event, "NotificationAlarms"), Mock(), Mock(), 1, model)
         request = model.return_value.converse.call_args.kwargs
-        size = len(forward.PROMPT) + len(forward.SCHEMA) + len(request["messages"][0]["content"][0]["text"])
+        size = len(forward.PROMPT) + len(request["messages"][0]["content"][0]["text"])
         self.assertLessEqual(size, 1024)
 
     def test_model_failures_send_exact_plain_mail(self):
         record = self.record(self.examples[0])
-        title, body, _ = forward.render(record)
+        title, body = forward.render(record)
         class ThrottlingException(Exception):
             pass
         for reason, outcome in [
@@ -239,52 +249,87 @@ class Forward(unittest.TestCase):
             ("extra", self.reply(suppress=True)), ("wrong type", self.reply(action=False)),
             ("bad group", self.reply(group="all")), ("invented value", self.reply(meaning="50 failed")),
             ("header", self.reply(subject="Test\r\nBcc: other")), ("link", self.reply(action="Open https://example.invalid")),
-            ("markup", self.reply(meaning="<b>Click</b>")), ("long", self.reply(subject="X"*49))]:
+            ("markup", self.reply(meaning="<b>Click</b>")), ("address", self.reply(action="contact person@example")),
+            ("scheme", self.reply(subject="javascript:alert(test)")),
+            ("host", self.reply(subject="Visit example.org")), ("long", self.reply(subject="X"*201))]:
             with self.subTest(reason=reason):
                 model, sns = Mock(), Mock()
                 model.return_value.converse.side_effect = [outcome]
-                forward.deliver(record, Mock(), sns, 1, model)
+                expected = {"refusal": "refused", "text refusal": "refused", "timeout": "timeout",
+                            "error": "error", "throttled": "throttled"}.get(reason, "invalid")
+                with contextlib.redirect_stdout(io.StringIO()) as log:
+                    forward.deliver(record, Mock(), sns, 1, model)
+                self.assertEqual(log.getvalue(), expected + "\n")
                 model.return_value.converse.assert_called_once()
-                sns.publish.assert_called_once_with(TopicArn="target", Subject="[production] " + title, Message=body)
+                sns.publish.assert_called_once_with(TopicArn="target", Subject="[production] " + title,
+                    Message=body + f"\nWritten without the model ({expected}).")
+
+    def test_test_mail_uses_model_and_accepts_natural_wording(self):
+        model, sns = Mock(), Mock()
+        wording = "Production's alarm cannot tell whether the check failed, or the service was unable to reply."
+        model.return_value.converse.return_value = self.reply(subject="End-to-end check", meaning=wording)
+        record = self.record("CHORD_ALARM_MAIL_TEST")
+        forward.deliver(record, Mock(), sns, 1, model)
+        self.assertEqual(sns.publish.call_args.kwargs["Subject"], "[production] TEST: End-to-end check")
+        self.assertIn(wording, sns.publish.call_args.kwargs["Message"])
+        model.return_value.converse.side_effect = TimeoutError()
+        with contextlib.redirect_stdout(io.StringIO()):
+            forward.deliver(record, Mock(), sns, 1, model)
+        self.assertTrue(sns.publish.call_args.kwargs["Message"].endswith("Written without the model (timeout)."))
 
     def test_quota_is_atomic_and_resets_at_utc_midnight(self):
         db, model, sns = Mock(), Mock(), Mock()
+        class ConditionalCheckFailedException(Exception):
+            pass
+        self.assertEqual(forward.DAILY_LIMIT, 10)
         counts = {}
         def reserve(**request):
             key = request["Key"]["category"]["S"]
+            if not key.startswith("calls-"):
+                return
             self.assertIn("attempts < :limit", request["ConditionExpression"])
             limit = int(request["ExpressionAttributeValues"][":limit"]["N"])
             if counts.get(key, 0) >= limit:
-                raise ValueError()
+                raise ConditionalCheckFailedException()
             counts[key] = counts.get(key, 0) + 1
         db.update_item.side_effect = reserve
         model.return_value.converse.return_value = self.reply()
         record = self.record("80% spent", "NotificationBudgetTopic")
-        for _ in range(forward.DAILY_LIMIT + 1):
-            forward.deliver(record, db, sns, 86399, model)
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            for i in range(forward.DAILY_LIMIT + 1):
+                forward.deliver(dict(record, MessageId=str(i)), db, sns, 86399, model)
+        self.assertEqual(log.getvalue(), "capped\n")
+        self.assertIn("Written without the model (capped).", sns.publish.call_args.kwargs["Message"])
         self.assertEqual(model.call_count, forward.DAILY_LIMIT)
         self.assertIn("80%", sns.publish.call_args.kwargs["Subject"])
         forward.deliver(record, db, sns, 86400, model)
         self.assertEqual(model.call_count, forward.DAILY_LIMIT + 1)
 
-    def test_model_groups_only_within_the_code_window(self):
+    def test_only_a_delivered_message_id_is_skipped(self):
         db, sns, model = Mock(), Mock(), Mock()
         model.return_value.converse.return_value = self.reply()
-        db.exceptions.ConditionalCheckFailedException = ValueError
-        expires = {}
-        def reserve(**request):
-            values = request["ExpressionAttributeValues"]
-            if ":now" in values:
-                key = request["Key"]["category"]["S"]
-                if int(values[":now"]["N"]) < expires.get(key, 0):
-                    raise ValueError()
-                expires[key] = int(values[":end"]["N"])
-        db.update_item.side_effect = reserve
-        for i, now in [(0, 10), (1, 70), (2, 130), (0, 310), (3, 311), (4, 312)]:
-            forward.deliver(self.record(self.examples[i]), db, sns, now, model)
+        delivered = set()
+
+        class ConditionalCheckFailedException(Exception):
+            response = {"Item": {"sent": {"BOOL": True}}}
+
+        def update(**request):
+            key = request["Key"]["category"]["S"]
+            if key.startswith("calls-"):
+                return
+            if key in delivered:
+                self.assertEqual(request["ReturnValuesOnConditionCheckFailure"], "ALL_OLD")
+                raise ConditionalCheckFailedException()
+            if request["ExpressionAttributeValues"].get(":sent") == {"BOOL": True}:
+                delivered.add(key)
+
+        db.update_item.side_effect = update
+        for i, example in enumerate([0, 2, 0, 1, 3, 4]):
+            record = dict(self.record(self.examples[example]), MessageId=str(i))
+            forward.deliver(record, db, sns, 10 + i, model)
+            forward.deliver(record, db, sns, 20 + i, model)
         self.assertEqual(model.call_count, 4)
-        self.assertEqual(sns.publish.call_count, 5)
-        self.assertIn("WatchCheckErrors entered ALARM", sns.publish.call_args_list[0].kwargs["Message"])
-        self.assertIn("entered OK", sns.publish.call_args_list[1].kwargs["Message"])
-        self.assertIn("Relayconnection checksALARM:availability", expires)
-        self.assertIn("No action needed", sns.publish.call_args_list[1].kwargs["Message"])
+        self.assertEqual(sns.publish.call_count, 6)
+        for call, state in zip(sns.publish.call_args_list, ["ALARM", "OK", "ALARM", "ALARM"]):
+            self.assertTrue(call.kwargs["Subject"].startswith(f"[production] {state} Relay: "))
+        self.assertIn("WatchCheckUnavailable", sns.publish.call_args_list[3].kwargs["Message"])

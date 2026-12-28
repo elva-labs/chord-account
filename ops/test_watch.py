@@ -255,6 +255,16 @@ class Monitor(unittest.TestCase):
             with patch.dict(handlers.ENV, FORWARDER="other"):
                 self.assertFalse(handlers.confirmed())
 
+    def test_failover_publishes_even_when_subscription_lookup_fails(self):
+        sns = self.api["sns"]
+        sns.list_subscriptions_by_topic.side_effect = RuntimeError()
+        self.api["lambda"].invoke.side_effect = lambda **kw: {"Payload": io.BytesIO(b"true")}
+        with patch.object(handlers, "confirmed", side_effect=RuntimeError()) as check:
+            self.assertTrue(handlers.run({}, {}))
+            check.assert_not_called()
+        sns.publish.assert_called_once()
+        self.assertEqual(json.loads(sns.publish.call_args.kwargs["Message"])["move"], "iot")
+
     def test_unconfirmed_mail_stays_queued_and_prevents_return(self):
         sns = self.api["sns"]
         sns.list_subscriptions_by_topic.return_value = {"Subscriptions": []}

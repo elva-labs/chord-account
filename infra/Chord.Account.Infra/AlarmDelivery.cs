@@ -72,7 +72,7 @@ internal sealed class AlarmDelivery
             Role = role, FunctionName = Name(settings), Code = Code.FromAsset("../ops/mail"),
             LogGroup = logs, Handler = "forward.handler", Architecture = Architecture.ARM_64,
             Runtime = new Runtime("python3.15", RuntimeFamily.PYTHON),
-            Timeout = Duration.Seconds(20), DeadLetterQueue = dead, RetryAttempts = 2,
+            Timeout = Duration.Seconds(60), DeadLetterQueue = dead, RetryAttempts = 2,
             Environment = new Dictionary<string, string> { ["CENTRAL"] = CentralArn,
                 ["TABLE"] = table.TableName, ["STAGE"] = settings.Stage, ["MAIL_PROFILE"] = Profile },
         });
@@ -110,7 +110,7 @@ internal sealed class AlarmDelivery
                 {
                     ["errors"] = worker.MetricErrors(minute), ["throttles"] = worker.MetricThrottles(minute),
                     ["dropped"] = worker.Metric("AsyncEventsDropped", minute),
-                    ["dead"] = dead.MetricApproximateNumberOfMessagesVisible(minute),
+                    ["dead"] = dead.MetricNumberOfMessagesSent(minute),
                 },
             }),
         });

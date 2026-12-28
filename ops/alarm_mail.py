@@ -26,6 +26,10 @@ def outputs(stage, edge=False):
 
 def subscribed(topic, protocol, endpoint):
     subscriptions = aws(topic.split(":")[3], "sns", "list-subscriptions-by-topic", TopicArn=topic)["Subscriptions"]
+    emails = [s for s in subscriptions if s["Protocol"] in ("email", "email-json")]
+    if emails and (protocol != "email" or len(emails) > 1 or emails[0]["Protocol"] != "email"
+                   or emails[0]["Endpoint"] != endpoint):
+        print("::warning::Unexpected email subscription on a stage topic. Check SNS for duplicate mail.")
     return any(s["Protocol"] == protocol and s["Endpoint"] == endpoint
                and s["SubscriptionArn"].startswith(topic + ":") for s in subscriptions)
 
@@ -38,12 +42,11 @@ def check(stage, action):
     address = os.environ["ALARM_EMAIL"]
     if not address:
         raise ValueError()
-    if not subscribed(central, "email", address):
-        if action == "renew":
-            aws("us-east-1", "sns", "subscribe", TopicArn=central, Protocol="email", Endpoint=address)
-            print("Confirm the stage subscription and rerun the check.")
-            return
-        sys.exit("::error::Confirm the stage alarm email. Only manual renewal requests a new confirmation.")
+    confirmed = subscribed(central, "email", address)
+    if not confirmed and action == "renew":
+        aws("us-east-1", "sns", "subscribe", TopicArn=central, Protocol="email", Endpoint=address)
+        print("Confirm the stage subscription and rerun the check.")
+        return
     main = outputs(stage)["AlarmTopics"].split(",")
     budgets = edge["BudgetInputs"].split(",")
     topics = main + budgets
@@ -51,6 +54,12 @@ def check(stage, action):
         raise ValueError()
     account = os.environ["AWS_ACCOUNT_ID"]
     worker = f"arn:aws:lambda:us-east-1:{account}:function:chord-account-forward" + ("-dev" if stage == "dev" else "")
+    # Inspect every input for duplicate mail even while confirmation is pending.
+    subscriptions = [subscribed(topic, "lambda", worker) for topic in topics]
+    if not confirmed:
+        sys.exit("::error::Confirm the stage alarm email. Only manual renewal requests a new confirmation.")
+    if not all(subscriptions):
+        sys.exit("::error::Missing stage forwarder subscription. Check both stage stacks.")
     policy = json.loads(aws("us-east-1", "lambda", "get-policy", FunctionName=worker)["Policy"])
     sources = []
     for statement in policy["Statement"]:
@@ -62,8 +71,6 @@ def check(stage, action):
     for topic in topics:
         if not any(fnmatch.fnmatchcase(topic, source) for source in sources):
             sys.exit("::error::Missing invoke permission for a stage alarm topic.")
-        if not subscribed(topic, "lambda", worker):
-            sys.exit("::error::Missing stage forwarder subscription. Check both stage stacks.")
     if action == "test":
         aws("eu-north-1", "sns", "publish", TopicArn=main[-1], Message="CHORD_ALARM_MAIL_TEST")
 
