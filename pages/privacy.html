@@ -39,6 +39,7 @@
         <li>For a phone: which computer added it, and when it last asked for a sign-in token.</li>
         <li>While a new machine is being added: its id, operating system and Chord version, which machine answered, the messages the two exchange, the state of the request and its times.</li>
         <li>While a phone is being added: which computer is adding it, the messages the two exchange (the parts that hold the phone's name, your account key, your GitHub login and your picture's address are encrypted), the phone's operating system, Chord version, id and public keys, the state of the request and its times.</li>
+        <li>Each connection or permission refresh on AWS IoT Core creates a record for switching relays (your device id, a hash of your account id and an expiry time 20 minutes later) that survives account deletion, can take a few more days to clear and stays in database backups for 35 days after removal.</li>
         <li>For a minute after a phone asks for a sign-in token: a checksum of the single-use ticket it was given, with your account id, the phone's id and times.</li>
       </ul>
       <h3>What you sync</h3>
