@@ -287,7 +287,10 @@ def handler(event, context):
     try:
         db = boto3.client("dynamodb", config=Config(connect_timeout=0.3, read_timeout=0.5,
                                                      retries={"total_max_attempts": 1}))
+        # A hung publish must leave room for the retry within the minute a failover mail has.
+        sns = boto3.client("sns", config=Config(connect_timeout=2, read_timeout=5,
+                                                retries={"total_max_attempts": 3}))
         for record in event["Records"]:
-            deliver(record["Sns"], db, boto3.client("sns"), int(time.time()))
+            deliver(record["Sns"], db, sns, int(time.time()))
     except Exception:
         raise RuntimeError("Alarm delivery failed") from None
