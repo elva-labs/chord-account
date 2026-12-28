@@ -2422,6 +2422,68 @@ async fn relay_reads_only_after_rollout_and_requires_every_read() {
 }
 
 #[tokio::test]
+async fn a_failed_iot_grant_write_refuses_the_connection_and_logs_only_the_code() {
+    use aws_sdk_dynamodb::config::{
+        RuntimeComponents, interceptors::BeforeSerializationInterceptorContextMut,
+    };
+    use aws_sdk_dynamodb::operation::put_item::PutItemInput;
+
+    #[derive(Debug)]
+    struct MissingGrantTable;
+
+    impl Intercept for MissingGrantTable {
+        fn name(&self) -> &'static str {
+            "MissingGrantTable"
+        }
+
+        fn modify_before_serialization(
+            &self,
+            context: &mut BeforeSerializationInterceptorContextMut<'_>,
+            _: &RuntimeComponents,
+            _: &mut ConfigBag,
+        ) -> Result<(), BoxError> {
+            if let Some(put) = context.input_mut().downcast_mut::<PutItemInput>() {
+                put.table_name = Some("missing-grant-table".into());
+            }
+            Ok(())
+        }
+    }
+
+    let Some(mut account) =
+        relay_account(&[("CHORD_RELAY_OWN_HOST", "link-1.account.example.com")]).await
+    else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let token = access_token(account.id, a, |_| {});
+    let event = connect(&a.to_string(), "?v=1.4.0", &token);
+    let db = account
+        .app
+        .db
+        .config()
+        .to_builder()
+        .interceptor(MissingGrantTable);
+    account.app.db = aws_sdk_dynamodb::Client::from_conf(db.build());
+    let (captured, guard) = Captured::start();
+    let answer = handle(&account.app, event).await;
+    drop(guard);
+    assert!(answer == json!({"isAuthenticated":false}));
+    let log = captured.text();
+    assert!(log.lines().any(|line| line.contains(" ERROR ")
+        && line.contains("grant_write")
+        && line.contains("ResourceNotFoundException")));
+    for private in [
+        "missing-grant-table",
+        &token,
+        &a.to_string(),
+        &account.id.to_string(),
+    ] {
+        assert!(!log.contains(private));
+    }
+}
+
+#[tokio::test]
 async fn the_stage_alone_selects_the_relay_on_connect_and_refresh() {
     use chord_account_api::admission::check_account;
     let own = "link-1.account.example.com";

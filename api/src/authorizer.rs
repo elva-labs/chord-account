@@ -1,6 +1,7 @@
 //! IoT Core calls the relay authorizer at connect and policy refresh.
-//! Log only the fixed refusal reason.
+//! Log only fixed refusal reasons and service error codes.
 
+use aws_sdk_dynamodb::error::ProvideErrorMetadata;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chord_account_wire::{Id, TOPIC_PREFIX, all_filter, device_filter};
@@ -63,7 +64,14 @@ async fn check<'a>(app: &'a App, event: &Value) -> Result<Allowed<'a>, &'static 
             .item("ttl", N((now + 1200).to_string()))
             .send()
             .await
-            .map_err(|_| "IoT grant could not be recorded")?;
+            .map_err(|error| {
+                tracing::error!(
+                    reason = "grant_write",
+                    code = error.code().unwrap_or("transport"),
+                    "IoT grant could not be recorded"
+                );
+                "IoT grant could not be recorded"
+            })?;
     }
     Ok(allowed)
 }

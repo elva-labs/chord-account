@@ -227,21 +227,21 @@ def run(event, metrics):
         raise RuntimeError()
     if manual == "own" and (not permitted() or not valid_list(event.get("enrolment"))):
         return False
-    if not manual and (original["destination"] == "own" or original.get("automatic")) and (
-            not permitted() or ENV["STAGE"] == "prod" and not original.get("enrolment")):
-        manual = "iot"
+    reason = "operator"
+    if not manual and (original["destination"] == "own" or original.get("automatic")):
+        if not permitted():
+            manual, reason = "iot", "relay ticket requirements not met"
+        elif ENV["STAGE"] == "prod" and not original.get("enrolment"):
+            manual, reason = "iot", "missing relay enrolment"
     failure, clean = ("", False) if manual == "iot" else observe(
         lambda: health(ENV["HOST"], metrics), time.sleep)
     if manual == "own" and failure:
         return False
     now = int(time.time())
-    state = decide(original, now, failure, clean, manual)
+    state = decide(original, now, failure, clean, manual, reason)
 
-    if state["destination"] == "own":
-        if manual:
-            state["enrolment"] = event["enrolment"]
-        elif ENV["STAGE"] == "dev":
-            state.setdefault("enrolment", "*")
+    if manual == "own":
+        state["enrolment"] = event["enrolment"]
     if state["destination"] == "own" and (manual or original["destination"] != "own") and not confirmed():
         if manual:
             return False
@@ -263,6 +263,9 @@ def run(event, metrics):
         state["revision"] = max(original["revision"] + 1, time.time_ns() // 1000)
 
     def save(revision):
+        # On dev, absent enrolment means everyone. Only supply the default to the writer.
+        if ENV["STAGE"] == "dev" and state["destination"] == "own":
+            state.setdefault("enrolment", "*")
         try:
             response = executor.invoke(FunctionName=ENV["WRITER"],
                 Payload=json.dumps(dict(revision=revision, state=state)).encode())

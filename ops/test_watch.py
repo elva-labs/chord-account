@@ -178,6 +178,13 @@ class Monitor(unittest.TestCase):
             substitute.start()
             self.addCleanup(substitute.stop)
 
+    def test_healthy_dev_switch_without_enrolment_needs_no_write(self):
+        handlers.health.return_value = ""
+        for _ in range(2):
+            self.assertTrue(handlers.run({}, {}))
+            self.clock.sleep(60)
+        self.api["lambda"].invoke.assert_not_called()
+
     def test_compare_failure_does_not_send_or_drain(self):
         executor = self.api["lambda"]
         executor.invoke.return_value = {"Payload": io.BytesIO(b"false")}
@@ -342,6 +349,7 @@ class Production(unittest.TestCase):
                 saved = json.loads(self.api.invoke.call_args.kwargs["Payload"])["state"]
                 self.assertEqual(saved["destination"], "iot")
                 self.assertFalse(saved["automatic"])
+                self.assertEqual(saved["mail"][-1][2], "relay ticket requirements not met")
 
     def test_grants_are_paginated_filtered_and_deduplicated_across_hours(self):
         def grant(device, owner, ttl=8000):
