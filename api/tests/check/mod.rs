@@ -514,3 +514,87 @@ async fn relay_discovery_retries_an_unusable_ticket_parameter() {
 mod lab;
 
 mod live;
+
+#[tokio::test]
+async fn enrolment_and_ticket_rollback_apply_to_discovery_both_admissions_and_recheck() {
+    use sha2::{Digest, Sha256};
+    let own = "link-1.account.example.com";
+    let Some(mut account) = relay_account(&[
+        ("CHORD_RELAY_OWN_HOST", own),
+        ("CHORD_RELAY_FIRST_TICKET_VERSION", "1.3.0"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    select(&account.app, "own").await;
+    let digest = |id: Id| {
+        Sha256::digest(id.to_string().as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    for (owner, required, on_own) in [
+        (account.id, true, true),
+        (Id::from([0xb0; 16]), true, false),
+        (account.id, false, false),
+    ] {
+        account.app.tickets = tickets(required);
+        account
+            .app
+            .db
+            .update_item()
+            .table_name(&account.app.config.table)
+            .key("pk", AttributeValue::S("RELAY".into()))
+            .key("sk", AttributeValue::S("SWITCH".into()))
+            .update_expression("SET enrolment = :list")
+            .expression_attribute_values(":list", AttributeValue::S(digest(owner)))
+            .send()
+            .await
+            .unwrap();
+        let config: RelayConfig = relay(&account, a, VERSION).await.ok(200);
+        assert_eq!(config.host == own, on_own);
+        let password = config.ticket.unwrap();
+        let event = connect(&a.to_string(), "?v=1.4.0", &password);
+        iot(
+            &account.app,
+            event,
+            on_own.then_some("the account is assigned to the other relay"),
+            "partial rollout",
+        )
+        .await;
+        admission(
+            &account.app,
+            &a.to_string(),
+            VERSION,
+            &password,
+            Some(on_own),
+        )
+        .await;
+        let batch =
+            json!({"op":"recheck","entries":[{"account":account.id,"device":a,"auth_time":NOW}]});
+        assert_eq!(
+            post(&account.app, &batch, 200).await["decisions"],
+            json!([on_own])
+        );
+        if !on_own {
+            let item = account
+                .app
+                .db
+                .get_item()
+                .table_name(&account.app.config.table)
+                .key("pk", AttributeValue::S(format!("IOT#{}", NOW / 3600)))
+                .key("sk", AttributeValue::S(a.to_string()))
+                .consistent_read(true)
+                .send()
+                .await
+                .unwrap()
+                .item
+                .unwrap();
+            assert!(item["ownerHash"] == AttributeValue::S(digest(account.id)));
+            assert_eq!(item["ttl"], AttributeValue::N((NOW + 1200).to_string()));
+        }
+    }
+}

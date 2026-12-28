@@ -1,5 +1,7 @@
 """Both carriers must reach a CONNACK even when no real device may sign in."""
+import hashlib
 import importlib.util
+import io
 import os
 from pathlib import Path
 import sys
@@ -34,9 +36,16 @@ class Carriers(unittest.TestCase):
                                  ["tcp", "websockets"])
                 client.username_pw_set.assert_called_with(probe.VERSION, "invalid")
                 self.assertEqual(mqtt.Properties.return_value.MaximumPacketSize, 245760)
-                device = probe.Probe.__new__(probe.Probe)
-                device.host = "link-1.example.invalid"
-                device.own = True
+                api = modules["boto3"].client.return_value
+                outputs = [dict(OutputKey=k, OutputValue="fixture")
+                           for k in ("AccountTable", "SigningKey", "RelayCommandParameter")]
+                api.describe_stacks.return_value = dict(Stacks=[dict(Outputs=outputs)])
+                for account, own in ((probe.OFF_ACCOUNT, False), (probe.ACCOUNT, True)):
+                    selected = hashlib.sha256(account.encode()).hexdigest()
+                    api.get_item.return_value = dict(Item=dict(destination={"S": "own"}, enrolment={"S": selected}))
+                    with patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"keys":[{"kid":"test"}]}')):
+                        device = probe.Probe("example.invalid", "ChordAccount-dev")
+                    self.assertEqual(device.own, own)
                 password = "access" if enabled == "false" else "ticket"
                 for ws in (False, True):
                     device.connect(probe.new_id(), password, websockets=ws)

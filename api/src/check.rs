@@ -202,20 +202,23 @@ async fn recheck(app: &App, assignment: Assignment, entries: Vec<Entry>) -> Vec<
         return vec![Some(false); entries.len()];
     }
     let now = app.clock.now();
-    batch(entries, |entry| async move {
-        match admission::check_account(
-            app,
-            assignment,
-            entry.account,
-            entry.device,
-            entry.auth_time,
-            now,
-        )
-        .await
-        {
-            Ok(()) => Some(true),
-            Err(Failure::Refused(_)) => Some(false),
-            Err(Failure::Unavailable(_)) => None,
+    batch(entries, |entry| {
+        let assignment = assignment.clone();
+        async move {
+            match admission::check_account(
+                app,
+                assignment,
+                entry.account,
+                entry.device,
+                entry.auth_time,
+                now,
+            )
+            .await
+            {
+                Ok(()) => Some(true),
+                Err(Failure::Refused(_)) => Some(false),
+                Err(Failure::Unavailable(_)) => None,
+            }
         }
     })
     .await

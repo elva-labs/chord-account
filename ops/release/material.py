@@ -1,12 +1,22 @@
 """CI owns both directions. No secret goes through argv or the environment."""
 import base64
 import json
+import os
 import secrets
 import sys
 import subprocess
 import time
 
-PREFIX = "/chord-account/dev/relay/"
+
+def stage():
+    name = os.environ["STAGE"]
+    if name not in ("prod", "dev"):
+        raise ValueError()
+    return name
+
+
+def parameter(name):
+    return f"/chord-account/{stage()}/relay/{name}"
 
 
 def certificate(acm, arn):
@@ -25,13 +35,13 @@ def put(ssm, name, current, previous=None, overwrite=True):
     value = {"current": current}
     if previous:
         value["previous"] = previous
-    ssm.put_parameter(Name=PREFIX + name, Type="SecureString",
+    ssm.put_parameter(Name=parameter(name), Type="SecureString",
                       Value=json.dumps(value), Overwrite=overwrite)
 
 
 def read(ssm, name):
     try:
-        p = ssm.get_parameter(Name=PREFIX + name, WithDecryption=True)["Parameter"]
+        p = ssm.get_parameter(Name=parameter(name), WithDecryption=True)["Parameter"]
     except ssm.exceptions.ParameterNotFound:
         key = ticket_key() if name == "ticket" else secrets.token_hex(32)
         put(ssm, name, key, overwrite=False)

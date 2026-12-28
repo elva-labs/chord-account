@@ -77,6 +77,8 @@ class Safety(unittest.TestCase):
             with self.assertRaisesRegex(limits.Stop, "switch"):
                 limits.switch(db, "table")
             self.assertTrue(db.get_item.call_args.kwargs["ConsistentRead"])
+        db.get_item.return_value = dict(Item=dict(destination={"S": "own"}, revision={"N": "1"}))
+        self.assertEqual(limits.switch(db, "table"), {"N": "1"})
         db.get_item.return_value = {"Item": dict(owner="ours", endsAt=worker.number(0))}
         with self.assertRaisesRegex(limits.Stop, "cancelled"):
             limits.active(db, "table", "ours")
@@ -244,6 +246,19 @@ class Workflow(unittest.TestCase):
         self.db.put_item.assert_not_called()
         self.builds.start_build.assert_not_called()
 
+    def test_partial_own_switch_refuses_start_and_stops_an_active_run(self):
+        switch = dict(destination={"S": "own"}, revision={"N": "1"}, enrolment={"S": "a" * 64})
+        self.db.get_item.side_effect = [{}, dict(Item=switch)]
+        with self.assertRaisesRegex(limits.Stop, "enrolment"):
+            watch.main()
+        self.assertIn("enrolment", self.db.get_item.call_args.kwargs["ProjectionExpression"])
+        self.db.put_item.assert_not_called()
+        self.builds.start_build.assert_not_called()
+        row = dict(owner="ours", endsAt=worker.number(time.time() + 60), revision=switch["revision"])
+        self.db.get_item.side_effect = [dict(Item=row), dict(Item=switch)]
+        with self.assertRaisesRegex(limits.Stop, "enrolment"):
+            limits.active(self.db, "table", "ours")
+
     def test_enrolment_and_ticket_gates_precede_start(self):
         self.db.get_item.return_value = {}
         for mode, reason in (("listed", "enrolment"), ("access", "tickets")):
@@ -256,7 +271,7 @@ class Workflow(unittest.TestCase):
     def launch(self, daily=False):
         self.row = dict(owner={"S": "run-attempt"}, workerBuild={"S": "worker"}, ready={"N": "1"},
                         commit={"S": "a"*40}, plan={"S": json.dumps(dict(watch.inputs(), tickets=True))})
-        self.db.get_item.side_effect = [{}, dict(Item=dict(destination={"S": "own"}, revision={"N": "1"})),
+        self.db.get_item.side_effect = [{}, dict(Item=dict(destination={"S": "own"}, revision={"N": "1"}, enrolment={"S": "*"})),
                                         dict(Item=self.row), dict(Item=self.row)]
         self.builds.start_build.return_value = dict(build=dict(id="worker"))
         status = "IN_PROGRESS" if daily else "SUCCEEDED"

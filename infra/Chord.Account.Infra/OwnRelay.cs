@@ -14,11 +14,6 @@ internal sealed class OwnRelay : Construct
 
     public OwnRelay(Construct scope, Settings settings, IHostedZone zone, Amazon.CDK.AWS.Lambda.Function check, Amazon.CDK.AWS.SNS.Topic topic) : base(scope, "Own")
     {
-        if (settings.Stage != "dev")
-        {
-            throw new InvalidOperationException("The own relay is for a stage other than production. Only dev is supported.");
-        }
-
         // CloudFormation retains this parameter between deployments. Changing it replaces only the machine.
         var generation = new CfnParameter(Stack.Of(this), "RelayGeneration", new CfnParameterProps
         {

@@ -33,9 +33,12 @@ def validate(plan):
 def switch(db, table):
     row = db.get_item(TableName=table, ConsistentRead=True,
         Key={"pk": {"S": "RELAY"}, "sk": {"S": "SWITCH"}},
-        ProjectionExpression="#d, #r", ExpressionAttributeNames={"#d": "destination", "#r": "revision"}).get("Item", {})
+        ProjectionExpression="#d, #r, enrolment", ExpressionAttributeNames={"#d": "destination", "#r": "revision"}).get("Item", {})
     if row.get("destination") != {"S": "own"} or int(row["revision"]["N"]) <= 0:
         raise Stop("switch")
+    # A dev switch written without enrolment covers every eligible account.
+    if row.get("enrolment", {"S": "*"}) != {"S": "*"}:
+        raise Stop("enrolment")
     return row["revision"]
 
 

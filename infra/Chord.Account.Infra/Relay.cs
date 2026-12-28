@@ -90,6 +90,8 @@ internal sealed class Relay : Construct
         ServiceFunction? checkFunction = null;
         if (settings.OwnRelay)
         {
+            Authorizer.Allow(new[] { "dynamodb:PutItem" }, new[] { storage.AccountTable.TableArn },
+                Attributes("IOT#*", new[] { "pk", "sk", "ownerHash", "ttl" }));
             var parameter = $"/chord-account/{settings.Stage}/relay/check";
             var environment = new Dictionary<string, string>(Environment)
             {
@@ -167,7 +169,10 @@ internal sealed class Relay : Construct
         if (checkFunction is not null)
         {
             var server = new OwnRelay(Stack.Of(this), settings, zone, checkFunction.Function, Alarms);
-            _ = new RelayLoad(Stack.Of(this), settings, storage, server, checkFunction);
+            if (settings.Stage == "dev")
+            {
+                _ = new RelayLoad(Stack.Of(this), settings, storage, server, checkFunction);
+            }
             _ = new RelayMonitor(Stack.Of(this), settings, storage, server, DataEndpoint, Alarms, checkFunction.Function);
         }
 
@@ -230,10 +235,18 @@ internal sealed class Relay : Construct
             Attributes("ACCOUNT#*", new[] { "pk", "sk" }));
         Allow(BlockRole, new[] { "iot:DeleteConnection" }, new[] { $"{iotArn}:client/*" });
 
-        if (settings.RelayProbe)
+        if (settings.IsProduction && settings.OwnRelay)
         {
-            // Signs access tokens and writes the probe's own two accounts, for the probe of a stage other than
-            // production. Anyone who can run its workflow can already deploy that stage from any branch.
+            // The production probe verifies installation without issuer or account access.
+            ProbeRole = new Role(this, "ProbeRole", new RoleProps
+            {
+                RoleName = settings.Staged("chord-account-relay-probe"),
+                AssumedBy = GitHub(github, settings),
+            });
+            Allow(ProbeRole, new[] { "cloudformation:DescribeStacks" }, new[] { stackArn });
+        }
+        else if (settings.RelayProbe)
+        {
             ProbeRole = new Role(this, "ProbeRole", new RoleProps
             {
                 RoleName = settings.Staged("chord-account-relay-probe"),
@@ -245,7 +258,7 @@ internal sealed class Relay : Construct
             if (settings.OwnRelay)
             {
                 Allow(ProbeRole, new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
-                    Attributes("RELAY", new[] { "pk", "sk", "destination" }));
+                    Attributes("RELAY", new[] { "pk", "sk", "destination", "enrolment" }));
             }
             Allow(ProbeRole, new[] { "kms:Sign" }, new[] { storage.SigningKey.KeyArn },
                 new Dictionary<string, object>
@@ -345,8 +358,12 @@ internal sealed class Relay : Construct
     private static void AllowSwitchRead(ServiceFunction reader, Storage storage, Settings settings)
     {
         reader.Function.AddEnvironment("CHORD_RELAY_OWN_HOST", $"link-1.{settings.Domain}");
+        if (settings.IsProduction)
+        {
+            reader.Function.AddEnvironment("CHORD_RELAY_FIRST_TICKET_VERSION", settings.FirstTicketVersion);
+        }
         reader.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
-            Attributes("RELAY", new[] { "pk", "sk", "destination", "revision" }));
+            Attributes("RELAY", new[] { "pk", "sk", "destination", "revision", "enrolment" }));
     }
 
     internal static Dictionary<string, object> Attributes(string leadingKeys, string[] attributes) => new()

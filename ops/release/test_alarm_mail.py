@@ -13,6 +13,7 @@ import alarm_mail
 import deploy
 
 
+@patch.dict("os.environ", STAGE="dev")
 class AlarmMail(unittest.TestCase):
     def run_check(self, counts, strict=False, fail=False):
         topics = [f"arn:aws:sns:eu-north-1:123456789012:private{i}" for i in range(len(counts))]

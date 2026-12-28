@@ -23,7 +23,7 @@ pub async fn get(ctx: &Context<'_>) -> Result<Response> {
         RelayState::On
     };
     let host = if state == RelayState::On {
-        let (_, host) = admission::destination(ctx.app)
+        let (_, host) = admission::destination(ctx.app, &ctx.account())
             .await
             .map_err(|error| ApiError::internal(error.reason()))?;
         host

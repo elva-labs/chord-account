@@ -85,7 +85,7 @@ internal sealed class RelayLoad : Construct
         Allow(runner, "codebuild:BatchGetBuilds", project.AttrArn);
         foreach (var role in new[] { runner, worker })
         {
-            Allow(role, "dynamodb:GetItem", table.TableArn, Relay.Attributes("RELAY", new[] { "pk", "sk", "destination", "revision" }));
+            Allow(role, "dynamodb:GetItem", table.TableArn, Relay.Attributes("RELAY", new[] { "pk", "sk", "destination", "revision", "enrolment" }));
             Allow(role, role == runner ? "dynamodb:GetItem dynamodb:PutItem dynamodb:UpdateItem dynamodb:DeleteItem" : "dynamodb:GetItem dynamodb:UpdateItem",
                 table.TableArn, Keys("RELAY_LOAD"));
         }

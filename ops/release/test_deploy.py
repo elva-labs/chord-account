@@ -1,6 +1,7 @@
 import base64
 import contextlib
 import io
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ import deploy
 from test_material import Store
 
 
+@patch.dict("os.environ", STAGE="dev")
 class Deployment(unittest.TestCase):
     def test_check_url_is_masked_immediately(self):
         api = Mock()
@@ -125,12 +127,20 @@ class Deployment(unittest.TestCase):
         store = Store()
         output = {"RelayCheckUrl": "https://example.invalid"}
         deploy.release(remote, output, {}, store, False)
-        self.assertIn(deploy.material.PREFIX + "stats", store.items)
+        def includes_stats():
+            config = next(call.args[1] for call in remote.call_args_list if call.args[0].startswith("tar "))
+            with tarfile.open(fileobj=io.BytesIO(config)) as bundle:
+                return "stats" in bundle.getnames()
+
+        self.assertTrue(deploy.material.parameter("stats") in store.items)
+        self.assertTrue(includes_stats())
         self.assertEqual(carrier.call_count, 2)
-        with patch.object(deploy.material, "PREFIX", "/chord-account/prod/relay/"):
+        with patch.dict(deploy.os.environ, STAGE="prod"):
+            remote.reset_mock()
             other = Store()
             deploy.release(remote, output, {}, other, False)
             self.assertFalse(any(name.endswith("/stats") for name in other.items))
+            self.assertFalse(includes_stats())
         self.assertEqual(remote.call_args.args[0], "bash /etc/chord/installer prune")
         carrier.side_effect = ValueError("192.0.2.3 planted-secret")
         log = io.StringIO()

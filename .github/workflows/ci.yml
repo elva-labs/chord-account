@@ -181,8 +181,9 @@ jobs:
             fi
             grep -q "Requiring relay tickets needs" <<<"$refused"
           done
+          bash ../build/test-relay.sh
           # Production refuses the dev-only settings.
-          for only in "ownRelay:The ownRelay setting" "relayProbe:The relay probe" "pushProof:The push proof"; do
+          for only in "relayProbe:The relay probe" "pushProof:The push proof"; do
             if refused=$(npx cdk synth --ci -c domain=account.example.com -c hostedZone=example.com \
               -c githubClientId=Iv1.example -c "${only%%:*}=true" 2>&1); then
               echo "::error::Production synthesised with ${only%%:*}."

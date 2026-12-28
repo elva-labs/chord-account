@@ -178,6 +178,13 @@ class Monitor(unittest.TestCase):
             substitute.start()
             self.addCleanup(substitute.stop)
 
+    def test_healthy_dev_switch_without_enrolment_needs_no_write(self):
+        handlers.health.return_value = ""
+        for _ in range(2):
+            self.assertTrue(handlers.run({}, {}))
+            self.clock.sleep(60)
+        self.api["lambda"].invoke.assert_not_called()
+
     def test_compare_failure_does_not_send_or_drain(self):
         executor = self.api["lambda"]
         executor.invoke.return_value = {"Payload": io.BytesIO(b"false")}
@@ -241,7 +248,7 @@ class Monitor(unittest.TestCase):
         self.assertEqual(samples["MailPending"], 1)
         sns.publish.assert_not_called()
         handlers.health.return_value = ""
-        self.assertFalse(handlers.run(dict(destination="own", revision=3), {}))
+        self.assertFalse(handlers.run(dict(destination="own", revision=3, enrolment="*"), {}))
 
     def test_manual_iot_succeeds_while_subscription_is_pending(self):
         sns = self.api["sns"]
@@ -276,3 +283,82 @@ class Monitor(unittest.TestCase):
             handlers.run({}, metrics)
         self.assertEqual(metrics["WriteFailed"], 1)
         self.api["sns"].publish.assert_not_called()
+
+
+@patch.dict(handlers.ENV, STAGE="prod", TABLE="table", SERVED="marker", REQUIRE_TICKETS="true",
+            MIN_VERSION="1.0.0", FIRST_TICKET_VERSION="1.0.0")
+class Production(unittest.TestCase):
+    def setUp(self):
+        self.api = Mock()
+        clients = patch.object(handlers, "client", return_value=self.api)
+        clients.start()
+        self.addCleanup(clients.stop)
+
+    def write(self, **changes):
+        state = dict(destination="own", revision=8, sequence=2, enrolment="a"*64)
+        state.update(changes)
+        return handlers.writer(dict(revision=7, state=state), None)
+
+    def test_writer_refuses_unsafe_manual_and_automatic_moves_even_with_forged_settings(self):
+        for env in [dict(REQUIRE_TICKETS="false"), dict(MIN_VERSION="0.0.0"),
+                    dict(MIN_VERSION="1.0.1"), dict(FIRST_TICKET_VERSION=""),
+                    dict(FIRST_TICKET_VERSION="disabled"), dict(STAGE=""),
+                    dict(MIN_VERSION="0.0.0", FIRST_TICKET_VERSION="0.0.0"),
+                    dict(MIN_VERSION="1.0.0-beta.42", FIRST_TICKET_VERSION="1.0.0-beta.42")]:
+            with self.subTest(env=env), patch.dict(handlers.ENV, **env):
+                for automatic in (True, False):
+                    self.assertFalse(self.write(automatic=automatic, REQUIRE_TICKETS="true", STAGE="dev"))
+        for bad in (None, "", "x", "*,*", ",".join(["a"*64]*33)):
+            self.assertFalse(self.write(enrolment=bad))
+        self.api.update_item.assert_not_called()
+        self.api.put_parameter.assert_not_called()
+        with patch.dict(handlers.ENV, REQUIRE_TICKETS="false"):
+            self.assertTrue(self.write(destination="iot"))
+
+    def test_manual_and_automatic_move_keep_the_same_selection(self):
+        for manual in (True, False):
+            state = dict(destination="iot", revision=7, sequence=2, automatic=True,
+                         start=1, minute=31, enrolment="b"*64)
+            self.api.invoke.side_effect = lambda **kw: {"Payload": io.BytesIO(b"true")}
+            with patch.dict(handlers.ENV, WRITER="write", DRAIN="drain", HOST="example.invalid", TOPIC="alarms"), \
+                 patch.object(handlers, "read", return_value=state), patch.object(handlers.time, "time", return_value=1920), \
+                 patch.object(handlers, "health",return_value=""), patch.object(handlers, "telemetry"), \
+                 patch.object(handlers, "confirmed",return_value=True):
+                event = dict(destination="own", revision=7, enrolment="a"*64) if manual else {}
+                self.assertTrue(handlers.run(event, {}))
+                saved = json.loads(self.api.invoke.call_args.kwargs["Payload"])["state"]
+                self.assertEqual(saved["destination"], "own")
+                self.assertEqual(saved["enrolment"], ("a" if manual else "b")*64)
+
+    def test_wide_selection_requires_a_previous_selection_and_is_atomic(self):
+        for value in ("a"*64, "a"*64 + "," + "b"*64, "*"):
+            self.assertTrue(self.write(enrolment=value))
+            request = self.api.update_item.call_args.kwargs
+            self.assertEqual("attribute_exists(enrolment)" in request["ConditionExpression"], len(value) != 64)
+            self.assertIn("enrolment = :list", request["UpdateExpression"])
+            self.assertEqual(request["ExpressionAttributeValues"][":list"]["S"], value)
+
+    def test_rollback_forces_a_hold_and_disabled_manual_selection_is_refused(self):
+        for destination in ("own", "iot"):
+            state = dict(destination=destination, revision=7, sequence=2, automatic=True, enrolment="*")
+            self.api.invoke.side_effect = lambda **kw: {"Payload": io.BytesIO(b"true")}
+            with patch.dict(handlers.ENV, REQUIRE_TICKETS="false", WRITER="write"), \
+                 patch.object(handlers, "read", return_value=state), patch.object(handlers, "confirmed",return_value=False):
+                self.assertFalse(handlers.run(dict(destination="own", revision=7, enrolment="*"), {}))
+                self.assertTrue(handlers.run({}, {}))
+                saved = json.loads(self.api.invoke.call_args.kwargs["Payload"])["state"]
+                self.assertEqual(saved["destination"], "iot")
+                self.assertFalse(saved["automatic"])
+                self.assertEqual(saved["mail"][-1][2], "relay ticket requirements not met")
+
+    def test_grants_are_paginated_filtered_and_deduplicated_across_hours(self):
+        def grant(device, owner, ttl=8000):
+            return {"sk":{"S":device}, "ownerHash":{"S":owner}, "ttl":{"N":str(ttl)}}
+        self.api.get_paginator.return_value.paginate.side_effect = [
+            [{"Items":[grant("same","other")]}, {"Items":[grant("new","a"), grant("old","a",7200)]}],
+            [{"Items":[grant("same","a"), grant("prior","a")]}]]
+        self.assertEqual(list(handlers.grants(self.api, "a", 7200)), [[], ["new"], ["prior"]])
+        self.assertEqual([c.args for c in self.api.get_paginator.call_args_list], [("query",)]*2)
+        requests = [c.kwargs for c in self.api.get_paginator.return_value.paginate.call_args_list]
+        self.assertTrue(all(r["ConsistentRead"] for r in requests))
+        self.assertEqual([r["ExpressionAttributeValues"][":hour"]["S"] for r in requests], ["IOT#2", "IOT#1"])
