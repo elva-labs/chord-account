@@ -39,7 +39,7 @@ def public(report):
     for name in ("connect", "delivery", "echo", "reasons"):
         if name in report:
             keys = ("samples", "p50_ms", "p95_ms", "p99_ms", "max_ms",
-                    "worst_window", "worst_window_p95_ms", "worst_stream_p95_ms") if name != "reasons" else map(str, range(257))
+                    "worst_window", "worst_window_p95_ms", "worst_stream_p95_ms") if name != "reasons" else map(str, range(265))
             safe[name] = {k: report[name][k] for k in keys if type(report[name].get(k)) is int}
     return safe
 
