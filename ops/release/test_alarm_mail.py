@@ -97,7 +97,7 @@ class AlarmMail(unittest.TestCase):
                 self.assertEqual(output.read_text(), "unconfirmed=true\n" if count == "0" else "")
 
 
-@patch.dict(os.environ, STAGE="prod", TABLE="windows", CENTRAL="target")
+@patch.dict(os.environ, STAGE="prod", TABLE="windows", CENTRAL="target", MAIL_PROFILE="global.fixture")
 class Forward(unittest.TestCase):
     def record(self, message, source="RelayAlarms"):
         return dict(TopicArn="topic:" + source, MessageId="id", Timestamp="2026-01-01T10:00:00Z",
@@ -166,13 +166,63 @@ class Forward(unittest.TestCase):
         model.return_value.converse.return_value = self.reply()
         forward.deliver(self.record(event), Mock(), sns, 1, model)
         call = model.return_value.converse.call_args.kwargs
-        self.assertEqual(call["modelId"], "eu.amazon.nova-micro-v1:0")
+        self.assertEqual(call["modelId"], "global.fixture")
+        self.assertEqual(call["inferenceConfig"], {"maxTokens": 512})
+        output = call["outputConfig"]["textFormat"]
+        self.assertEqual(output["type"], "json_schema")
+        schema = json.loads(output["structure"]["jsonSchema"]["schema"])
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(set(schema["required"]), {"subject", "explanation", "meaning", "action", "group"})
+        self.assertEqual(schema["properties"]["group"]["enum"], list(forward.GROUPS))
         self.assertEqual(json.loads(call["messages"][0]["content"][0]["text"]), {
-            "component": "connection checks", "symptom": "execution errors", "condition": "breach", "Threshold": 1})
+            "category": "connection check errors", "state": "ALARM", "stage": "prod",
+            "since": "2026-12-19 13:42:00 UTC", "metrics": {"Threshold": 1}})
         mail = sns.publish.call_args.kwargs
         self.assertEqual(mail["Subject"], "[production] Relay: Connection checks are failing")
         for value in ("WatchCheckErrors", "ALARM", "13:42:00 UTC", "Threshold 1", "Connections may be delayed"):
             self.assertIn(value, mail["Message"])
+
+    def test_ignores_reasoning_and_requires_one_final_answer(self):
+        reply = self.reply()
+        blocks = reply["output"]["message"]["content"]
+        blocks.insert(0, {"reasoningContent": {"reasoningText": {"text": "not for mail"}}})
+        self.assertEqual(forward.validated(reply)["subject"], "Connection checks are failing")
+        blocks.append({"text": "extra"})
+        with self.assertRaises(ValueError):
+            forward.validated(reply)
+        del blocks[1:]
+        with self.assertRaises(ValueError):
+            forward.validated(reply)
+
+    @patch.dict(os.environ, STAGE="dev")
+    def test_global_input_is_closed_for_each_message_family(self):
+        model = Mock()
+        private = "private@invalid arn:aws:logs: 192.0.2.1"
+        for message, source, category, state in [
+            (dict(move="warning", detail="memory limit " + private, since=private),
+             "RelayAlarms", "memory limit", "warning"),
+            (dict(move="daily", detail=private), "RelayAlarms", "metered relay fallback", "reminder"),
+            ("forecast " + private, "NotificationBudgetTopic", "Notifications budget", "forecast"),
+            (private, "RelayBudgetInput", "Relay budget", "actual"),
+        ]:
+            forward.deliver(self.record(message, source), Mock(), Mock(), 1, model)
+            request = model.return_value.converse.call_args.kwargs
+            self.assertNotIn(private, str(request))
+            self.assertEqual(json.loads(request["messages"][0]["content"][0]["text"]), {
+                "category": category, "stage": "dev", "state": state, "since": "2026-01-01 10:00:00 UTC"})
+        model.reset_mock()
+        forward.deliver(self.record(dict(AlarmName=private, NewStateValue="ALARM")), Mock(), Mock(), 1, model)
+        forward.deliver(self.record(private), Mock(), Mock(), 1, model)
+        model.assert_not_called()
+
+    def test_largest_metric_payload_fits_the_input_limit(self):
+        event = dict(self.examples[0], AlarmName="NotificationsDeadLettersAlarm",
+                     Trigger=dict.fromkeys(["Threshold", "Period", "EvaluationPeriods", "DatapointsToAlarm"], 9999999.999))
+        model = Mock()
+        forward.deliver(self.record(event, "NotificationAlarms"), Mock(), Mock(), 1, model)
+        request = model.return_value.converse.call_args.kwargs
+        size = len(forward.PROMPT) + len(forward.SCHEMA) + len(request["messages"][0]["content"][0]["text"])
+        self.assertLessEqual(size, 1024)
 
     def test_model_failures_send_exact_plain_mail(self):
         record = self.record(self.examples[0])

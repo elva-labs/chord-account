@@ -307,7 +307,9 @@ Three CloudWatch alarms on IoT's publish and connect rates are $0.10 each, $0.30
 
 [Alarm mail](deploy.md#alarm-mail) adds a CloudWatch metric math alarm per stage. At $0.10 per standard metric, four metrics cost $0.40 a month per stage before free allowances. The totals exclude this. SNS delivery, Lambda invocations, DynamoDB requests for five-minute windows and SQS dead letters should cost less than a cent each at a few hundred notices a month.
 
-The [Stockholm Bedrock price list](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/eu-north-1/index.json) dated 2026-12-23 lists on-demand Nova Micro at $0.038 per million input tokens and $0.152 per million output tokens. At 100 calls per stage per month with 300 input and 100 output tokens each, that is $0.00266 per stage. The forwarder allows 20 attempts per UTC day and limits replies to 160 tokens. At 400 input and 160 output tokens for all 600 attempts in a 30-day month, inference costs about $0.024 per stage. These are estimates. Failed attempts also consume the allowance.
+[Amazon Ergo 1.0 on the global profile](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html) costs $1 per million input tokens and $3 per million output tokens, including reasoning. At 100 calls per stage per month with 400 input and 300 output tokens each, inference costs $0.13 per stage.
+
+The forwarder reserves each attempt before calling, including failures. At 20 attempts per UTC day for 31 days, each stage can make 620 calls. At the full 512 output tokens each that is 317,440 output tokens, or $0.95232. The prompt, schema and event together are limited to 1,024 UTF-8 bytes. Allowing 1,536 input tokens per call including formatting gives a worst-case estimate of **$1.91 per stage** rounded up, or **$3.81 across both stages**. Bedrock does not support counting tokens in advance for this model. The input allowance is a costing assumption, so the estimate is not a billing limit. These figures exclude the fixed monitoring costs above.
 
 ## A relay on Lightsail
 

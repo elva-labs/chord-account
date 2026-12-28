@@ -178,16 +178,18 @@ internal static partial class Checks
         var grants = Statements(edge.Named("MailPublisherDefaultPolicy")["Properties"]!).ToList();
         Require(Render(grants.Single(statement => Text(statement["Action"]) == "sns:Publish")["Resource"]) == "BudgetTopic",
             "the forwarder publishes only to the local central topic");
-        const string profile = "arn:AWS::Partition:bedrock:eu-north-1:AWS::AccountId:inference-profile/eu.amazon.nova-micro-v1:0";
+        const string profile = "arn:AWS::Partition:bedrock:eu-north-1:AWS::AccountId:inference-profile/" + AlarmDelivery.Profile;
+        Require(Text(edge.Named("MailForwarder")["Properties"]!["Environment"]!["Variables"]!["MAIL_PROFILE"])
+            == AlarmDelivery.Profile, "the mail function uses the authorised profile");
         var bedrock = grants.Where(statement => Many(statement["Action"])
             .Any(action => Text(action).StartsWith("bedrock:", StringComparison.Ordinal))).ToList();
         Require(bedrock.Count == 2 && bedrock.All(statement => Text(statement["Action"]) == "bedrock:InvokeModel")
             && bedrock.Any(statement => Render(statement["Resource"]) == profile)
             && bedrock.Any(statement => Render(statement["Condition"]?["StringEquals"]?["bedrock:InferenceProfileArn"]) == profile
                 && Many(statement["Resource"]).Select(Render).Order().SequenceEqual(
-                    new[] { "eu-central-1", "eu-north-1", "eu-west-1", "eu-west-3" }
-                        .Select(region => $"arn:AWS::Partition:bedrock:{region}::foundation-model/amazon.nova-micro-v1:0"))),
-            "only Nova Micro via the Stockholm EU profile can be invoked");
+                    new[] { "", "eu-north-1" }
+                        .Select(region => $"arn:AWS::Partition:bedrock:{region}::foundation-model/{AlarmDelivery.Model}"))),
+            "only the mail model via the Stockholm global profile can be invoked");
     }
 
     /// <summary>

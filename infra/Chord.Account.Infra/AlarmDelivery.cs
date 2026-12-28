@@ -13,6 +13,9 @@ namespace Chord.Account.Infra;
 
 internal sealed class AlarmDelivery
 {
+    internal const string Model = "amazon.ergo-1.0";
+    internal const string Profile = "global." + Model;
+
     internal static string Name(Settings settings) => settings.Staged("chord-account-forward");
     internal static string Arn(Settings settings) =>
         $"arn:{Aws.PARTITION}:lambda:{Settings.EdgeRegion}:{Aws.ACCOUNT_ID}:function:{Name(settings)}";
@@ -29,8 +32,7 @@ internal sealed class AlarmDelivery
         CentralArn = central.TopicArn;
         _ = new CfnOutput(edge, "CentralTopic", new CfnOutputProps { Value = CentralArn });
 
-        const string model = "amazon.nova-micro-v1:0";
-        var profile = $"arn:{Aws.PARTITION}:bedrock:{Settings.MainRegion}:{Aws.ACCOUNT_ID}:inference-profile/eu.{model}";
+        var profile = $"arn:{Aws.PARTITION}:bedrock:{Settings.MainRegion}:{Aws.ACCOUNT_ID}:inference-profile/{Profile}";
         role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
         {
             Actions = new[] { "bedrock:InvokeModel" }, Resources = new[] { profile },
@@ -38,8 +40,8 @@ internal sealed class AlarmDelivery
         role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
         {
             Actions = new[] { "bedrock:InvokeModel" },
-            Resources = new[] { "eu-central-1", "eu-north-1", "eu-west-1", "eu-west-3" }
-                .Select(region => $"arn:{Aws.PARTITION}:bedrock:{region}::foundation-model/{model}").ToArray(),
+            Resources = new[] { Settings.MainRegion, "" }
+                .Select(region => $"arn:{Aws.PARTITION}:bedrock:{region}::foundation-model/{Model}").ToArray(),
             Conditions = new Dictionary<string, object>
             {
                 ["StringEquals"] = new Dictionary<string, string> { ["bedrock:InferenceProfileArn"] = profile },
@@ -72,7 +74,7 @@ internal sealed class AlarmDelivery
             Runtime = new Runtime("python3.15", RuntimeFamily.PYTHON),
             Timeout = Duration.Seconds(20), DeadLetterQueue = dead, RetryAttempts = 2,
             Environment = new Dictionary<string, string> { ["CENTRAL"] = CentralArn,
-                ["TABLE"] = table.TableName, ["STAGE"] = settings.Stage },
+                ["TABLE"] = table.TableName, ["STAGE"] = settings.Stage, ["MAIL_PROFILE"] = Profile },
         });
         foreach (var topic in new[] { relay, notifications })
         {
