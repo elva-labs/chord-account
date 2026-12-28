@@ -11,12 +11,21 @@ pub const MAX_PEERS: usize = 2000;
 pub struct State {
     pub router: Router,
     pub rechecks: u64,
+    pub failed_rechecks: u64,
     pub recheck_ms: u64,
     pub entries: u64,
     revision: u64,
     last: Option<Instant>,
 }
 impl State {
+    fn capacity(&self, key: (chord_account_wire::Id, chord_account_wire::Id)) -> Result<(), u8> {
+        if self.router.peers.len() >= MAX_PEERS && !self.router.peers.contains_key(&key) {
+            stats::count(&stats::CAPACITY);
+            return Err(0x88);
+        }
+        Ok(())
+    }
+
     pub fn healthy(&self) -> bool {
         self.last
             .is_some_and(|t| t.elapsed() < Duration::from_secs(90))
@@ -101,7 +110,11 @@ impl<C: Check> Broker<C> {
     }
     pub async fn admit(&self, c: Connect<'_>) -> Result<Session, u8> {
         let key = (c.account, c.device);
-        let g = self.state.lock().unwrap().router.begin(key);
+        let g = {
+            let mut state = self.state.lock().unwrap();
+            state.capacity(key)?;
+            state.router.begin(key)
+        };
         let _pending = Pending(&self.state, key, g);
         let checked = Instant::now();
         let response = timeout(
@@ -137,11 +150,7 @@ impl<C: Check> Broker<C> {
             expiry: identity.expiry,
             checked,
         };
-        // The live health probe installs a temporary peer under this same lock.
-        if state.router.peers.len() >= MAX_PEERS && !state.router.peers.contains_key(&key) {
-            stats::count(&stats::CAPACITY);
-            return Err(0x88);
-        }
+        state.capacity(key)?;
         state.router.install(key, g, grant, c.will)
     }
     fn snapshot(&self) -> Vec<(Entry, Generation)> {
@@ -163,12 +172,16 @@ impl<C: Check> Broker<C> {
             })
             .collect()
     }
+    fn failed_recheck(&self) {
+        stats::count(&stats::RECHECK_FAILED);
+        self.state.lock().unwrap().failed_rechecks += 1;
+    }
     async fn batch(&self, batch: &[(Entry, Generation)]) {
         if !self.attempt(batch).await {
-            crate::stats::count(&crate::stats::RECHECK_FAILED);
+            self.failed_recheck();
             sleep(Duration::from_secs(4)).await;
             if !self.attempt(batch).await {
-                crate::stats::count(&crate::stats::RECHECK_FAILED);
+                self.failed_recheck();
             }
         }
     }
@@ -266,16 +279,17 @@ mod tests {
     use tokio::sync::Notify;
     const A: Id = Fixed([1; 16]);
     const D: Id = Fixed([2; 16]);
-    pub const MAX_PEERS: usize = 2000;
 
     #[derive(Default)]
     struct Fake {
         response: Mutex<Option<Decisions>>,
+        calls: Mutex<usize>,
         started: Notify,
         resume: Notify,
     }
     impl Check for Fake {
         async fn admit(&self, r: Admit<'_>) -> Option<Admission> {
+            *self.calls.lock().unwrap() += 1;
             if r.password == "junk" {
                 return Some(Admission {
                     revision: 2,
@@ -320,6 +334,13 @@ mod tests {
         });
     }
     #[tokio::test(start_paused = true)]
+    async fn retries_count_as_failed_rechecks() {
+        let b = Broker::new(Fake::default());
+        b.batch(&[]).await;
+        assert_eq!(b.state.lock().unwrap().failed_rechecks, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn full_broker_allows_takeover_only() {
         let b = Broker::new(Fake::default());
         let mut sessions = vec![b.admit(connect("valid")).await.unwrap()];
@@ -343,9 +364,12 @@ mod tests {
                     .unwrap(),
             );
         }
-        let mut extra = connect("valid");
-        extra.device = A;
-        assert!(matches!(b.admit(extra).await, Err(0x88)));
+        for _ in 0..50 {
+            let mut extra = connect("valid");
+            extra.device = A;
+            assert!(matches!(b.admit(extra).await, Err(0x88)));
+        }
+        assert_eq!(*b.check.calls.lock().unwrap(), 1);
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(b.admit(connect("valid")).await.is_ok());
         assert_eq!(*sessions[0].stop.borrow(), 0x8e);

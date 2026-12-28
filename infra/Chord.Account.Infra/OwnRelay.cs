@@ -66,7 +66,11 @@ internal sealed class OwnRelay : Construct
         var region = $"arn:{Aws.PARTITION}";
         var account = $"{Aws.REGION}:{Aws.ACCOUNT_ID}";
         var parameter = $"{region}:ssm:{account}:parameter/chord-account/{settings.Stage}/relay";
-        Grant("ssm:GetParameter ssm:PutParameter", $"{parameter}/check", $"{parameter}/command", $"{parameter}/ticket", $"{parameter}/stats");
+        Grant("ssm:GetParameter ssm:PutParameter", $"{parameter}/check", $"{parameter}/command", $"{parameter}/ticket");
+        if (settings.Stage == "dev")
+        {
+            Grant("ssm:GetParameter ssm:PutParameter", $"{parameter}/stats");
+        }
         Grant("sns:GetTopicAttributes", topic.TopicArn);
         _ = new CfnOutput(Stack.Of(this), "RelayAlarmTopic", new CfnOutputProps { Value = topic.TopicArn });
         Grant("ssm:PutParameter", $"{parameter}/ssh-until");

@@ -1263,9 +1263,9 @@ internal static partial class Checks
                 $"ssm:GetParameter {parameter}/check", $"ssm:GetParameter {parameter}/command",
                 $"ssm:PutParameter {parameter}/check", $"ssm:PutParameter {parameter}/command",
                 $"ssm:PutParameter {parameter}/ssh-until", "sns:GetTopicAttributes RelayAlarms",
-                $"ssm:GetParameter {parameter}/stats", $"ssm:PutParameter {parameter}/stats",
                 $"ssm:GetParameter {parameter}/ticket", $"ssm:PutParameter {parameter}/ticket",
-            });
+            }.Concat(settings.Stage == "dev" ? new[] { $"ssm:GetParameter {parameter}/stats", $"ssm:PutParameter {parameter}/stats" }
+                : Array.Empty<string>()).ToArray());
             GitHubRole("WatchOperator", settings.Staged("chord-account-relay-switch"),
                 new[] { "lambda:InvokeFunction WatchProbe" });
             var writes = RoleGrants("WatchWriterRole").Where(g => !g.StartsWith("logs:", StringComparison.Ordinal));

@@ -196,6 +196,8 @@ struct Run<'a> {
     pending: HashMap<(usize, Topic, u64), Expected>,
     totals: Totals,
     opened: usize,
+    ramp: Instant,
+    steady: Option<Instant>,
     #[cfg(test)]
     fault: Option<&'static str>,
 }
@@ -208,6 +210,8 @@ impl<'a> Run<'a> {
             pending: HashMap::new(),
             totals: Totals::default(),
             opened: 0,
+            ramp: Instant::now(),
+            steady: None,
             #[cfg(test)]
             fault: None,
         }
@@ -283,7 +287,9 @@ impl<'a> Run<'a> {
             return Err("slow");
         }
         if let Some(start) = expected.echo {
-            self.totals.echo.record(start.elapsed());
+            self.totals
+                .echo
+                .record(start - self.steady.unwrap(), i / 2, start.elapsed());
         } else {
             self.send(i, 112, Some(expected.sent))?;
         }
@@ -353,11 +359,24 @@ impl<'a> Run<'a> {
                 }
             }
             Message::Ready(i, client, elapsed) => {
-                self.totals.connect.record(elapsed);
+                if elapsed >= Duration::from_secs(30) {
+                    return Err("setup");
+                }
+                self.totals
+                    .connect
+                    .record(self.ramp.elapsed(), i / 2, elapsed);
                 self.totals.refused += 1;
                 let p = &mut self.peers[i];
                 if p.client.replace(client).is_some() {
-                    self.totals.renewals += 1
+                    self.totals.renewals += 1;
+                    let (account, from) = self.plan.peers[i];
+                    if let Some(will) = self.pending.get_mut(&(
+                        i ^ 1,
+                        Topic::All { account, from },
+                        p.generation - 1,
+                    )) {
+                        will.sent = Instant::now();
+                    }
                 } else {
                     self.opened += 1
                 }
@@ -368,6 +387,14 @@ impl<'a> Run<'a> {
                 if let Some(fault) = self.fault.take() {
                     match fault {
                         "loss" => return Ok(()),
+                        "duplicate" => self.receive(i, p.clone())?,
+                        "corrupt" => {
+                            let mut damaged = p;
+                            let mut data = damaged.payload.to_vec();
+                            *data.last_mut().unwrap() ^= 1;
+                            damaged.payload = data.into();
+                            return self.receive(i, damaged);
+                        }
                         "wrong" => return self.receive(i ^ 2, p),
                         "slow" => tokio::time::sleep(Duration::from_millis(2050)).await,
                         _ => unreachable!(),
@@ -395,11 +422,11 @@ impl<'a> Run<'a> {
         {
             return Err("expiry");
         }
-        if self
-            .pending
-            .values()
-            .any(|e| e.sent.elapsed().as_secs() >= 2)
-        {
+        if self.pending.iter().any(|((i, topic, _), e)| {
+            let admitting =
+                matches!(topic, Topic::All { .. }) && self.peers[i ^ 1].connecting.is_some();
+            !admitting && e.sent.elapsed().as_secs() >= 2
+        }) {
             return Err("loss");
         }
         Ok(())
@@ -416,9 +443,9 @@ impl<'a> Run<'a> {
         let mut waiting = None;
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut start = None;
+
         let mut scheduled = 0;
-        let target = self.plan.seconds * 10 * self.plan.streams as u64;
+        let target = self.plan.seconds * 10;
         let mut check = Instant::now();
         loop {
             tokio::select! {
@@ -433,8 +460,8 @@ impl<'a> Run<'a> {
                 }
                 Some(msg) = rx.recv() => {
                     self.event(msg).await?;
-                    if self.opened == self.peers.len() && start.is_none() {
-                        start = Some(Instant::now());
+                    if self.opened == self.peers.len() && self.steady.is_none() {
+                        self.steady = Some(Instant::now());
                         println!("ready");
                     }
                     continue;
@@ -445,22 +472,22 @@ impl<'a> Run<'a> {
                 self.check_progress()?;
                 check = Instant::now() + Duration::from_millis(250);
             }
-            let elapsed = start.map(|t| t.elapsed()).unwrap_or_default();
+            let elapsed = self.steady.map(|t| t.elapsed()).unwrap_or_default();
             if elapsed.as_secs() >= self.plan.seconds {
                 if elapsed >= Duration::from_secs(self.plan.seconds) + Duration::from_millis(2100) {
-                    if !self.pending.is_empty() {
-                        return Err("loss");
-                    }
-                    if self
-                        .peers
-                        .iter()
-                        .any(|p| p.connecting.is_some() || p.replacing.is_some())
+                    if self.peers.iter().any(|p| p.connecting.is_some()) || !self.pending.is_empty()
                     {
+                        continue;
+                    }
+                    if self.peers.iter().any(|p| p.replacing.is_some()) {
                         return Err("takeover");
                     }
-                    return self
-                        .totals
-                        .check(target, self.plan.echo_limit, self.plan.setup_limit);
+                    return self.totals.check(
+                        self.plan.streams,
+                        target,
+                        self.plan.echo_limit,
+                        self.plan.setup_limit,
+                    );
                 }
                 continue;
             }
@@ -478,7 +505,7 @@ impl<'a> Run<'a> {
                         _ => 300,
                     });
             }
-            if start.is_some() {
+            if self.steady.is_some() {
                 let due = (elapsed.as_millis() / 10) as usize;
                 if due > scheduled + 10 {
                     return Err("scheduler");
@@ -548,9 +575,12 @@ mod tests {
     struct CheckHere;
     impl Check for CheckHere {
         async fn admit(&self, r: Admit<'_>) -> Option<Admission> {
+            if r.password == "cold" {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+            }
             Some(Admission {
                 revision: 1,
-                grant: (r.password == "valid").then_some(Identity {
+                grant: (matches!(r.password, "valid" | "cold")).then_some(Identity {
                     account: Fixed([1 + r.device.0[0] / 2; 16]),
                     auth_time: 1,
                     expiry: u64::MAX,
@@ -583,9 +613,9 @@ mod tests {
                 .map(|i| (Fixed([1 + i / 2; 16]), Fixed([i; 16])))
                 .collect(),
             streams: 2,
-            seconds: 3,
+            seconds: if fault == Some("cold") { 10 } else { 3 },
             echo_limit: 500,
-            setup_limit: 2000,
+            setup_limit: 3000,
         };
         let (tx, rx) = mpsc::channel(8);
         for index in [0, 1, 2, 3] {
@@ -602,14 +632,19 @@ mod tests {
             let _ = tx
                 .send(Credential {
                     index: 0,
-                    password: "valid".into(),
+                    password: if fault == Some("cold") {
+                        "cold"
+                    } else {
+                        "valid"
+                    }
+                    .into(),
                     issued: now(),
                 })
                 .await;
         });
         let mut run = Run::new(&plan);
-        run.fault = fault;
-        let verdict = tokio::time::timeout(Duration::from_secs(14), run.drive(ep, rx))
+        run.fault = fault.filter(|f| *f != "cold");
+        let verdict = tokio::time::timeout(Duration::from_secs(20), run.drive(ep, rx))
             .await
             .unwrap();
         if verdict.is_ok() {
@@ -635,5 +670,18 @@ mod tests {
     #[tokio::test]
     async fn slow() {
         assert_eq!(local(Some("slow")).await, Err("slow"))
+    }
+
+    #[tokio::test]
+    async fn cold_renewal() {
+        assert_eq!(local(Some("cold")).await, Ok(()))
+    }
+    #[tokio::test]
+    async fn duplicate() {
+        assert_eq!(local(Some("duplicate")).await, Err("isolation"))
+    }
+    #[tokio::test]
+    async fn corrupt() {
+        assert_eq!(local(Some("corrupt")).await, Err("corruption"))
     }
 }

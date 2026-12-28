@@ -125,7 +125,12 @@ class Deployment(unittest.TestCase):
         store = Store()
         output = {"RelayCheckUrl": "https://example.invalid"}
         deploy.release(remote, output, {}, store, False)
+        self.assertIn(deploy.material.PREFIX + "stats", store.items)
         self.assertEqual(carrier.call_count, 2)
+        with patch.object(deploy.material, "PREFIX", "/chord-account/prod/relay/"):
+            other = Store()
+            deploy.release(remote, output, {}, other, False)
+            self.assertFalse(any(name.endswith("/stats") for name in other.items))
         self.assertEqual(remote.call_args.args[0], "bash /etc/chord/installer prune")
         carrier.side_effect = ValueError("192.0.2.3 planted-secret")
         log = io.StringIO()

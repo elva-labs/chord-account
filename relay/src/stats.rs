@@ -69,6 +69,7 @@ pub(crate) fn snapshot(state: &std::sync::Mutex<crate::policy::State>) -> std::i
     let memory = crate::server::memory_bytes().ok_or_else(invalid)?;
     let s = state.lock().unwrap();
     Ok(serde_json::json!({
+        "commit": option_env!("RELAY_COMMIT"), "failed_rechecks": s.failed_rechecks,
         "uptime_ms": elapsed, "in": network[0], "out": network[1],
         "memory": memory, "rechecks": s.rechecks, "recheck_ms": s.recheck_ms, "entries": s.entries,
         "open": s.router.peers.len(), "queue": GLOBAL - s.router.global.available_permits(),
