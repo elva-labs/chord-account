@@ -6,6 +6,8 @@ import time
 CONTROL = {"pk": {"S": "RELAY_LOAD"}, "sk": {"S": "RUN"}}
 CAP = 200_000_000_000
 MIB = 1 << 20
+# This many streams at once is a peak, which may draw on burst capacity.
+PEAK = 95
 PROJECT = "chord-relay-load-dev"
 
 
@@ -15,7 +17,10 @@ class Stop(Exception):
 
 def validate(plan):
     count, streams, seconds = (plan[k] for k in ("connections", "streams", "seconds"))
-    if (count, streams) not in ((500, 25), (1000, 50), (2000, 100)) or not 900 <= seconds <= 86400:
+    # The relay admits 2,000. The larger steps leave room for the stage's own devices.
+    if (count, streams) not in ((500, 25), (1900, 40), (1900, PEAK)) or not 900 <= seconds <= 86400:
+        raise Stop("inputs")
+    if streams == PEAK and seconds > 3600:
         raise Stop("inputs")
     if not (0 < plan["echo_limit"] <= 2000 and 0 < plan["setup_limit"] <= 30000):
         raise Stop("baseline")
@@ -104,7 +109,8 @@ def rechecks(count, report):
         raise Stop("coverage")
 
 
-def steady(rows, cpu, seconds, report):
+def steady(rows, cpu, plan, report):
+    seconds = plan["seconds"]
     if len(rows) < seconds / 40 or len(cpu) < 2:
         raise Stop("coverage")
     width = min(120, len(rows) // 3)
@@ -113,7 +119,10 @@ def steady(rows, cpu, seconds, report):
             return statistics.median(v[name] for v in values)
         report[name + "_growth_bytes"] = median(rows[-width:]) - median(rows[:width])
     report["steady_cpu_percent"] = round(statistics.mean(cpu), 3)
-    if max(statistics.mean(cpu), statistics.mean(cpu[-2:]), report.get("depleted_cpu_percent", 0)) >= 10:
+    if plan["streams"] == PEAK:
+        if "depleted_cpu_percent" in report:
+            raise Stop("cpu")
+    elif max(statistics.mean(cpu), statistics.mean(cpu[-2:]), report.get("depleted_cpu_percent", 0)) >= 10:
         raise Stop("cpu")
     if seconds >= 7200 and report["memory_growth_bytes"] > 8 * MIB:
         raise Stop("growth")
