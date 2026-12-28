@@ -155,6 +155,8 @@ def health(host, metrics):
         response = conn.getresponse()
         if response.status == 507:
             metrics["MemoryLimit"] = 1
+        if response.status == 200:
+            metrics["Filling"] = int(response.getheader("X-Relay-Filling") == "1")
         return {200: "", 504: "check function", 503: "router", 507: "memory"}.get(
             response.status, "health status")
     except socket.gaierror:
@@ -357,6 +359,11 @@ def telemetry(metrics, state):
             total = max(total + carried, previous["total"])
         state["transfer"] = dict(month=month, instance=instance, carried=carried, total=total)
         metrics["TransferPercent"] = total * 100 / 2_000_000_000_000
+        # An hour outlasts a short peak, which burst capacity covers.
+        points = api.get_instance_metric_data(instanceName=instance, metricName="CPUUtilization",
+            startTime=int(now.timestamp()) - 3600, endTime=now, period=300, unit="Percent", statistics=["Average"])["metricData"]
+        if len(points) >= 10:
+            metrics["ProcessorPercent"] = sum(p["average"] for p in points) / len(points)
         return True
     return False
 
