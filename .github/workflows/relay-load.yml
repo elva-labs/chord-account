@@ -13,11 +13,11 @@ on:
         default: false
       connections:
         type: choice
-        options: ['500', '1000', '2000']
+        options: ['500', '1900']
         required: true
       streams:
         type: choice
-        options: ['25', '50', '100']
+        options: ['25', '40', '95']
         required: true
       duration:
         description: Minutes at full load (15 to 1440)

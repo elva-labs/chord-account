@@ -567,8 +567,10 @@ fn main() {
     assert!(
         plan.stage == "dev"
             && plan.host.starts_with("link-1.")
-            && plan.peers.len() == plan.streams * 20
-            && matches!(plan.streams, 25 | 50 | 100)
+            && matches!(
+                (plan.peers.len(), plan.streams),
+                (500, 25) | (1900, 40) | (1900, 95)
+            )
             && (1..=86400).contains(&plan.seconds)
     );
     let (tx, rx) = mpsc::channel(4);

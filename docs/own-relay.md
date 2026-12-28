@@ -90,9 +90,10 @@ Run [Dev relay load](deploy.md#dev-relay-load) on a quiet stage in this order. R
 | Connections | Active streams | Publishes and deliveries per second, each | Minutes at full load |
 |---:|---:|---:|---:|
 | 500 | 25 | 500 | 15 |
-| 1,000 | 50 | 1,000 | 15 |
-| 2,000 | 100 | 2,000 | 15 |
-| 2,000 | 100 | 2,000 | 120 |
+| 1,900 | 95 | 1,900 | 15 |
+| 1,900 | 40 | 800 | 120 |
+
+The relay admits 2,000 devices. The larger steps stay below that so that a device already on the stage does not take a place the run needs. At 15 driving hours a month 1,900 users average 39 active streams, which is the two-hour step. The step with 95 streams is a peak that may draw on burst capacity.
 
 Start one connection a second for 60 devices, then two a second for 60, then one every 320 ms. Keep at least 300 ms between later attempts. Repeat the offsets every twelve minutes with fresh credentials. Each account has two devices, one on each carrier. Both subscribe to direct and broadcast traffic. Each tries a QoS 1 publish to another account and must receive 0x87. Both directions of a pair pause briefly to drain before renewal. Require the previous socket to receive 0x8E and the other device to receive its exact will. The two-second will deadline starts when the replacement is ready. A failed connection ends the measurement. Devices in a pair connect in sequence. At the fastest ramp an average setup above about 340 ms on the first device can build a backlog. A credential more than 30 seconds old ends the run even when setup p95 is within its limit.
 
@@ -100,7 +101,7 @@ Start timing after all subscriptions and refusals. Each active pair sends ten re
 
 Measure sample count, median, p95, p99 and maximum in milliseconds for setup, one-way delivery and round-trip echo. Setup includes TLS, both subscriptions and the refusal. Require setup and echo p95 at most 10 ms above matched IoT measurements over the whole run and in each five-minute window with samples, including partial windows. Apply the echo limit to each stream as well. Number setup windows from the start of the ramp and echo windows from the start of traffic, starting at one. Report the worst window number and p95 and the worst pair p95 for each metric. The setup p95 per pair is for information only. Repeat short comparisons from Sweden and farther away before sizing production. The load worker stays in Stockholm and never contacts IoT.
 
-Require sampled service memory below 600 MiB and steady CPU below 10% across the full five-minute intervals, over the last two and over any intervals with zero burst capacity. Require a burst capacity reading at every CPU timestamp and record the lowest value. A run with burst capacity left does not demonstrate performance after depletion. Sample memory, queued bytes, open sessions, recheck counts, batch entries and total recheck time about every 20 seconds. Retry a failed statistics read twice. Stop on a gap over 60 seconds, a failed recheck, a switch change, fewer open sessions than the step has or more than ten others. Expect one recheck entry per connection per minute of steady samples. Allow one cycle plus a batch of 100 at the boundaries because the first cycle can include the ramp.
+Require sampled service memory below 600 MiB and for all but the peak step steady CPU below 10% across the full five-minute intervals, over the last two and over any intervals with zero burst capacity. Require a burst capacity reading at every CPU timestamp and record the lowest value. The peak step fails if burst capacity runs out. A run with burst capacity left does not demonstrate performance after depletion. Sample memory, queued bytes, open sessions, recheck counts, batch entries and total recheck time about every 20 seconds. Retry a failed statistics read twice. Stop on a gap over 60 seconds, a failed recheck, a switch change, fewer open sessions than the step has or more than ten others. Expect one recheck entry per connection per minute of steady samples. Allow one cycle plus a batch of 100 at the boundaries because the first cycle can include the ramp.
 
 Check the regional Lambda pool of ten and the minute monitor every minute. Stop on any throttle. Allow five minutes for reporting and require a throttle count, peak concurrency and at least one monitor invocation for each minute. Report shared pool pressure separately and repeat with isolated concurrency before using a result to size production.
 

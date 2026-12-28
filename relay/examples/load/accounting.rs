@@ -188,7 +188,7 @@ fn bursts_and_outliers_cannot_hide_in_a_day() {
 
 #[test]
 fn isolated_slow_setups_are_visible_without_failing_the_pair() {
-    // At 2,000 connections a short run gives each pair only four to six setups.
+    // At 1,900 connections a short run gives each pair only four to six setups.
     for (every, slow_ms, limit) in [(4300, 1100, 1000), (100, 180, 160)] {
         let mut t = Totals::default();
         for i in 0..4300 {

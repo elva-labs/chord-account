@@ -293,7 +293,7 @@ def finish(cw, lightsail, plan, report, begin, rows):
         report["depleted_cpu_percent"] = sum(depleted) / len(depleted)
     report.update(min_burst_percent=min(burst[t] for t in times), cpu_samples=len(cpu), tail_cpu_percent=sum(cpu[-2:]) / 2)
     costs(plan, report)
-    steady(rows, cpu, plan["seconds"], report)
+    steady(rows, cpu, plan, report)
 
 
 def collect(accounts, cw, lightsail, plan, report, begin, rows):

@@ -11,7 +11,7 @@ import limits
 import watch
 import worker
 
-PLAN = dict(connections=2000, streams=100, seconds=86400, echo_limit=100, setup_limit=1000)
+PLAN = dict(connections=1900, streams=40, seconds=86400, echo_limit=100, setup_limit=1000)
 
 
 class Buildspec(unittest.TestCase):
@@ -27,11 +27,11 @@ class Buildspec(unittest.TestCase):
 
 class Limits(unittest.TestCase):
     def test_only_the_three_steps_within_budget(self):
-        for count in (500, 1000, 2000):
-            estimate = limits.validate(dict(PLAN, connections=count, streams=count // 20))
+        for count, streams, seconds in ((500, 25, 86400), (1900, 40, 86400), (1900, 95, 3600)):
+            estimate = limits.validate(dict(PLAN, connections=count, streams=streams, seconds=seconds))
             self.assertLess(estimate["gb"], 200)
-            self.assertEqual(estimate["build_usd"], 7.5)
-        for changes in (dict(streams=50), dict(seconds=899), dict(seconds=86401), dict(echo_limit=0)):
+            self.assertEqual(estimate["build_usd"], round((seconds / 60 + 60) * .005, 2))
+        for changes in (dict(connections=2000), dict(streams=50), dict(streams=95), dict(seconds=899), dict(seconds=86401), dict(echo_limit=0)):
             with self.assertRaises(limits.Stop):
                 limits.validate(dict(PLAN, **changes))
 
@@ -65,27 +65,33 @@ class Limits(unittest.TestCase):
 
     def test_two_hours_check_growth(self):
         rows = [dict(memory=1, queue=1)] * 180 + [dict(memory=9 * limits.MIB, queue=1)] * 180
-        limits.steady(rows, [9, 9], 900, {})
+        limits.steady(rows, [9, 9], dict(PLAN, seconds=900), {})
         with self.assertRaisesRegex(limits.Stop, "growth"):
-            limits.steady(rows, [9, 9], 7200, {})
+            limits.steady(rows, [9, 9], dict(PLAN, seconds=7200), {})
 
     def test_day(self):
         rows = [dict(memory=1, queue=1)] * 4200
-        limits.steady(rows, [9, 10], 86400, {})
+        limits.steady(rows, [9, 10], dict(PLAN, seconds=86400), {})
         for reason, changes in (("growth", dict(memory=9 * limits.MIB)), ("queue", dict(queue=2 * limits.MIB))):
             with self.assertRaisesRegex(limits.Stop, reason):
-                limits.steady(rows + [dict(rows[0], **changes)] * 120, [9, 9], 86400, {})
+                limits.steady(rows + [dict(rows[0], **changes)] * 120, [9, 9], dict(PLAN, seconds=86400), {})
         with self.assertRaisesRegex(limits.Stop, "cpu"):
-            limits.steady(rows, [10, 10], 86400, {})
+            limits.steady(rows, [10, 10], dict(PLAN, seconds=86400), {})
         with self.assertRaisesRegex(limits.Stop, "cpu"):
-            limits.steady(rows, [1, 1], 86400, {"depleted_cpu_percent": 10})
+            limits.steady(rows, [1, 1], dict(PLAN, seconds=86400), {"depleted_cpu_percent": 10})
         with self.assertRaisesRegex(limits.Stop, "coverage"):
-            limits.steady(rows[:2], [1, 1], 86400, {})
+            limits.steady(rows[:2], [1, 1], dict(PLAN, seconds=86400), {})
+
+    def test_a_peak_may_draw_on_burst_capacity_but_not_use_it_up(self):
+        rows, peak = [dict(memory=1, queue=1)] * 180, dict(PLAN, streams=95, seconds=900)
+        limits.steady(rows, [22, 22], peak, {})
+        with self.assertRaisesRegex(limits.Stop, "cpu"):
+            limits.steady(rows, [22, 22], peak, {"depleted_cpu_percent": 5})
 
     def test_monthly_projection_uses_both_directions_and_one_fixed_host(self):
         report = dict(steady_seconds=3600, check_seconds=3600, check_calls=10000, check_ms=50000,
                       log_bytes=1000000, steady_in_bytes=3_000_000_000, steady_out_bytes=5_000_000_000)
-        limits.costs(PLAN, report)
+        limits.costs(dict(PLAN, connections=2000, streams=100), report)
         self.assertEqual(report["monthly_gb_1"], 1.2)
         self.assertEqual(report["monthly_gb_100"], 120)
         self.assertAlmostEqual(report["monthly_usd_100"] - 8.32, (report["monthly_usd_1"] - 8.32) * 100, delta=.051)
