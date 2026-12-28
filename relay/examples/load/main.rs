@@ -152,7 +152,7 @@ fn socket(
                 Err(ConnectionError::ConnectionRefused(
                     rumqttc::ConnectReturnCode::ServerUnavailable,
                 )) => break 136,
-                Err(_) => break 256,
+                Err(error) => break ended(&error),
                 _ => {}
             }
             if !ready && subscriptions == 2 && refused {
@@ -166,6 +166,21 @@ fn socket(
             .await
             .map_err(|_| "closed")
     })
+}
+
+/// How a connection ended without an MQTT reason, numbered past the last one.
+fn ended(error: &ConnectionError) -> u16 {
+    match error {
+        ConnectionError::RequestsDone => 257,
+        ConnectionError::Io(_) | ConnectionError::MqttState(StateError::Io(_)) => 258,
+        ConnectionError::MqttState(StateError::ConnectionAborted) => 259,
+        ConnectionError::MqttState(StateError::AwaitPingResp) => 260,
+        ConnectionError::MqttState(_) => 261,
+        ConnectionError::Tls(_) => 262,
+        ConnectionError::Timeout(_) => 263,
+        ConnectionError::Websocket(_) | ConnectionError::ResponseValidation(_) => 264,
+        _ => 256,
+    }
 }
 
 fn will(generation: u64) -> Vec<u8> {
@@ -187,6 +202,9 @@ struct Expected {
 #[derive(Default)]
 struct Peer {
     client: Option<AsyncClient>,
+    // The replaced connection, until it has read that it was taken over. It
+    // ends without a reason once nothing holds its client.
+    leaving: Option<AsyncClient>,
     issued: u64,
     connecting: Option<Instant>,
     replacing: Option<u64>,
@@ -361,6 +379,7 @@ impl<'a> Run<'a> {
                 if code != 142 || self.peers[i].replacing.take() != Some(g) {
                     return Err("disconnect");
                 }
+                self.peers[i].leaving = None;
             }
             Message::Ready(i, client, elapsed) => {
                 if elapsed >= Duration::from_secs(30) {
@@ -371,7 +390,10 @@ impl<'a> Run<'a> {
                     .record(self.ramp.elapsed(), i / 2, elapsed);
                 self.totals.refused += 1;
                 let p = &mut self.peers[i];
-                if p.client.replace(client).is_some() {
+                if let Some(old) = p.client.replace(client) {
+                    if p.replacing.is_some() {
+                        p.leaving = Some(old);
+                    }
                     self.totals.renewals += 1;
                     let (account, from) = self.plan.peers[i];
                     if let Some(will) = self.pending.get_mut(&(
@@ -597,6 +619,37 @@ mod tests {
             "index/dep-1.2.3/src/state.rs:7"
         );
         assert_eq!(place("main.rs", 7), "main.rs:7");
+    }
+
+    #[tokio::test]
+    async fn a_replaced_client_is_held_until_its_connection_ends() {
+        let plan = Plan {
+            stage: "dev".into(),
+            host: "localhost".into(),
+            version: "1.0.0".into(),
+            peers: (0..2).map(|i| (Fixed([1; 16]), Fixed([i; 16]))).collect(),
+            streams: 1,
+            seconds: 1,
+            echo_limit: 1,
+            setup_limit: 1,
+        };
+        let client = || {
+            AsyncClient::builder(MqttOptions::new("a", ("localhost", 1)))
+                .capacity(1)
+                .build()
+        };
+        let mut run = Run::new(&plan);
+        let (old, _events) = client();
+        let (new, _events) = client();
+        run.peers[0].client = Some(old);
+        run.peers[0].generation = 2;
+        run.peers[0].replacing = Some(1);
+        run.event(Message::Ready(0, new, Duration::ZERO))
+            .await
+            .unwrap();
+        assert!(run.peers[0].leaving.is_some());
+        run.event(Message::Closed(0, 1, 142)).await.unwrap();
+        assert!(run.peers[0].leaving.is_none());
     }
 
     struct CheckHere;
