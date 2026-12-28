@@ -5,6 +5,17 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
+/// Has every thread want every log line. Whether a line is wanted is kept
+/// for the whole process, and may first be asked on the thread of a test
+/// that captures nothing, whose no would hide the line from one that does.
+pub fn want_every_line() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::subscriber::set_global_default(tracing_subscriber::registry())
+            .expect("no other global subscriber");
+    });
+}
+
 /// What is logged on the test's thread.
 #[derive(Clone, Default)]
 pub struct Log(Arc<Mutex<Vec<u8>>>);
@@ -12,6 +23,7 @@ pub struct Log(Arc<Mutex<Vec<u8>>>);
 impl Log {
     /// Captures until the guard is dropped.
     pub fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        want_every_line();
         let log = Self::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
