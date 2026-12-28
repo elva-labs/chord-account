@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import io
 import tempfile
@@ -43,10 +44,12 @@ class Deployment(unittest.TestCase):
         api = Mock()
         own = "i-" + "0a" * 8 + "0"
         api.get_instance.return_value = {"instance": {"supportCode": "000000000000/" + own}}
-        details = dict(privateKey="hidden", certKey="temporary", username="ubuntu",
+        details = dict(privateKey="hidden", certKey="ssh-ed25519-cert-v01@openssh.com " + base64.b64encode(b"public").decode(), username="ubuntu",
                        ipAddress="192.0.2.7", hostKeys=[])
         api.get_instance_access_details.return_value = {"accessDetails": details}
         with tempfile.TemporaryDirectory() as directory:
+            known = Path(directory) / "hosts"
+
             def connect():
                 run.reset_mock()
                 return deploy.ssh(api, "dev", Path(directory))
@@ -61,6 +64,7 @@ class Deployment(unittest.TestCase):
                     connect()
                 run.assert_called_once()
                 self.assertEqual(run.call_args.kwargs["input"], b"")
+                self.assertFalse(known.exists())
 
             run.return_value.stdout = own.encode() + b"\n"
             remote = connect()
@@ -68,13 +72,27 @@ class Deployment(unittest.TestCase):
             self.assertEqual(checks(), ["-oStrictHostKeyChecking=accept-new"]
                              + ["-oStrictHostKeyChecking=yes"] * 2)
 
+            # A proven key outlives a reboot and a failed reconnect.
+            known.write_text("proven")
+            connect()
+            self.assertEqual(set(checks()), {"-oStrictHostKeyChecking=yes"})
+            run.side_effect = OSError()
+            with self.assertRaises(OSError):
+                connect()
+            run.side_effect = None
+            self.assertEqual(known.read_text(), "proven")
+            known.unlink()
+
             api.get_instance.return_value["instance"]["supportCode"] = "000000000000/"
             with self.assertRaises(RuntimeError):
                 connect()
             run.assert_not_called()
             api.get_instance.return_value["instance"]["supportCode"] = "000000000000/" + own
 
-            details["hostKeys"].append(dict(algorithm="unknown", publicKey="pin"))
+            del details["hostKeys"]
+            connect()
+            known.unlink()
+            details["hostKeys"] = [dict(algorithm="unknown", publicKey="pin")]
             with self.assertRaises(RuntimeError):
                 connect()
             run.assert_not_called()
@@ -83,6 +101,20 @@ class Deployment(unittest.TestCase):
             self.assertEqual(set(checks()), {"-oStrictHostKeyChecking=yes"})
             self.assertNotIn("hidden", str(run.call_args.args))
             self.assertEqual((Path(directory) / "hosts").read_text(), "192.0.2.7 ssh-ed25519 pin\n")
+
+    def test_a_certificate_that_carries_the_instance_id_is_refused(self):
+        instance = "i-0f1e2d3c4b5a69788"
+        raw = bytes.fromhex(instance[3:])
+        number = int.from_bytes(raw, "big")
+
+        def certificate(key_id):
+            blob = b"\x00\x00\x00\x20" + key_id + b"\x00\x00\x00\x07ubuntu"
+            return "ssh-ed25519-cert-v01@openssh.com " + base64.b64encode(blob).decode()
+
+        self.assertFalse(deploy.carries(certificate(b"-4333058308885166638:zzQigty8PIQHoRN+NLnPHA=="), instance))
+        for form in (instance.encode(), raw, raw[::-1], str(number).encode(), str(number - 2**64).encode(),
+                     b"7:" + base64.b64encode(raw + b"01234567"), b"7:" + base64.b64encode(b"01234567" + raw)):
+            self.assertTrue(deploy.carries(certificate(form), instance), form)
 
     @patch.dict(deploy.os.environ, ACCOUNT_DOMAIN="example.invalid")
     @patch("deploy.Path.read_bytes", return_value=b"fixture")

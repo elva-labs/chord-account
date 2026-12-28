@@ -73,8 +73,8 @@ internal sealed class OwnRelay : Construct
         Grant("lambda:GetFunctionUrlConfig", check.FunctionArn);
         _ = new CfnOutput(Stack.Of(this), "RelayCheckName", new CfnOutputProps { Value = check.FunctionName });
         Grant("acm:ExportCertificate", certificate.Ref);
-        Grant("lightsail:GetInstance lightsail:GetInstanceAccessDetails lightsail:PutInstancePublicPorts", InstanceArn);
-        Grant("lightsail:GetInstancePortStates", "*");
+        Grant("lightsail:GetInstanceAccessDetails lightsail:PutInstancePublicPorts", InstanceArn);
+        Grant("lightsail:GetInstance lightsail:GetInstancePortStates", "*");
         Grant("cloudformation:DescribeStacks", $"{region}:cloudformation:{account}:stack/{settings.MainStackName}/*");
         var address = new CfnStaticIp(this, "Address", new CfnStaticIpProps
         {

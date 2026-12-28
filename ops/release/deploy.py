@@ -1,4 +1,5 @@
 """Run only on the ephemeral dev runner. Never print provider or SSH diagnostics."""
+import base64
 import hmac
 import http.client
 import io
@@ -53,13 +54,30 @@ def firewall(api, name, runner=None):
     retry(verify, 10, 2)
 
 
+def carries(certificate, instance):
+    """Whether the certificate shown to an unproven server holds the instance id in some form."""
+    blob = base64.b64decode(certificate.split()[1], validate=True)
+    parts = [blob]
+    for run in re.findall(rb"[A-Za-z0-9+/]{11,}={0,2}", blob):
+        run = run.rstrip(b"=")
+        parts.append(base64.b64decode(run[:len(run) - (len(run) % 4 == 1)] + b"=" * (-len(run) % 4)))
+    digits = instance.removeprefix("i-")[-16:]
+    raw = bytes.fromhex(digits)
+    forms = [digits.encode(), digits.upper().encode(), raw, raw[::-1]]
+    for order in ("big", "little"):
+        for signed in (False, True):
+            forms.append(str(int.from_bytes(raw, order, signed=signed)).encode())
+    return any(form in part for form in forms for part in parts)
+
+
 def ssh(api, name, directory):
     """Connect to the server and make it prove which server it is.
 
     Lightsail records host keys only from its own client, which the closed port 22 keeps out.
     So a server without recorded keys is asked for its instance id before anything else is sent.
     An impostor does not know the id, and cannot pass the question on: the runner's SSH signature
-    is bound to the impostor's own connection. The host key seen then holds for the whole release.
+    is bound to the impostor's own connection. A proven host key holds for the whole release, also
+    across a reboot.
     """
     expected = api.get_instance(instanceName=name)["instance"]["supportCode"].rpartition("/")[2]
     if not re.fullmatch(r"i-[0-9a-f]{17}", expected):
@@ -67,28 +85,38 @@ def ssh(api, name, directory):
     access = api.get_instance_access_details(instanceName=name, protocol="ssh")["accessDetails"]
     address = str(ipaddress.IPv4Address(access["ipAddress"]))
     pins = []
-    for key in access["hostKeys"]:
+    recorded = access.get("hostKeys") or []
+    for key in recorded:
         algorithm = key["algorithm"]
         if algorithm in ("ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa"):
             pins.append(f"{address} {algorithm} {key['publicKey']}")
-    if access["username"] != "ubuntu" or (access["hostKeys"] and not pins):
+    if access["username"] != "ubuntu" or (recorded and not pins):
         raise RuntimeError()
     key = directory / "key"
     known = directory / "hosts"
     key.write_text(access["privateKey"].strip() + "\n")
     key.chmod(0o600)
     (directory / "key-cert.pub").write_text(access["certKey"].strip() + "\n")
-    known.write_text("".join(pin + "\n" for pin in pins))
-    checking = "yes" if pins else "accept-new"
+    proven = known.exists()
+    if not proven:
+        if carries(access["certKey"], expected):
+            raise RuntimeError()
+        known.write_text("".join(pin + "\n" for pin in pins))
+    checking = "yes" if proven or pins else "accept-new"
 
     def remote(command, data=b"", timeout=45):
         return subprocess.run(["ssh", "-F", "/dev/null", "-oBatchMode=yes", "-oIdentitiesOnly=yes",
             "-oConnectTimeout=6", f"-oStrictHostKeyChecking={checking}", "-oGlobalKnownHostsFile=/dev/null",
             f"-oUserKnownHostsFile={known}", "-i", str(key), f"ubuntu@{address}", "sudo -n " + command],
             input=data, capture_output=True, timeout=timeout, check=True).stdout.strip()
-    answer = remote("cat /var/lib/cloud/data/instance-id")
-    if not hmac.compare_digest(answer, expected.encode()):
-        raise RuntimeError()
+    try:
+        answer = remote("cat /var/lib/cloud/data/instance-id")
+        if not hmac.compare_digest(answer, expected.encode()):
+            raise RuntimeError()
+    except Exception:
+        if not proven:
+            known.unlink(missing_ok=True)
+        raise
     checking = "yes"
     remote("test -f /etc/chord/ready")
     return remote
