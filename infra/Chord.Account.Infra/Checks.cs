@@ -1225,7 +1225,7 @@ internal static partial class Checks
             {
                 "acm:ExportCertificate OwnCertificate", "lambda:GetFunctionUrlConfig RelayCheckFunction",
                 "lightsail:GetInstanceAccessDetails OwnServer", "lightsail:PutInstancePublicPorts OwnServer",
-                "lightsail:GetInstancePortStates *",
+                "lightsail:GetInstance *", "lightsail:GetInstancePortStates *",
                 $"cloudformation:DescribeStacks arn:AWS::Partition:cloudformation:AWS::Region:AWS::AccountId:stack/{settings.MainStackName}/*",
                 $"ssm:GetParameter {parameter}/check", $"ssm:GetParameter {parameter}/command",
                 $"ssm:PutParameter {parameter}/check", $"ssm:PutParameter {parameter}/command",
