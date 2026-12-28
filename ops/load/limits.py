@@ -87,6 +87,15 @@ def sample(first, last, current):
         raise Stop("memory")
 
 
+def occupancy(count, opened, report):
+    # A test device or two may be on the stage. The client itself reports any
+    # connection of the run that closes.
+    report["lowest_open"] = min(report.get("lowest_open", opened), opened)
+    report["highest_open"] = max(report.get("highest_open", opened), opened)
+    if not count <= opened <= count + 10:
+        raise Stop("occupancy")
+
+
 def rechecks(count, report):
     expected = count * report["steady_seconds"] / 60
     # The first recheck cycle can still be working through a ramp snapshot.
