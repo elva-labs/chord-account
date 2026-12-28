@@ -72,6 +72,8 @@ internal sealed class AlarmDelivery
             Role = role, FunctionName = Name(settings), Code = Code.FromAsset("../ops/mail"),
             LogGroup = logs, Handler = "forward.handler", Architecture = Architecture.ARM_64,
             Runtime = new Runtime("python3.15", RuntimeFamily.PYTHON),
+            // Loading the AWS SDK takes seconds at the default memory, and a failover mail waits for it.
+            MemorySize = 512,
             Timeout = Duration.Seconds(60), DeadLetterQueue = dead, RetryAttempts = 2,
             Environment = new Dictionary<string, string> { ["CENTRAL"] = CentralArn,
                 ["TABLE"] = table.TableName, ["STAGE"] = settings.Stage, ["MAIL_PROFILE"] = Profile },
