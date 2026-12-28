@@ -305,7 +305,7 @@ Three CloudWatch alarms on IoT's publish and connect rates are $0.10 each, $0.30
 
 ## A relay on Lightsail
 
-The [proposed relay](own-relay.md) keeps IoT Core as backup. These estimates cover dev before tickets.
+The [Lightsail relay](own-relay.md) keeps IoT Core as backup. The table shows one stage before tickets.
 
 Prices checked 27 December 2026. Use USD before tax, a full month, one stage and no promotional credits. [Lightsail pricing](https://aws.amazon.com/lightsail/pricing/), the [CPU tables](https://docs.aws.amazon.com/lightsail/latest/userguide/baseline-cpu-performance.html) and the [transfer examples](https://docs.aws.amazon.com/lightsail/latest/userguide/amazon-lightsail-faq-data-transfer-allowance.html) give these public IPv4 Linux bundles in [Stockholm](https://docs.aws.amazon.com/lightsail/latest/userguide/understanding-regions-and-availability-zones-in-amazon-lightsail.html).
 
@@ -344,7 +344,9 @@ Estimated fixed monthly cost for 30 days, before free allowances. Verify duratio
 | Certificate, exports, parameters and schedule | | 0.00 |
 | **Total idle** | **$7 host and $1.32 monitoring and light use** | **8.32** |
 
-The guard shares the minute schedule and keeps separate firewall permissions. The monitor sends warnings through SNS. The three existing IoT alarms are already counted above. [ACM pricing](https://aws.amazon.com/certificate-manager/pricing/) lists exportable public certificates and the first 10,000 export calls monthly at no charge. Exclude the shared hosted zone, existing account traffic, build runners, temporary replacement hosts, attacks and actual fallback hours. Before production add the extra GET requests for tickets at the account rates above, about 1,980 per user per month at five renewals an hour less any GETs already counted.
+The guard shares the minute schedule and keeps separate firewall permissions. The monitor sends warnings through SNS. The three existing IoT alarms are already counted above. [ACM pricing](https://aws.amazon.com/certificate-manager/pricing/) lists exportable public certificates and the first 10,000 export calls monthly at no charge. Exclude the shared hosted zone, existing account traffic, build runners, temporary replacement hosts, attacks and actual fallback hours. With tickets add the extra GET requests at the account rates above, about 1,980 per user per month at five renewals an hour less any GETs already counted. Allow $0.10 per month for the fallback alarm while issuance is optional.
+
+[Recent IoT grants](design.md#the-account-table) add no fixed charge. Each IoT admission or refresh writes under 1 KiB. At 12 checks per connected hour for 396 hours, 4,752 writes cost $0.0032 per user for a month entirely on IoT. Own connections make no grant writes. Hourly partitions keep expired records waiting for TTL deletion out of later queries. With 2,000 grants in each of two hours at 160 bytes per record, two strong passes read about 314 units. Even with one strong switch read per disconnect, 4,000 disconnects cost under $0.001 in reads. At 50 per second the two passes and pause take at least 90 seconds. Allow about $0.00032 for 90 seconds of the 256 MiB drain. Measure actual duration and watch the 900 second limit. No index or registration backfill is needed.
 
 | Users | Transfer | Host | Control and checks | Estimated monthly total |
 |---:|---:|---:|---:|---:|

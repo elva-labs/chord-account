@@ -1,6 +1,7 @@
 //! IoT Core calls the relay authorizer at connect and policy refresh.
-//! Log only the fixed refusal reason.
+//! Log only fixed refusal reasons and service error codes.
 
+use aws_sdk_dynamodb::error::ProvideErrorMetadata;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chord_account_wire::{Id, TOPIC_PREFIX, all_filter, device_filter};
@@ -41,7 +42,7 @@ async fn check<'a>(app: &'a App, event: &Value) -> Result<Allowed<'a>, &'static 
         .and_then(|password| STANDARD.decode(password).ok())
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .ok_or("no token")?;
-    admission::admit(
+    let allowed = admission::admit(
         app,
         admission::Broker::Iot,
         &token,
@@ -49,7 +50,30 @@ async fn check<'a>(app: &'a App, event: &Value) -> Result<Allowed<'a>, &'static 
         mqtt["username"].as_str().and_then(chord_version),
     )
     .await
-    .map_err(admission::Failure::reason)
+    .map_err(admission::Failure::reason)?;
+    if allowed.settings.own_host.is_some() {
+        // Refreshes renew the record. Only active hours are queried, regardless of TTL cleanup lag.
+        let now = app.clock.now();
+        use aws_sdk_dynamodb::types::AttributeValue::{N, S};
+        app.db
+            .put_item()
+            .table_name(&app.config.table)
+            .item("pk", S(format!("IOT#{}", now / 3600)))
+            .item("sk", S(allowed.device.to_string()))
+            .item("ownerHash", S(admission::account_hash(&allowed.account)))
+            .item("ttl", N((now + 1200).to_string()))
+            .send()
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    reason = "grant_write",
+                    code = error.code().unwrap_or("transport"),
+                    "IoT grant could not be recorded"
+                );
+                "IoT grant could not be recorded"
+            })?;
+    }
+    Ok(allowed)
 }
 
 /// The version in a user name of the form `?v=<version>`, among any other

@@ -19,7 +19,7 @@ def observe(check, sleep, clock=time.monotonic):
     return failure, False
 
 
-def decide(original, now, failure, clean, manual=None):
+def decide(original, now, failure, clean, manual=None, manual_reason="operator"):
     state = copy.deepcopy(original)
     day = now // 86400
     minute = now // 60
@@ -45,7 +45,7 @@ def decide(original, now, failure, clean, manual=None):
         state.update(destination=target, revision=state["revision"] + 1,
                      automatic=target == "iot" and not manual, since=now, reminded=now, drain=target == "own")
         state.pop("start", None)
-        reason = "operator" if manual else failure or "30 healthy minutes"
+        reason = manual_reason if manual else failure or "30 healthy minutes"
         state.setdefault("mail", []).append([target, now, reason])
     elif not own and "since" in state and now - state.get("reminded", state["since"]) >= 86400:
         state["reminded"] = now

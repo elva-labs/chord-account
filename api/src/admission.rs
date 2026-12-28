@@ -10,6 +10,7 @@ use chord_account_wire::Id;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::App;
 use crate::config::RelaySettings;
@@ -198,11 +199,72 @@ pub enum Broker {
     Own,
 }
 
-/// A single request can share one strong switch read across all of its checks.
-#[derive(Clone, Copy)]
+pub(crate) fn account_hash(account: &Id) -> String {
+    use std::fmt::Write;
+    let mut hash = String::with_capacity(64);
+    for byte in Sha256::digest(account.to_string().as_bytes()) {
+        write!(hash, "{byte:02x}").expect("writing to a string");
+    }
+    hash
+}
+
+#[derive(Clone)]
+enum Placement {
+    Iot,
+    All,
+    Listed(Arc<str>),
+}
+
+impl Placement {
+    fn broker(&self, account: &Id) -> Broker {
+        match self {
+            Self::Iot => Broker::Iot,
+            Self::All => Broker::Own,
+            Self::Listed(list) => {
+                let digest = account_hash(account);
+                if list.split(',').any(|entry| entry == digest) {
+                    Broker::Own
+                } else {
+                    Broker::Iot
+                }
+            }
+        }
+    }
+
+    fn own(
+        first: Option<&str>,
+        minimum: &str,
+        required: bool,
+        enrolment: Option<&str>,
+    ) -> Result<Self, Failure> {
+        if let Some(first) = first
+            && (!required || first != minimum || enrolment.is_none())
+        {
+            return Ok(Self::Iot);
+        }
+        let list = enrolment.unwrap_or("*");
+        if list == "*" {
+            return Ok(Self::All);
+        }
+        if list.split(',').count() > 32
+            || !list.split(',').all(|entry| {
+                entry.len() == 64
+                    && entry
+                        .bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            })
+        {
+            return Err(Unavailable("malformed relay enrolment"));
+        }
+        Ok(Self::Listed(Arc::from(list)))
+    }
+}
+
+/// A single request shares one strong switch read across all accounts in the batch.
+#[derive(Clone)]
 pub struct Assignment {
     relay: Broker,
-    destination: Option<Broker>,
+    destination: Option<Placement>,
 }
 
 impl From<Broker> for Assignment {
@@ -216,24 +278,24 @@ impl From<Broker> for Assignment {
 
 impl Assignment {
     pub(crate) async fn own(app: &App) -> Result<(Self, u64), Failure> {
-        let (broker, revision) = bounded_read(switch(app)).await?;
+        let (placement, revision) = bounded_read(switch(app)).await?;
         Ok((
             Self {
                 relay: Broker::Own,
-                destination: Some(broker),
+                destination: Some(placement),
             },
             revision,
         ))
     }
 
-    pub(crate) fn moved(self) -> bool {
-        self.destination.is_some_and(|broker| broker != self.relay)
+    pub(crate) fn moved(&self) -> bool {
+        matches!(self.destination, Some(Placement::Iot))
     }
 
-    async fn check(self, app: &App) -> Result<(), Failure> {
-        let assigned = match self.destination {
-            Some(broker) => broker,
-            None => destination(app).await?.0,
+    async fn check(&self, app: &App, account: &Id) -> Result<(), Failure> {
+        let assigned = match &self.destination {
+            Some(placement) => placement.broker(account),
+            None => destination(app, account).await?.0,
         };
         if assigned != self.relay {
             return Err(Refused("the account is assigned to the other relay"));
@@ -242,12 +304,16 @@ impl Assignment {
     }
 }
 
-pub(crate) async fn destination(app: &App) -> Result<(Broker, &str), Failure> {
+pub(crate) async fn destination<'a>(
+    app: &'a App,
+    account: &Id,
+) -> Result<(Broker, &'a str), Failure> {
     let settings = &app.config.relay;
     let Some(own) = settings.own_host.as_deref() else {
         return Ok((Broker::Iot, &settings.host));
     };
-    let (broker, _) = switch(app).await?;
+    let (placement, _) = switch(app).await?;
+    let broker = placement.broker(account);
     Ok((
         broker,
         match broker {
@@ -257,24 +323,44 @@ pub(crate) async fn destination(app: &App) -> Result<(Broker, &str), Failure> {
     ))
 }
 
-async fn switch(app: &App) -> Result<(Broker, u64), Failure> {
-    let Some(item) = get(app, "RELAY", "SWITCH", &["destination", "revision"]).await? else {
-        return Ok((Broker::Iot, 0));
+async fn switch(app: &App) -> Result<(Placement, u64), Failure> {
+    let Some(item) = get(
+        app,
+        "RELAY",
+        "SWITCH",
+        &["destination", "revision", "enrolment"],
+    )
+    .await?
+    else {
+        return Ok((Placement::Iot, 0));
     };
     let revision = item
         .get("revision")
         .and_then(|v| v.as_n().ok())
         .and_then(|n| n.parse().ok())
         .ok_or(Unavailable("the relay revision is malformed"))?;
-    match item
+    let settings = &app.config.relay;
+    let placement = match item
         .get("destination")
         .and_then(|v| v.as_s().ok())
         .map(String::as_str)
     {
-        Some("iot") => Ok((Broker::Iot, revision)),
-        Some("own") => Ok((Broker::Own, revision)),
-        _ => Err(Unavailable("the relay destination is malformed")),
-    }
+        Some("iot") => Placement::Iot,
+        Some("own") => Placement::own(
+            settings.first_ticket_version.as_deref(),
+            &settings.min_version,
+            app.tickets.as_ref().is_some_and(|tickets| tickets.required),
+            item.get("enrolment")
+                .map(|v| {
+                    v.as_s()
+                        .map(String::as_str)
+                        .map_err(|_| Unavailable("malformed relay enrolment"))
+                })
+                .transpose()?,
+        )?,
+        _ => return Err(Unavailable("the relay destination is malformed")),
+    };
+    Ok((placement, revision))
 }
 
 async fn access(
@@ -417,7 +503,7 @@ pub async fn check_account(
         }
     };
     let (assigned, meta, revoked, registered) = tokio::join!(
-        relay.check(app),
+        relay.check(app, &account),
         read(META, &["signed_out_at", "relay_blocked"]),
         read(&revoked_sk, &["ttl"]),
         read(&device_sk, &[]),
@@ -522,6 +608,36 @@ fn has_scope(scope: Option<&Value>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn production_placement_requires_the_pinned_release_tickets_and_enrolment() {
+        let a = Id::from([1; 16]);
+        let b = Id::from([2; 16]);
+        let hash = account_hash(&a);
+        let pin = Some("1.0.0");
+        let listed = Placement::own(pin, "1.0.0", true, Some(&hash)).unwrap();
+        assert_eq!(listed.broker(&a), Broker::Own);
+        assert_eq!(listed.broker(&b), Broker::Iot);
+        for (minimum, required, list) in [
+            ("1.0.0", false, Some("*")),
+            ("0.0.0", true, Some("*")),
+            ("1.0.0", true, None),
+        ] {
+            assert_eq!(
+                Placement::own(pin, minimum, required, list)
+                    .unwrap()
+                    .broker(&a),
+                Broker::Iot
+            );
+        }
+        assert!(Placement::own(pin, "1.0.0", true, Some("")).is_err());
+        assert_eq!(
+            Placement::own(pin, "1.0.0", true, Some("*"))
+                .unwrap()
+                .broker(&b),
+            Broker::Own
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn relay_read_deadline() {

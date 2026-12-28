@@ -1,4 +1,6 @@
-"""The relay probe: connects to the selected relay of a stage other than production as devices of two accounts it makes
+"""Production checks health and invalid credentials without signing or account access.
+
+On dev the probe connects to the selected relay as devices of two accounts it makes
 for itself, and checks that the authorizer allows and refuses what the design says it does, that the broker holds a
 device to its own topics, and that blocking an account with ops/relay-block.sh ends its connection.
 
@@ -62,8 +64,10 @@ class Probe:
         if "RelayCommandParameter" in outputs:
             item = self.db.get_item(TableName=self.table, ConsistentRead=True,
                 Key={"pk":{"S":"RELAY"}, "sk":{"S":"SWITCH"}},
-                ProjectionExpression="#to", ExpressionAttributeNames={"#to":"destination"}).get("Item")
-            if item and item["destination"]["S"] == "own":
+                ProjectionExpression="#to, enrolment", ExpressionAttributeNames={"#to":"destination"}).get("Item")
+            listed = (item or {}).get("enrolment", {"S":"*"})["S"]
+            if item and item["destination"]["S"] == "own" and (
+                    listed == "*" or hashlib.sha256(ACCOUNT.encode()).hexdigest() in listed.split(",")):
                 self.host = f"link-1.{domain}"
                 self.own = True
         self.kms = boto3.client("kms")
@@ -175,7 +179,6 @@ class Probe:
             env[name] = os.environ[f"BLOCK_{name}"]
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "relay-block.sh")
         result = subprocess.run([script, self.stack, ACCOUNT, action], env=env, capture_output=True, text=True)
-        print(f"     relay-block.sh {action}: {result.stdout.strip()} {result.stderr.strip()}".rstrip())
         return result.returncode == 0
 
     def before_revocation(self, device_id, attributes, **claims):
@@ -419,6 +422,23 @@ class Connection:
 
 def main():
     domain, stack = sys.argv[1:3]
+    if os.environ["STAGE"] == "prod":
+        if stack != "ChordAccount":
+            raise ValueError()
+        # Production never signs test tokens. Exercise both public listeners with invalid credentials.
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "release"))
+        import deploy
+        outputs = boto3.client("cloudformation").describe_stacks(StackName=stack)["Stacks"][0]["Outputs"]
+        if not any(o["OutputKey"] == "RelayInstance" for o in outputs):
+            raise RuntimeError()
+        deploy.status("link-1." + domain, 443, "/health")
+        deploy.carriers()
+        for transport in ("tcp", "websockets"):
+            deploy.carrier("relay." + domain, transport)
+        print("Health and authorization refusals passed on both carriers.")
+        return
+    if os.environ["STAGE"] != "dev" or stack != "ChordAccount-dev":
+        raise ValueError()
     probe = Probe(domain, stack)
     try:
         probe.run()

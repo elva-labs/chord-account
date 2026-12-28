@@ -37,6 +37,7 @@ internal sealed partial record Settings(
     bool OwnRelay,
     bool RelayTickets,
     bool RequireRelayTickets,
+    string FirstTicketVersion,
     bool RelayProbe,
     bool PushProof,
     string? DeployRole,
@@ -73,9 +74,9 @@ internal sealed partial record Settings(
         var minRelayChordVersion = Version(app, "minRelayChordVersion");
 
         var ownRelay = Flag(app, "ownRelay");
-        if (ownRelay && stage == Production)
+        if (ownRelay && stage is not ("dev" or Production))
         {
-            throw new InvalidOperationException("The ownRelay setting is for a stage other than production.");
+            throw new InvalidOperationException("Only dev and prod support ownRelay.");
         }
 
         var relayProbe = Flag(app, "relayProbe");
@@ -134,6 +135,22 @@ internal sealed partial record Settings(
             throw new InvalidOperationException("Requiring relay tickets needs a nonzero minRelayChordVersion.");
         }
 
+        var firstTicketVersion = Context(app, "firstTicketChordVersion") ?? "disabled";
+        if (stage == Production)
+        {
+            if (ownRelay && (string.IsNullOrWhiteSpace(Context(app, "alarmEmail"))
+                || Context(app, "reserveRelayCheck") is not null && !Flag(app, "reserveRelayCheck")))
+            {
+                throw new InvalidOperationException("Production ownRelay needs alarmEmail and reserved check concurrency.");
+            }
+
+            // The first ticket release is an independent operator attestation. Beta 42 still uses access tokens.
+            if (requireTickets && (!TicketRelease(firstTicketVersion) || minRelayChordVersion != firstTicketVersion))
+            {
+                throw new InvalidOperationException("Required production tickets need minRelayChordVersion equal to the first ticket release.");
+            }
+        }
+
         return new Settings(
             stage,
             domain,
@@ -152,6 +169,7 @@ internal sealed partial record Settings(
             ownRelay,
             tickets,
             requireTickets,
+            firstTicketVersion,
             relayProbe,
             pushProof,
             deployRole,
@@ -264,6 +282,18 @@ internal sealed partial record Settings(
     /// <summary>A version as the API reads one: up to three numbers, a pre-release and build metadata.</summary>
     [GeneratedRegex(@"^[0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")]
     private static partial Regex VersionText();
+
+    private static bool TicketRelease(string value)
+    {
+        if (!Regex.IsMatch(value, @"\A[1-9][0-9]{0,8}\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-beta\.[1-9][0-9]{0,8})?\z"))
+        {
+            return false;
+        }
+
+        const string prefix = "1.0.0-beta.";
+        return !value.StartsWith(prefix, StringComparison.Ordinal)
+            || int.Parse(value[prefix.Length..], System.Globalization.CultureInfo.InvariantCulture) > 42;
+    }
 
     private static string Version(App app, string name)
     {

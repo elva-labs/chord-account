@@ -3,6 +3,7 @@ import base64
 import http.client
 import json
 import os
+import re
 import socket
 import ssl
 import time
@@ -33,9 +34,26 @@ def restore(value):
     return value
 
 
+def permitted():
+    if ENV.get("STAGE") == "dev":
+        return True
+    first = ENV.get("FIRST_TICKET_VERSION", "")
+    if (ENV.get("STAGE") != "prod" or ENV.get("REQUIRE_TICKETS") != "true"
+            or first != ENV.get("MIN_VERSION")):
+        return False
+    # Match the release forms accepted by synthesis. Beta 42 still sends access tokens.
+    release = re.fullmatch(r"[1-9][0-9]{0,8}\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})(?:-beta\.[1-9][0-9]{0,8})?", first)
+    return bool(release) and (not first.startswith("1.0.0-beta.") or int(first.rsplit(".", 1)[1]) > 42)
+
+
+def valid_list(value):
+    return isinstance(value, str) and (value == "*" or
+        bool(re.fullmatch(r"[a-f0-9]{64}(,[a-f0-9]{64}){0,31}", value)))
+
+
 def read(db):
     item = db.get_item(TableName=ENV["TABLE"], Key=KEY, ConsistentRead=True,
-                       ProjectionExpression="pk, #to, #rev, #state, serialNo",
+                       ProjectionExpression="pk, #to, #rev, #state, serialNo, enrolment",
                        ExpressionAttributeNames={"#to":"destination", "#rev":"revision", "#state":"monitor"}).get("Item")
     if not item:
         return dict(destination="iot", revision=0, sequence=0)
@@ -45,6 +63,11 @@ def read(db):
                 or "repair" in state or not isinstance(state.get("mail", []), list)
                 or not isinstance(state.get("automatic", False), bool)):
             raise ValueError()
+        state.pop("enrolment", None)
+        if "enrolment" in item:
+            state["enrolment"] = item["enrolment"]["S"]
+            if not valid_list(state["enrolment"]):
+                raise ValueError()
         state.update(destination=item["destination"]["S"], revision=int(item["revision"]["N"]),
                      sequence=int(item.get("serialNo", {"N": "0"})["N"]))
         if (state["destination"] not in ("iot", "own") or state["sequence"] < 0
@@ -62,6 +85,7 @@ def writer(event, context):
     # The caller cannot supply a key, table, expression or attribute name.
     db = client("dynamodb")
     state = event["state"].copy()
+    enrolment = state.pop("enrolment", None)
     old = event["revision"]
     sequence = state.pop("sequence")
     destination = state.pop("destination")
@@ -71,6 +95,8 @@ def writer(event, context):
             or repair and (destination != "iot" or revision == old)
             or old and not repair and revision > old + 1):
         raise ValueError()
+    if destination == "own" and (not permitted() or not valid_list(enrolment)):
+        return False
     names = {"#rev": "revision", "#state": "monitor"}
     condition = "#rev = :old AND serialNo = :seq"
     if not sequence:
@@ -91,7 +117,7 @@ def writer(event, context):
     if repair:
         repair = json.loads(repair, object_hook=restore)
         clauses = ["attribute_exists(pk)"]
-        for field in ("destination", "revision", "monitor", "serialNo"):
+        for field in ("destination", "revision", "monitor", "serialNo", "enrolment"):
             name = "#was" + field
             names[name] = field
             if field in repair:
@@ -102,7 +128,13 @@ def writer(event, context):
                 clauses.append(f"attribute_not_exists({name})")
         condition = " AND ".join(clauses)
         del values[":old"]
+        update += " REMOVE enrolment"
     if destination == "own" and revision != old:
+        update += ", enrolment = :list"
+        values[":list"] = {"S": enrolment}
+        # Production starts with a single account. A wider move needs a previous selection.
+        if ENV["STAGE"] == "prod" and (enrolment == "*" or "," in enrolment):
+            condition = f"({condition}) AND attribute_exists(enrolment)"
         # Keep evidence outside the switch even if someone removes the item.
         client("ssm").put_parameter(Name=ENV["SERVED"], Type="String", Value="1", Overwrite=True)
     try:
@@ -184,18 +216,32 @@ def run(event, metrics):
     original = read(db)
     manual = event.get("destination")
     if event.get("action") == "read":
-        return {key: original[key] for key in ("destination", "revision")}
+        day = int(time.time()) // 86400
+        return dict(destination=original["destination"], revision=original["revision"],
+                    automatic=original.get("automatic", False),
+                    returned=original.get("returned") == day,
+                    canDrill=day not in (original.get("outage"), original.get("returned")))
     if manual and (manual not in ("iot", "own") or event["revision"] != original["revision"]):
         return False
     if "repair" in original and manual != "iot":
         raise RuntimeError()
+    if manual == "own" and (not permitted() or not valid_list(event.get("enrolment"))):
+        return False
+    reason = "operator"
+    if not manual and (original["destination"] == "own" or original.get("automatic")):
+        if not permitted():
+            manual, reason = "iot", "relay ticket requirements not met"
+        elif ENV["STAGE"] == "prod" and not original.get("enrolment"):
+            manual, reason = "iot", "missing relay enrolment"
     failure, clean = ("", False) if manual == "iot" else observe(
         lambda: health(ENV["HOST"], metrics), time.sleep)
     if manual == "own" and failure:
         return False
     now = int(time.time())
-    state = decide(original, now, failure, clean, manual)
+    state = decide(original, now, failure, clean, manual, reason)
 
+    if manual == "own":
+        state["enrolment"] = event["enrolment"]
     if state["destination"] == "own" and (manual or original["destination"] != "own") and not confirmed():
         if manual:
             return False
@@ -217,6 +263,9 @@ def run(event, metrics):
         state["revision"] = max(original["revision"] + 1, time.time_ns() // 1000)
 
     def save(revision):
+        # On dev, absent enrolment means everyone. Only supply the default to the writer.
+        if ENV["STAGE"] == "dev" and state["destination"] == "own":
+            state.setdefault("enrolment", "*")
         try:
             response = executor.invoke(FunctionName=ENV["WRITER"],
                 Payload=json.dumps(dict(revision=revision, state=state)).encode())
@@ -298,6 +347,24 @@ def telemetry(metrics, state):
     return False
 
 
+def grants(db, selected, now):
+    # The latest grant owns an IoT client id. Ignore the previous hour's older copy.
+    seen = set()
+    owners = set(selected.split(","))
+    for hour in (now // 3600, now // 3600 - 1):
+        for page in db.get_paginator("query").paginate(TableName=ENV["TABLE"], ConsistentRead=True,
+                KeyConditionExpression="pk = :hour", ExpressionAttributeValues={":hour": {"S": f"IOT#{hour}"}},
+                ProjectionExpression="sk, ownerHash, #expires", ExpressionAttributeNames={"#expires": "ttl"}):
+            devices = []
+            for item in page["Items"]:
+                device = item["sk"]["S"]
+                if device not in seen and int(item["ttl"]["N"]) > now and (
+                        selected == "*" or item["ownerHash"]["S"] in owners):
+                    devices.append(device)
+                seen.add(device)
+            yield devices
+
+
 def disconnect(event, context):
     db = client("dynamodb")
     iot = client("iot-data", endpoint_url="https://" + ENV["ENDPOINT"])
@@ -307,12 +374,11 @@ def disconnect(event, context):
         return state["revision"] if state["destination"] == "own" else None
 
     def pages():
-        scan = db.get_paginator("scan")
-        for page in scan.paginate(TableName=ENV["TABLE"], ConsistentRead=True,
-                ProjectionExpression="pk, sk", Select="SPECIFIC_ATTRIBUTES",
-                FilterExpression="begins_with(pk, :a) AND begins_with(sk, :d)",
-                ExpressionAttributeValues={":a": {"S": "ACCOUNT#"}, ":d": {"S": "DEVICE#"}}):
-            yield [item["sk"]["S"][7:] for item in page["Items"]]
+        state = read(db)
+        if state["revision"] != event["revision"] or state["destination"] != "own":
+            return
+        selected = state.get("enrolment", "*" if ENV["STAGE"] == "dev" else "")
+        yield from grants(db, selected, int(time.time()))
 
     def delete(device):
         try:

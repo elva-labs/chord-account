@@ -10,6 +10,7 @@ import deploy
 from test_material import Store
 
 
+@patch.dict("os.environ", STAGE="dev")
 class Deployment(unittest.TestCase):
     def test_check_url_is_masked_immediately(self):
         api = Mock()
