@@ -165,11 +165,12 @@ class Monitor(unittest.TestCase):
         self.clock = Clock()
         self.api = {"dynamodb": Mock(), "lambda": Mock(), "sns": Mock()}
         self.api["sns"].list_subscriptions_by_topic.return_value = {"Subscriptions": [
-            dict(Protocol="lambda", Endpoint="worker", SubscriptionArn="arn:confirmed")]}
+            dict(Protocol="lambda", Endpoint="worker", SubscriptionArn="arn:confirmed"),
+            dict(Protocol="email", Endpoint="address", SubscriptionArn="arn:confirmed")]}
         for substitute in [
             patch.dict(handlers.ENV, STAGE="dev", HOST="example.invalid", WRITER="write",
-                       TOPIC="alarms", FORWARDER="worker", DRAIN="drain", TABLE="table"),
-            patch.object(handlers, "client", side_effect=self.api.get),
+                       TOPIC="alarms", CENTRAL="central", FORWARDER="worker", DRAIN="drain", TABLE="table"),
+            patch.object(handlers, "client", side_effect=lambda name, **opts: self.api.get(name)),
             patch.object(handlers, "read", return_value=self.clock.state),
             patch.object(handlers, "telemetry", return_value=False),
             patch.object(handlers, "health", return_value="DNS"),
@@ -239,22 +240,6 @@ class Monitor(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 handlers.run({}, {})
         self.api["sns"].publish.assert_called_once()
-
-    def test_dev_return_waits_for_a_fresh_production_check(self):
-        self.clock.state.update(destination="iot", automatic=True, start=self.clock.now - 1900,
-                                minute=self.clock.now // 60 - 1, enrolment="*")
-        handlers.health.return_value = ""
-        saved = []
-        def invoke(**kwargs):
-            if kwargs["FunctionName"] == "write":
-                saved.append(json.loads(kwargs["Payload"])["state"])
-            return {"Payload": io.BytesIO(b"true")}
-        self.api["lambda"].invoke.side_effect = invoke
-        self.assertFalse(handlers.run(dict(destination="own", revision=3, enrolment="*"), {}))
-        self.assertTrue(handlers.run(dict(centralChecked=self.clock.now - 181), {}))
-        self.assertEqual(saved[-1]["destination"], "iot")
-        self.assertTrue(handlers.run(dict(centralChecked=self.clock.now - 1), {}))
-        self.assertEqual(saved[-1]["destination"], "own")
 
     def test_production_needs_email_and_the_exact_local_forwarder(self):
         api = Mock()

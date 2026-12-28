@@ -12,7 +12,7 @@ internal sealed class OwnRelay : Construct
     public string Instance { get; }
     public string InstanceArn { get; }
 
-    public OwnRelay(Construct scope, Settings settings, IHostedZone zone, Amazon.CDK.AWS.Lambda.Function check, Amazon.CDK.AWS.SNS.Topic topic) : base(scope, "Own")
+    public OwnRelay(Construct scope, Settings settings, IHostedZone zone, Amazon.CDK.AWS.Lambda.Function check, Amazon.CDK.AWS.SNS.Topic topic, string centralTopic) : base(scope, "Own")
     {
         // CloudFormation retains this parameter between deployments. Changing it replaces only the machine.
         var generation = new CfnParameter(Stack.Of(this), "RelayGeneration", new CfnParameterProps
@@ -67,10 +67,7 @@ internal sealed class OwnRelay : Construct
             Grant("ssm:GetParameter ssm:PutParameter", $"{parameter}/stats");
         }
         Grant("sns:ListSubscriptionsByTopic", topic.TopicArn);
-        if (settings.IsProduction)
-        {
-            Grant("sns:ListSubscriptionsByTopic", settings.CentralTopic);
-        }
+        Grant("sns:ListSubscriptionsByTopic", centralTopic);
         _ = new CfnOutput(Stack.Of(this), "MailForwarder", new CfnOutputProps { Value = AlarmDelivery.Arn(settings) });
         _ = new CfnOutput(Stack.Of(this), "RelayAlarmTopic", new CfnOutputProps { Value = topic.TopicArn });
         Grant("ssm:PutParameter", $"{parameter}/ssh-until");

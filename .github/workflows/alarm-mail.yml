@@ -5,19 +5,12 @@ on:
     secrets:
       AWS_ACCOUNT_ID:
         required: true
-      ALARM_TOPIC_ARN:
-        required: false
-      DEV_ACCOUNT_ID:
-        required: false
       ALARM_EMAIL:
-        required: false
+        required: true
     inputs:
       stage:
         required: true
         type: string
-    outputs:
-      checked:
-        value: ${{ jobs.central.outputs.checked }}
   workflow_dispatch:
     inputs:
       action:
@@ -36,33 +29,8 @@ permissions:
   id-token: write
 
 jobs:
-  central:
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-26.04
-    environment: prod
-    outputs:
-      checked: ${{ steps.mail.outputs.checked }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-alarm-mail
-          aws-region: us-east-1
-          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
-          mask-aws-account-id: true
-      - id: mail
-        env:
-          ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
-          ALARM_TOPIC_ARN: ${{ secrets.ALARM_TOPIC_ARN }}
-          DEV_ACCOUNT_ID: ${{ secrets.DEV_ACCOUNT_ID }}
-          ACTION: ${{ github.event_name == 'workflow_dispatch' && inputs.action == 'renew' && 'renew' || inputs.stage == 'report' && 'report' || 'central' }}
-        run: python3 ops/alarm_mail.py
-
   check:
-    needs: central
-    if: inputs.stage != 'central' && inputs.stage != 'report' && inputs.action != 'renew'
+    if: github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +43,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Mask the role before sign-in
+        env:
+          NUMBER: ${{ secrets.AWS_ACCOUNT_ID }}
+        run: echo "::add-mask::arn:aws:iam::${NUMBER}:role/$ROLE"
       - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/${{ env.ROLE }}
@@ -84,6 +56,7 @@ jobs:
       - name: Verify all five inputs
         env:
           AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
           STAGE: ${{ matrix.stage }}
-          ACTION: ${{ github.event_name == 'workflow_dispatch' && inputs.action == 'test' && 'test' || 'check' }}
+          ACTION: ${{ github.event_name == 'workflow_dispatch' && inputs.action || 'check' }}
         run: python3 ops/alarm_mail.py

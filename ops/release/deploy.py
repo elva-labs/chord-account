@@ -287,13 +287,10 @@ def main(action):
         local = boto3.client("sns").list_subscriptions_by_topic(TopicArn=outputs["RelayAlarmTopic"])
         path = any(s["Protocol"] == "lambda" and s["Endpoint"] == outputs["MailForwarder"]
                    and s["SubscriptionArn"].startswith("arn:") for s in local["Subscriptions"])
-        if material.stage() == "prod":
-            central = boto3.client("sns", region_name="us-east-1").list_subscriptions_by_topic(
-                TopicArn=os.environ["ALARM_TOPIC_ARN"])
-            path = path and any(s["Protocol"] == "email" and s["SubscriptionArn"].startswith("arn:")
-                                for s in central["Subscriptions"])
-        else:
-            path = path and os.getenv("CENTRAL_CHECK") == "success"
+        central = boto3.client("sns", region_name="us-east-1").list_subscriptions_by_topic(
+            TopicArn=outputs["CentralTopic"])
+        path = path and any(s["Protocol"] == "email" and s["SubscriptionArn"].startswith("arn:")
+                            for s in central["Subscriptions"])
         if not path:
             with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                 print("unconfirmed=true", file=output)

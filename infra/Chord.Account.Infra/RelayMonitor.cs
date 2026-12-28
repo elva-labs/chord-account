@@ -13,7 +13,7 @@ namespace Chord.Account.Infra;
 internal sealed class RelayMonitor : Construct
 {
     internal RelayMonitor(Construct scope, Settings settings, Storage storage, OwnRelay server,
-        string endpoint, Topic topic, Function check) : base(scope, "Watch")
+        string endpoint, Topic topic, Function check, string centralTopic) : base(scope, "Watch")
     {
         var table = storage.AccountTable;
         Function Worker(string name, string handler, int seconds)
@@ -78,11 +78,8 @@ internal sealed class RelayMonitor : Construct
         Allow(probe, "lambda:InvokeFunction", drain.FunctionArn);
         Allow(probe, "sns:Publish sns:ListSubscriptionsByTopic", topic.TopicArn);
         probe.AddEnvironment("FORWARDER", AlarmDelivery.Arn(settings));
-        if (settings.IsProduction)
-        {
-            Allow(probe, "sns:ListSubscriptionsByTopic", settings.CentralTopic);
-            probe.AddEnvironment("CENTRAL", settings.CentralTopic);
-        }
+        Allow(probe, "sns:ListSubscriptionsByTopic", centralTopic);
+        probe.AddEnvironment("CENTRAL", centralTopic);
         var served = $"/chord-account/{settings.Stage}/relay/served";
         var marker = $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{served}";
         writer.AddEnvironment("SERVED", served);

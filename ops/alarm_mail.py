@@ -3,11 +3,8 @@ import fnmatch
 import json
 import os
 import subprocess
-import re
 import sys
 import tempfile
-import time
-from datetime import datetime, timezone
 
 
 def aws(region, service, operation, **request):
@@ -33,72 +30,22 @@ def subscribed(topic, protocol, endpoint):
                and s["SubscriptionArn"].startswith(topic + ":") for s in subscriptions)
 
 
-def dev_grant(statement, topic, account):
-    def one(value):
-        return value[0] if isinstance(value, list) and len(value) == 1 else value
-
-    conditions = statement.get("Condition", {})
-    principal = statement.get("Principal")
-    return (statement.get("Effect") == "Allow" and one(statement.get("Action")) == "sns:Publish"
-            and one(statement.get("Resource")) == topic and isinstance(principal, dict)
-            and one(principal.get("AWS")) in (account, f"arn:aws:iam::{account}:root")
-            and one(conditions.get("ArnEquals", {}).get("aws:PrincipalArn")) ==
-            f"arn:aws:iam::{account}:role/chord-account-forward-dev"
-            and one(conditions.get("Bool", {}).get("aws:SecureTransport")) in ("true", True))
-
-
-def central(action):
-    topic = os.environ["ALARM_TOPIC_ARN"]
-    address = os.environ["ALARM_EMAIL"]
-    account = os.environ["DEV_ACCOUNT_ID"]
-    if not address or not re.fullmatch(r"[0-9]{12}", account):
-        raise ValueError()
-    if action == "before-production":
-        owner = os.environ["AWS_ACCOUNT_ID"]
-        if owner == account or not topic.startswith(f"arn:aws:sns:us-east-1:{owner}:ChordAccountEdge-BudgetTopic"):
-            raise ValueError()
-        policy = {"Version": "2012-10-17", "Statement": [
-            {"Effect": "Allow", "Action": "cloudformation:DescribeStackResource",
-             "Resource": f"arn:aws:cloudformation:us-east-1:{owner}:stack/ChordAccountEdge/*"},
-            {"Effect": "Allow", "Action": "sns:ListSubscriptionsByTopic", "Resource": topic}]}
-        role = f"arn:aws:iam::{owner}:role/cdk-hnb659fds-lookup-role-{owner}-us-east-1"
-        creds = aws("us-east-1", "sts", "assume-role", RoleArn=role, RoleSessionName="mail-check",
-                    Policy=json.dumps(policy))["Credentials"]
-        os.environ.update(AWS_ACCESS_KEY_ID=creds["AccessKeyId"], AWS_SECRET_ACCESS_KEY=creds["SecretAccessKey"],
-                          AWS_SESSION_TOKEN=creds["SessionToken"])
-        # Match the existing physical topic and address before CDK can replace a subscription.
-        resource = aws("us-east-1", "cloudformation", "describe-stack-resource",
-                       StackName="ChordAccountEdge", LogicalResourceId="BudgetTopic70908724")
-        if resource["StackResourceDetail"]["PhysicalResourceId"] != topic:
-            raise ValueError()
-    elif outputs("prod", True)["CentralTopic"] != topic:
-        raise ValueError()
-    if action == "report" and not subscribed(topic, "email", address):
-        sys.exit("::error::Delivery trouble and no confirmed production address.")
-    if action == "report":
-        aws("us-east-1", "sns", "publish", TopicArn=topic, Subject="[dev] Alarm mail: delivery trouble",
-            Message="Check the dev forwarder alarm in us-east-1, Lambda errors, throttles and the dead-letter queue. "
-                    "Mail may be missing. Check the dev publish grant and run Check alarm mail.")
-        return
-    if not subscribed(topic, "email", address):
-        if action == "renew":
-            aws("us-east-1", "sns", "subscribe", TopicArn=topic, Protocol="email", Endpoint=address)
-            print("Confirm the production subscription and rerun the check.")
-            return
-        sys.exit("::error::Central email unconfirmed. Verify ALARM_EMAIL and use Check alarm mail manually to renew.")
-    if action == "before-production":
-        return
-    attrs = aws("us-east-1", "sns", "get-topic-attributes", TopicArn=topic)["Attributes"]
-    statements = json.loads(attrs["Policy"])["Statement"]
-    if not any(dev_grant(statement, topic, account) for statement in statements):
-        sys.exit("::error::Missing dev publish grant. Deploy production first.")
-    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-        print(f"checked={int(time.time())}", file=out)
-
-
 def check(stage, action):
+    if stage not in ("prod", "dev") or action not in ("check", "test", "renew"):
+        raise ValueError()
+    edge = outputs(stage, True)
+    central = edge["CentralTopic"]
+    address = os.environ["ALARM_EMAIL"]
+    if not address:
+        raise ValueError()
+    if not subscribed(central, "email", address):
+        if action == "renew":
+            aws("us-east-1", "sns", "subscribe", TopicArn=central, Protocol="email", Endpoint=address)
+            print("Confirm the stage subscription and rerun the check.")
+            return
+        sys.exit("::error::Confirm the stage alarm email. Only manual renewal requests a new confirmation.")
     main = outputs(stage)["AlarmTopics"].split(",")
-    budgets = outputs(stage, True)["BudgetInputs"].split(",")
+    budgets = edge["BudgetInputs"].split(",")
     topics = main + budgets
     if len(main) != 3 or len(budgets) != 2 or len(set(topics)) != 5:
         raise ValueError()
@@ -121,32 +68,8 @@ def check(stage, action):
         aws("eu-north-1", "sns", "publish", TopicArn=main[-1], Message="CHORD_ALARM_MAIL_TEST")
 
 
-def trouble():
-    # Read through a fixed boundary so the next run sees any later transitions.
-    path = "repos/{owner}/{repo}/actions/workflows/mail-watch.yml/runs"
-    reply = subprocess.run(["gh", "api", path + "?status=success&event=schedule&per_page=1"],
-                           capture_output=True, check=True, timeout=30)
-    runs = json.loads(reply.stdout)["workflow_runs"]
-    run = subprocess.run(["gh", "api", "repos/{owner}/{repo}/actions/runs/" + os.environ["GITHUB_RUN_ID"]],
-                         capture_output=True, check=True, timeout=30)
-    end = json.loads(run.stdout)["run_started_at"]
-    start = runs[0]["run_started_at"] if runs else datetime.fromtimestamp(time.time() - 1200, timezone.utc).isoformat()
-    result = aws("us-east-1", "cloudwatch", "describe-alarm-history", AlarmName="chord-account-forward-dev",
-                 HistoryItemType="StateUpdate", StartDate=start, EndDate=end)
-    if any(json.loads(item["HistoryData"])["newState"]["stateValue"] == "ALARM"
-           for item in result["AlarmHistoryItems"]):
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            print("report=true", file=out)
-
-
 if __name__ == "__main__":
     try:
-        action = os.environ["ACTION"]
-        if action == "trouble":
-            trouble()
-        elif action in ("central", "renew", "report", "before-production"):
-            central(action)
-        else:
-            check(os.environ["STAGE"], action)
+        check(os.environ["STAGE"], os.environ["ACTION"])
     except Exception:
-        sys.exit("::error::Alarm path unavailable. Verify the existing production BudgetTopic, permissions and secrets. Deploy production before dev.")
+        sys.exit("::error::Alarm path unavailable. Verify the stage stacks, permissions and ALARM_EMAIL.")

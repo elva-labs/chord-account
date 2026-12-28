@@ -33,8 +33,6 @@ internal sealed partial record Settings(
     string RelayAccounts,
     int RelayBudget,
     string? AlarmEmail,
-    string CentralTopic,
-    string DevAccount,
     string GitHubSubject,
     bool OwnRelay,
     bool RelayTickets,
@@ -153,12 +151,6 @@ internal sealed partial record Settings(
             }
         }
 
-        if (Context(app, "centralTopic") is { } topic
-            && !Regex.IsMatch(topic, @"\Aarn:aws:sns:us-east-1:[0-9]{12}:ChordAccountEdge-BudgetTopic[A-Za-z0-9-]+\z"))
-        {
-            throw new InvalidOperationException("Set ALARM_TOPIC_ARN to the production edge budget topic ARN.");
-        }
-
         return new Settings(
             stage,
             domain,
@@ -173,8 +165,6 @@ internal sealed partial record Settings(
             relayAccounts == "*" ? "*" : string.Join(',', listed),
             relayBudget,
             Context(app, "alarmEmail"),
-            Context(app, "centralTopic") ?? $"arn:aws:sns:us-east-1:{new string('0', 12)}:fixture",
-            Context(app, "devAccount") ?? new string('0', 12),
             gitHubSubject,
             ownRelay,
             tickets,

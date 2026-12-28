@@ -37,13 +37,12 @@ class Stages(unittest.TestCase):
                     self.assertNotIn(account, payload)
                     if "destination" in payload:
                         self.assertTrue(json.loads(payload) == dict(destination="own", revision=7,
-                            enrolment=hashlib.sha256(account.encode()).hexdigest(),
-                            **({"centralChecked": 123} if stage == "dev" else {})))
+                            enrolment=hashlib.sha256(account.encode()).hexdigest()))
                     Path(cmd[-1]).write_text(json.dumps(next(replies)))
                     return Mock(stdout=b'{}')
 
                 log = io.StringIO()
-                with patch.dict(os.environ, OWN_RELAY_ACCOUNTS=account, CENTRAL_CHECKED="123"), patch("switch.subprocess.run", side_effect=run), \
+                with patch.dict(os.environ, OWN_RELAY_ACCOUNTS=account), patch("switch.subprocess.run", side_effect=run), \
                      contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
                     switch.main("own")
                 self.assertEqual(log.getvalue(), "")

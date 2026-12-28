@@ -81,7 +81,7 @@ internal sealed class MainStack : Stack
         var zone = settings.Zone(this);
 
         var issuer = Issuer(settings, storage, issuerUrl, originSecret);
-        var relay = new Relay(this, "Relay", settings, storage, issuerUrl, zone, CodePath(settings, "api"));
+        var relay = new Relay(this, "Relay", settings, storage, issuerUrl, zone, CodePath(settings, "api"), edge.Mail.CentralArn);
         var notificationAlarms = Relay.AlarmTopic(
             this, "NotificationAlarms", settings, "Chord account: the notifications' alarms");
         var notifications = new Notifications(
@@ -145,7 +145,7 @@ internal sealed class MainStack : Stack
         var prune = DeviceCodePrune(settings, storage, issuerUrl);
         var issuerAlarms = Relay.AlarmTopic(this, "IssuerAlarms", settings, "Chord account: the issuer's alarms");
         UnknownCodeAlarm(settings, issuer, issuerAlarms);
-        AlarmMail(settings, issuerAlarms, notificationAlarms, relay.Alarms);
+        AlarmMail(settings, edge.Mail.CentralArn, issuerAlarms, notificationAlarms, relay.Alarms);
 
         var issuerHttp = NewHttpApi("IssuerHttpApi", "Chord account: the issuer");
         issuerHttp.AddRoutes(new AddRoutesOptions
@@ -450,7 +450,7 @@ internal sealed class MainStack : Stack
         alarm.AddOkAction(new SnsAction(topic));
     }
 
-    private void AlarmMail(Settings settings, params Topic[] topics)
+    private void AlarmMail(Settings settings, string centralTopic, params Topic[] topics)
     {
         var arns = topics.Select(topic => topic.TopicArn).ToArray();
         _ = new CfnOutput(this, "AlarmTopics", new CfnOutputProps { Value = Fn.Join(",", arns) });
@@ -472,31 +472,22 @@ internal sealed class MainStack : Stack
             $"arn:{Aws.PARTITION}:cloudformation:{Settings.EdgeRegion}:{Aws.ACCOUNT_ID}:stack/{settings.EdgeStackName}/*");
         Allow("sns:ListSubscriptionsByTopic", arns.Concat(new[]
         {
-            settings.BudgetArn("NotificationBudgetTopic"),
-            settings.BudgetArn(settings.IsProduction ? "RelayBudgetInput" : "BudgetTopic"),
+            centralTopic, settings.BudgetArn("NotificationBudgetTopic"), settings.BudgetArn("RelayBudgetInput"),
         }).ToArray());
         Allow("sns:Publish", topics.Last().TopicArn);
         Allow("lambda:GetPolicy", AlarmDelivery.Arn(settings));
-        if (settings.IsProduction)
+        _ = new CfnOutput(this, "CentralTopic", new CfnOutputProps { Value = centralTopic });
+        role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
         {
-            Allow("sns:ListSubscriptionsByTopic sns:GetTopicAttributes sns:Publish", settings.CentralTopic);
-            role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
+            Actions = new[] { "sns:Subscribe" }, Resources = new[] { centralTopic },
+            Conditions = new Dictionary<string, object>
             {
-                Actions = new[] { "sns:Subscribe" }, Resources = new[] { settings.CentralTopic },
-                Conditions = new Dictionary<string, object>
+                ["StringEquals"] = new Dictionary<string, string>
                 {
-                    ["StringEquals"] = new Dictionary<string, string>
-                    {
-                        ["sns:Protocol"] = "email", ["sns:Endpoint"] = settings.AlarmEmail ?? "fixture",
-                    },
+                    ["sns:Protocol"] = "email", ["sns:Endpoint"] = settings.AlarmEmail ?? "fixture",
                 },
-            }));
-        }
-        else
-        {
-            Allow("cloudwatch:DescribeAlarmHistory",
-                $"arn:{Aws.PARTITION}:cloudwatch:{Settings.EdgeRegion}:{Aws.ACCOUNT_ID}:alarm:{AlarmDelivery.Name(settings)}");
-        }
+            },
+        }));
     }
 
     /// <summary>

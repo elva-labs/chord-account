@@ -17,34 +17,34 @@ internal sealed class AlarmDelivery
     internal static string Arn(Settings settings) =>
         $"arn:{Aws.PARTITION}:lambda:{Settings.EdgeRegion}:{Aws.ACCOUNT_ID}:function:{Name(settings)}";
 
+    internal string CentralArn { get; }
+
     internal AlarmDelivery(Stack edge, Settings settings, Topic relay, Topic notifications)
     {
         var role = new Role(edge, "MailPublisher", new RoleProps
         {
             RoleName = Name(settings), AssumedBy = new ServicePrincipal("lambda.amazonaws.com"),
         });
-        var destination = settings.CentralTopic;
-        Topic? central = null;
-        if (settings.IsProduction)
+        var central = Relay.Operators(edge, "BudgetTopic", settings, "Chord account: the relay's budget");
+        CentralArn = central.TopicArn;
+        _ = new CfnOutput(edge, "CentralTopic", new CfnOutputProps { Value = CentralArn });
+
+        const string model = "amazon.nova-micro-v1:0";
+        var profile = $"arn:{Aws.PARTITION}:bedrock:{Settings.MainRegion}:{Aws.ACCOUNT_ID}:inference-profile/eu.{model}";
+        role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
         {
-            central = Relay.Operators(edge, "BudgetTopic", settings, "Chord account: the relay's budget");
-            destination = central.TopicArn;
-            // Trust the account subject to the role ARN so production can deploy before that role exists.
-            central.AddToResourcePolicy(new PolicyStatement(new PolicyStatementProps
+            Actions = new[] { "bedrock:InvokeModel" }, Resources = new[] { profile },
+        }));
+        role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
+        {
+            Actions = new[] { "bedrock:InvokeModel" },
+            Resources = new[] { "eu-central-1", "eu-north-1", "eu-west-1", "eu-west-3" }
+                .Select(region => $"arn:{Aws.PARTITION}:bedrock:{region}::foundation-model/{model}").ToArray(),
+            Conditions = new Dictionary<string, object>
             {
-                Principals = new[] { new AccountPrincipal(settings.DevAccount) },
-                Actions = new[] { "sns:Publish" }, Resources = new[] { destination },
-                Conditions = new Dictionary<string, object>
-                {
-                    ["ArnEquals"] = new Dictionary<string, string>
-                    {
-                        ["aws:PrincipalArn"] = $"arn:{Aws.PARTITION}:iam::{settings.DevAccount}:role/chord-account-forward-dev",
-                    },
-                    ["Bool"] = new Dictionary<string, string> { ["aws:SecureTransport"] = "true" },
-                },
-            }));
-            _ = new CfnOutput(edge, "CentralTopic", new CfnOutputProps { Value = destination });
-        }
+                ["StringEquals"] = new Dictionary<string, string> { ["bedrock:InferenceProfileArn"] = profile },
+            },
+        }));
         var table = new Table(edge, "MailWindows", new TableProps
         {
             PartitionKey = new Amazon.CDK.AWS.DynamoDB.Attribute { Name = "category", Type = AttributeType.STRING },
@@ -63,7 +63,7 @@ internal sealed class AlarmDelivery
         table.Grant(role, "dynamodb:UpdateItem");
         role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
         {
-            Actions = new[] { "sns:Publish" }, Resources = new[] { destination },
+            Actions = new[] { "sns:Publish" }, Resources = new[] { CentralArn },
         }));
         var worker = new Function(edge, "MailForwarder", new FunctionProps
         {
@@ -71,7 +71,7 @@ internal sealed class AlarmDelivery
             LogGroup = logs, Handler = "forward.handler", Architecture = Architecture.ARM_64,
             Runtime = new Runtime("python3.15", RuntimeFamily.PYTHON),
             Timeout = Duration.Seconds(20), DeadLetterQueue = dead, RetryAttempts = 2,
-            Environment = new Dictionary<string, string> { ["CENTRAL"] = destination,
+            Environment = new Dictionary<string, string> { ["CENTRAL"] = CentralArn,
                 ["TABLE"] = table.TableName, ["STAGE"] = settings.Stage },
         });
         foreach (var topic in new[] { relay, notifications })
@@ -112,22 +112,19 @@ internal sealed class AlarmDelivery
                 },
             }),
         });
-        if (central != null)
+        alarm.AddAlarmAction(new SnsAction(central));
+        central.AddToResourcePolicy(new PolicyStatement(new PolicyStatementProps
         {
-            alarm.AddAlarmAction(new SnsAction(central));
-            central.AddToResourcePolicy(new PolicyStatement(new PolicyStatementProps
+            Principals = new[] { new ServicePrincipal("cloudwatch.amazonaws.com") },
+            Actions = new[] { "sns:Publish" }, Resources = new[] { CentralArn },
+            Conditions = new Dictionary<string, object>
             {
-                Principals = new[] { new ServicePrincipal("cloudwatch.amazonaws.com") },
-                Actions = new[] { "sns:Publish" }, Resources = new[] { destination },
-                Conditions = new Dictionary<string, object>
+                ["ArnEquals"] = new Dictionary<string, string>
                 {
-                    ["ArnEquals"] = new Dictionary<string, string>
-                    {
-                        ["aws:SourceArn"] = $"arn:{Aws.PARTITION}:cloudwatch:{Aws.REGION}:{Aws.ACCOUNT_ID}:alarm:{Name(settings)}",
-                    },
+                    ["aws:SourceArn"] = $"arn:{Aws.PARTITION}:cloudwatch:{Aws.REGION}:{Aws.ACCOUNT_ID}:alarm:{Name(settings)}",
                 },
-            }));
-        }
+            },
+        }));
     }
 
     internal static void Subscribe(Construct scope, Topic topic, string function)

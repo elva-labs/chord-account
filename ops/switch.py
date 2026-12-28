@@ -42,20 +42,10 @@ def invoke(request):
 
 
 def main(action):
-    if action == "candidate":
-        if invoke({"action": "read"})["ready"]:
-            with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-                print("ready=true", file=out)
-        return
-    if action == "automatic":
-        invoke({"centralChecked": int(os.environ["CENTRAL_CHECKED"])})
-        return
     if action == "observe":
         # The drill never writes a destination or releases a manual hold.
         fallback = None
-        # Dev waits for a scheduled production confirmation after the healthy interval.
-        limit = 288 if os.getenv("STAGE") == "dev" else 228
-        for destination, attempts in (("iot", 36), ("own", limit)):
+        for destination, attempts in (("iot", 36), ("own", 228)):
             for _ in range(attempts):
                 state = invoke({"action": "read"})
                 if state["destination"] == destination:
@@ -80,8 +70,6 @@ def main(action):
     request = dict(destination=action, revision=state["revision"])
     if action == "own":
         request["enrolment"] = enrolment(selected)
-        if os.environ["STAGE"] == "dev":
-            request["centralChecked"] = int(os.environ["CENTRAL_CHECKED"])
     if action not in ("own", "iot") or invoke(request) is not True:
         raise RuntimeError()
 

@@ -60,19 +60,6 @@ jobs:
           path: out/issuer
           if-no-files-found: error
 
-  central:
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/alarm-mail.yml
-    with:
-      stage: central
-    secrets:
-      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
-      ALARM_TOPIC_ARN: ${{ secrets.ALARM_TOPIC_ARN }}
-      DEV_ACCOUNT_ID: ${{ secrets.DEV_ACCOUNT_ID }}
-      ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
-
   deploy:
     if: github.ref == 'refs/heads/main'
     name: Deploy
@@ -80,7 +67,7 @@ jobs:
     concurrency:
       group: relay-switch-dev
       cancel-in-progress: false
-    needs: [api, issuer, central]
+    needs: [api, issuer]
     runs-on: ubuntu-26.04
     environment: dev
     permissions:
@@ -109,6 +96,10 @@ jobs:
             echo "::error::Set the environment AWS_ACCOUNT_ID secret to match the stage variable."
             exit 1
           fi
+          if [[ "${{ vars.ALARM_EMAIL != '' && secrets.ALARM_EMAIL == '' }}" == true ]]; then
+            echo "::error::Move ALARM_EMAIL into the environment secret of the same name."
+            exit 1
+          fi
           if [[ "${{ vars.RELAY_ACCOUNTS != '' && vars.RELAY_ACCOUNTS != '*' && secrets.RELAY_ACCOUNTS == '' }}" == true ]]; then
             echo "::error::Move the RELAY_ACCOUNTS list into the environment secret of the same name."
             exit 1
@@ -122,14 +113,12 @@ jobs:
             exit 1
           fi
         working-directory: .
-      - name: Check production mail settings
-        run: |
-          if [[ "${{ secrets.DEV_ACCOUNT_ID != secrets.AWS_ACCOUNT_ID || secrets.ALARM_TOPIC_ARN == '' }}" == true ]]; then
-            echo "::error::Check DEV_ACCOUNT_ID and ALARM_TOPIC_ARN. Deploy production first."
-            exit 1
-          fi
       - name: Require the variables
         run: |
+          if [[ "${{ secrets.ALARM_EMAIL == '' }}" == true ]]; then
+            echo "::error::The dev ALARM_EMAIL secret is required."
+            exit 1
+          fi
           if [[ "${{ inputs.rebuild }}" == true && "$OWN_RELAY" != true ]]; then exit 1; fi
           for name in ACCOUNT_DOMAIN GH_APP_CLIENT_ID; do
             if [ -z "${!name}" ]; then
@@ -175,14 +164,14 @@ jobs:
           APNS_SANDBOX_SECRET_ARN: ${{ vars.APNS_SANDBOX_SECRET_ARN }}
           APNS_PRODUCTION_SECRET_ARN: ${{ vars.APNS_PRODUCTION_SECRET_ARN }}
           RESERVE_RELAY_CHECK: ${{ vars.RESERVE_RELAY_CHECK }}
-          ALARM_TOPIC_ARN: ${{ secrets.ALARM_TOPIC_ARN }}
+          ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
           RELAY_ACCOUNTS: ${{ secrets.RELAY_ACCOUNTS || (vars.RELAY_ACCOUNTS == '*' && '*') || '' }}
           MESSAGE_ACCOUNTS: ${{ secrets.MESSAGE_ACCOUNTS || (vars.MESSAGE_ACCOUNTS == '*' && '*') || '' }}
           NOTIFICATION_ACCOUNTS: ${{ secrets.NOTIFICATION_ACCOUNTS || (vars.NOTIFICATION_ACCOUNTS == '*' && '*') || '' }}
         run: |
           python3 ../build/cdk.py synth --ci --quiet \
             -c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "githubClientId=$GH_APP_CLIENT_ID" \
-            -c "relayAccounts=$RELAY_ACCOUNTS" -c "centralTopic=$ALARM_TOPIC_ARN" -c relayProbe=true -c "pushProof=$PUSH_PROOF" \
+            -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL" -c relayProbe=true -c "pushProof=$PUSH_PROOF" \
             -c "minRelayChordVersion=$MIN_RELAY_CHORD_VERSION" -c "relayTickets=$RELAY_TICKETS" -c "requireRelayTickets=$REQUIRE_RELAY_TICKETS" \
             -c "reserveRelayCheck=$RESERVE_RELAY_CHECK" -c "deployRole=$AWS_DEPLOY_ROLE_ARN" -c "notificationAccounts=$NOTIFICATION_ACCOUNTS" \
             -c "messageAccounts=$MESSAGE_ACCOUNTS" \
@@ -268,9 +257,6 @@ jobs:
       stage: dev
     secrets:
       AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
-      ALARM_TOPIC_ARN: ${{ secrets.ALARM_TOPIC_ARN }}
-      DEV_ACCOUNT_ID: ${{ secrets.DEV_ACCOUNT_ID }}
-      ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
 
   relay:
     name: Probe the relay
@@ -291,7 +277,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - run: |
-          echo "::error::Installation verified. Check the central email and stage forwarder subscriptions."
+          echo "::error::Installation verified. Check the stage email and relay forwarder subscriptions."
           exit 1
 
   alarm-mail:
@@ -304,6 +290,4 @@ jobs:
       stage: dev
     secrets:
       AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
-      ALARM_TOPIC_ARN: ${{ secrets.ALARM_TOPIC_ARN }}
-      DEV_ACCOUNT_ID: ${{ secrets.DEV_ACCOUNT_ID }}
       ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}

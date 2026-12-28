@@ -1,0 +1,23 @@
+[
+  {
+    "AlarmName": "WatchCheckErrors",
+    "AlarmDescription": "Relay checks failed",
+    "NewStateValue": "ALARM",
+    "NewStateReason": "Threshold Crossed: 3 errors",
+    "StateChangeTime": "2026-12-19T13:42:00.000+0000",
+    "Trigger": {"MetricName": "Errors", "Threshold": 1, "Period": 60, "EvaluationPeriods": 1}
+  },
+  {
+    "AlarmName": "WatchCheckUnavailable",
+    "NewStateValue": "ALARM",
+    "StateChangeTime": "2026-12-19T13:43:00Z",
+    "Trigger": {"MetricName": "Url5xxCount", "Threshold": 1}
+  },
+  {
+    "AlarmName": "WatchCheckErrors",
+    "NewStateValue": "OK",
+    "StateChangeTime": "2026-12-19T13:44:00Z"
+  },
+  {"move": "iot", "since": "2026-12-19T13:42:05Z", "detail": "Moved to IoT Core after a DNS failure. IoT Core now charges per message."},
+  {"move": "own", "since": "2026-12-19T14:12:05Z", "detail": "Returned to Chord after 30 healthy minutes."}
+]
