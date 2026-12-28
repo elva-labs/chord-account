@@ -131,6 +131,28 @@ internal static partial class Checks
             Require(!outputs.ToJsonString().Contains(url, StringComparison.Ordinal), "no stack output exposes the check URL");
         }
         Edge(edge, settings);
+        var inputs = edge.OfType("AWS::SNS::Subscription").Concat(main.OfType("AWS::SNS::Subscription"))
+            .Select(s => s.Resource["Properties"]!).ToList();
+        var addresses = inputs.Where(p => Text(p["Protocol"]) == "email").ToList();
+        Require(addresses.Count == (settings.IsProduction && settings.AlarmEmail != null ? 1 : 0)
+            && addresses.All(p => Render(p["TopicArn"]) == "BudgetTopic"), "only the production budget topic sends email");
+        Require(inputs.Where(p => Text(p["Protocol"]) == "lambda").Select(p => Render(p["TopicArn"])).Order()
+            .SequenceEqual(new[] { "IssuerAlarms", "NotificationAlarms", "RelayAlarms", "NotificationBudgetTopic",
+                settings.IsProduction ? "RelayBudgetInput" : "BudgetTopic" }.Order()),
+            "five distinct inputs reach the stage forwarder");
+        Require(inputs.Where(p => Text(p["Protocol"]) == "lambda").All(p =>
+                Render(p["Endpoint"]) is "MailForwarder" ||
+                Render(p["Endpoint"]) == $"arn:AWS::Partition:lambda:us-east-1:AWS::AccountId:function:{AlarmDelivery.Name(settings)}"),
+            "every input invokes the stage forwarder");
+        Require(edge.Named("MailForwarder")["Properties"]!["DeadLetterConfig"] != null
+            && Text(edge.Named("MailForwarderEventInvokeConfig")["Properties"]!["MaximumRetryAttempts"]) == "2",
+            "mail retries and has a dead-letter queue");
+        if (settings.IsProduction)
+        {
+            Require(edge.Resources["BudgetTopic70908724"]?["Type"]?.ToString() == "AWS::SNS::Topic"
+                && Render(edge.Named("MailTrouble")["Properties"]!["AlarmActions"]!.AsArray().Single()) == "BudgetTopic",
+                "the production alarm bypasses the forwarder on the existing topic");
+        }
         Require(!main.OfType("AWS::WAFv2::LoggingConfiguration").Any(), "no web ACL log is kept");
         Tables(main);
         Buckets(main, settings);
@@ -342,7 +364,11 @@ internal static partial class Checks
                     select $"{Render(role)} {Render(action)} {Render(resource)} {statement["Condition"]?.ToJsonString() ?? ""}".TrimEnd()))
             .ToArray();
         Require(
-            invokers.Order().SequenceEqual(new[] { "PushProofRunnerRole lambda:InvokeFunction PushProofSenderFunction" }
+            invokers.Order().SequenceEqual(new[]
+                {
+                    "PushProofRunnerRole lambda:InvokeFunction PushProofSenderFunction",
+                    $"AlarmMail lambda:GetPolicy arn:AWS::Partition:lambda:us-east-1:AWS::AccountId:function:{AlarmDelivery.Name(settings)}",
+                }
                 .Concat(settings.OwnRelay ? new[]
                 {
                     "OwnRelease lambda:GetFunctionUrlConfig RelayCheckFunction",
@@ -415,7 +441,7 @@ internal static partial class Checks
         }
 
         Budget("RelayBudget", settings.RelayBudget.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            """{"Service":["AWS IoT"]}""", "BudgetTopic", "IoT");
+            """{"Service":["AWS IoT"]}""", settings.IsProduction ? "RelayBudgetInput" : "BudgetTopic", "IoT");
         Budget("NotificationBudget", "50",
             $$"""{"TagKeyValue":["user:{{Infra.Notifications.CostTagKey}}${{Infra.Notifications.CostTagValue}}"]}""",
             "NotificationBudgetTopic", "what the notifications' cost tag covers");
@@ -1238,17 +1264,37 @@ internal static partial class Checks
                     && properties["ManagedPolicyArns"] is null && properties["Policies"] is null,
                 $"{name} is for the {settings.GitHubEnvironment} environment's workflows alone");
             Require(RoleGrants(role).SequenceEqual(grants.Order()),
-                $"{name} has exactly its grants, and has: {string.Join(", ", RoleGrants(role))}");
+                $"{name} has exactly its grants");
         }
 
         var stack = $"arn:AWS::Partition:cloudformation:AWS::Region:AWS::AccountId:stack/{settings.MainStackName}/*";
         var topics = new[] { "IssuerAlarms", "NotificationAlarms", "RelayAlarms" };
-        GitHubRole("AlarmMail", settings.Staged("chord-account-alarm-mail"),
-            topics.SelectMany(topic => new[]
+        var mailGrants = topics.Select(topic => $"sns:ListSubscriptionsByTopic {topic}").ToList();
+        var edgeArn = "arn:AWS::Partition:sns:us-east-1:AWS::AccountId:" + settings.EdgeStackName + "-";
+        mailGrants.AddRange(new[]
+        {
+            $"cloudformation:DescribeStacks {stack}",
+            $"cloudformation:DescribeStacks arn:AWS::Partition:cloudformation:us-east-1:AWS::AccountId:stack/{settings.EdgeStackName}/*",
+            $"sns:ListSubscriptionsByTopic {edgeArn}NotificationBudgetTopic*",
+            $"sns:ListSubscriptionsByTopic {edgeArn}{(settings.IsProduction ? "RelayBudgetInput" : "BudgetTopic")}*",
+            "sns:Publish RelayAlarms",
+            $"lambda:GetPolicy arn:AWS::Partition:lambda:us-east-1:AWS::AccountId:function:{AlarmDelivery.Name(settings)}",
+        });
+        if (settings.IsProduction)
+        {
+            var endpoint = System.Text.Json.JsonSerializer.Serialize(settings.AlarmEmail ?? "fixture");
+            mailGrants.AddRange(new[]
             {
-                $"sns:GetTopicAttributes {topic}",
-                $"sns:Subscribe {topic} " + Quoted("{'StringEquals':{'sns:Protocol':'email'}}"),
-            }).Append($"cloudformation:DescribeStacks {stack}").ToArray());
+                $"sns:ListSubscriptionsByTopic {settings.CentralTopic}", $"sns:GetTopicAttributes {settings.CentralTopic}",
+                $"sns:Publish {settings.CentralTopic}", $"sns:Subscribe {settings.CentralTopic} "
+                    + Quoted("{'StringEquals':{'sns:Protocol':'email','sns:Endpoint':") + endpoint + "}}",
+            });
+        }
+        else
+        {
+            mailGrants.Add($"cloudwatch:DescribeAlarmHistory arn:AWS::Partition:cloudwatch:us-east-1:AWS::AccountId:alarm:{AlarmDelivery.Name(settings)}");
+        }
+        GitHubRole("AlarmMail", settings.Staged("chord-account-alarm-mail"), mailGrants.ToArray());
         string Attributes(string attributes) => Quoted(
             "{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['ACCOUNT#*']},"
             + $"'ForAllValues:StringEquals':{{'dynamodb:Attributes':[{attributes}]}},"
@@ -1293,9 +1339,10 @@ internal static partial class Checks
                 $"cloudformation:DescribeStacks arn:AWS::Partition:cloudformation:AWS::Region:AWS::AccountId:stack/{settings.MainStackName}/*",
                 $"ssm:GetParameter {parameter}/check", $"ssm:GetParameter {parameter}/command",
                 $"ssm:PutParameter {parameter}/check", $"ssm:PutParameter {parameter}/command",
-                $"ssm:PutParameter {parameter}/ssh-until", "sns:GetTopicAttributes RelayAlarms",
+                $"ssm:PutParameter {parameter}/ssh-until", "sns:ListSubscriptionsByTopic RelayAlarms",
                 $"ssm:GetParameter {parameter}/ticket", $"ssm:PutParameter {parameter}/ticket",
-            }.Concat(settings.Stage == "dev" ? new[] { $"ssm:GetParameter {parameter}/stats", $"ssm:PutParameter {parameter}/stats" }
+            }.Concat(settings.IsProduction ? new[] { $"sns:ListSubscriptionsByTopic {settings.CentralTopic}" } : Array.Empty<string>())
+            .Concat(settings.Stage == "dev" ? new[] { $"ssm:GetParameter {parameter}/stats", $"ssm:PutParameter {parameter}/stats" }
                 : Array.Empty<string>()).ToArray());
             GitHubRole("WatchOperator", settings.Staged("chord-account-relay-switch"),
                 new[] { "lambda:InvokeFunction WatchProbe" });
@@ -1319,7 +1366,7 @@ internal static partial class Checks
                     "the writer and monitor enforce the stage ticket settings");
             }
             var probeGrants = RoleGrants("WatchProbeRole");
-            Require(probeGrants.Contains("sns:GetTopicAttributes RelayAlarms")
+            Require(probeGrants.Contains("sns:ListSubscriptionsByTopic RelayAlarms")
                 && !probeGrants.Any(g => g.StartsWith("cloudwatch:PutMetricData", StringComparison.Ordinal)),
                 "the monitor checks the subscription and writes no custom metrics");
             Require(probeGrants.Where(g => g.StartsWith("dynamodb:", StringComparison.Ordinal))

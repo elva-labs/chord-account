@@ -42,11 +42,26 @@ jobs:
           MIN_RELAY_CHORD_VERSION: ${{ vars.MIN_RELAY_CHORD_VERSION }}
         run: python3 ops/release/deploy.py carriers
 
-  switch:
+  central:
     needs: carriers
+    if: inputs.stage == 'dev'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/alarm-mail.yml
+    with:
+      stage: central
+    secrets:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      ALARM_TOPIC_ARN: ${{ secrets.ALARM_TOPIC_ARN }}
+      DEV_ACCOUNT_ID: ${{ secrets.DEV_ACCOUNT_ID }}
+      ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
+
+  switch:
+    needs: [carriers, central]
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' && (inputs.stage == 'prod' || inputs.stage == 'dev') &&
-      (inputs.destination == 'iot' || needs.carriers.result == 'success')
+      (inputs.destination == 'iot' || (needs.carriers.result == 'success' && (inputs.stage == 'prod' || needs.central.result == 'success')))
     runs-on: ubuntu-26.04
     environment: ${{ inputs.stage }}
     permissions:
@@ -65,6 +80,7 @@ jobs:
           mask-aws-account-id: true
       - name: Change only the revision observed by this run
         env:
+          CENTRAL_CHECKED: ${{ needs.central.outputs.checked }}
           DESTINATION: ${{ inputs.destination }}
           STAGE: ${{ inputs.stage }}
           OWN_RELAY_ACCOUNTS: ${{ inputs.destination == 'own' && secrets.OWN_RELAY_ACCOUNTS || '' }}

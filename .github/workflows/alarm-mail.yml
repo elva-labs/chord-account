@@ -2,16 +2,32 @@ name: Check alarm mail
 
 on:
   workflow_call:
+    secrets:
+      AWS_ACCOUNT_ID:
+        required: true
+      ALARM_TOPIC_ARN:
+        required: false
+      DEV_ACCOUNT_ID:
+        required: false
+      ALARM_EMAIL:
+        required: false
     inputs:
       stage:
         required: true
         type: string
-    secrets:
-      AWS_ACCOUNT_ID:
-        required: true
-      ALARM_EMAIL:
-        required: true
+    outputs:
+      checked:
+        value: ${{ jobs.central.outputs.checked }}
   workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [check, test, renew]
+        default: check
+      stage:
+        type: choice
+        options: [prod, dev]
+        default: prod
   schedule:
     - cron: '23 7 * * 1'
 
@@ -20,13 +36,37 @@ permissions:
   id-token: write
 
 jobs:
-  check:
+  central:
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    environment: prod
+    outputs:
+      checked: ${{ steps.mail.outputs.checked }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-alarm-mail
+          aws-region: us-east-1
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+      - id: mail
+        env:
+          ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
+          ALARM_TOPIC_ARN: ${{ secrets.ALARM_TOPIC_ARN }}
+          DEV_ACCOUNT_ID: ${{ secrets.DEV_ACCOUNT_ID }}
+          ACTION: ${{ github.event_name == 'workflow_dispatch' && inputs.action == 'renew' && 'renew' || inputs.stage == 'report' && 'report' || 'central' }}
+        run: python3 ops/alarm_mail.py
+
+  check:
+    needs: central
+    if: inputs.stage != 'central' && inputs.stage != 'report' && inputs.action != 'renew'
     strategy:
       fail-fast: false
       matrix:
         stage: ${{ fromJSON(inputs.stage && format('["{0}"]', inputs.stage) || '["prod","dev"]') }}
-    continue-on-error: ${{ inputs.stage != '' }}
     runs-on: ubuntu-26.04
     environment: ${{ matrix.stage }}
     env:
@@ -35,19 +75,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Mask the role before sign-in
-        env:
-          NUMBER: ${{ secrets.AWS_ACCOUNT_ID }}
-        run: echo "::add-mask::arn:aws:iam::${NUMBER}:role/$ROLE"
       - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/${{ env.ROLE }}
           aws-region: eu-north-1
           allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
           mask-aws-account-id: true
-      - name: Renew missing subscriptions
+      - name: Verify all five inputs
         env:
-          ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
           STAGE: ${{ matrix.stage }}
-          STRICT: ${{ github.event_name == 'schedule' }}
+          ACTION: ${{ github.event_name == 'workflow_dispatch' && inputs.action == 'test' && 'test' || 'check' }}
         run: python3 ops/alarm_mail.py

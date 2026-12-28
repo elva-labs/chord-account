@@ -216,6 +216,7 @@ internal sealed class Relay : Construct
                 TreatMissingData = TreatMissingData.NOT_BREACHING,
             });
             alarm.AddAlarmAction(new SnsAction(Alarms));
+            alarm.AddOkAction(new SnsAction(Alarms));
         }
 
         // What the workflow that blocks or clears an account runs as.
@@ -412,7 +413,7 @@ internal sealed class Relay : Construct
     public static Topic Operators(Construct scope, string id, Settings settings, string name)
     {
         var topic = new Topic(scope, id, new TopicProps { DisplayName = name, EnforceSSL = true });
-        if (settings.AlarmEmail is { } email)
+        if (settings.IsProduction && id == "BudgetTopic" && settings.AlarmEmail is { } email)
         {
             topic.AddSubscription(new EmailSubscription(email));
         }
@@ -425,9 +426,9 @@ internal sealed class Relay : Construct
     /// passes 80% of the amount and when its forecast passes all of it. AWS Budgets is in us-east-1 alone, so the
     /// edge stack holds it, with a topic of its own.
     /// </summary>
-    public static void Budget(Construct scope, Settings settings)
+    public static Topic Budget(Construct scope, Settings settings)
     {
-        var topic = BudgetTopic(scope, "BudgetTopic", settings, "Chord account: the relay's budget");
+        var topic = BudgetTopic(scope, settings.IsProduction ? "RelayBudgetInput" : "BudgetTopic", settings, "Chord account: the relay's budget");
         _ = new CfnBudget(scope, "RelayBudget", new CfnBudgetProps
         {
             Budget = new CfnBudget.BudgetDataProperty
@@ -465,6 +466,7 @@ internal sealed class Relay : Construct
                 BudgetNotification("FORECASTED", 100, topic),
             },
         });
+        return topic;
     }
 
     /// <summary>A topic that notifies the operators, which AWS Budgets may publish to for the stack's account.</summary>

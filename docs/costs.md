@@ -301,6 +301,8 @@ The relay has no cap per account. Chord keeps a connection to 409,600 bytes a se
 
 ### Fixed
 
+[Alarm mail](deploy.md#alarm-mail) adds a CloudWatch metric math alarm per stage. At $0.10 per standard metric, four metrics cost $0.40 a month per stage before free allowances. The totals exclude this. SNS delivery, Lambda invocations, DynamoDB requests for five-minute windows and SQS dead letters should cost less than a cent each at a few hundred notices a month. The dev watch schedules about 4,320 GitHub Actions runs per 30 days on standard public repository runners.
+
 Three CloudWatch alarms on IoT's publish and connect rates are $0.10 each, $0.30 a month, from when the relay is deployed, whether or not it is on for any account; the fixed totals above do not include them. The budget in AWS Budgets has no actions and costs nothing, and the SNS topics cost nothing at the volume of alarms. An idle authorizer and a certificate from ACM cost nothing. The IoT domain configuration's price was not looked up.
 
 ## A relay on Lightsail

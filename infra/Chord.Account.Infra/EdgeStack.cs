@@ -38,8 +38,7 @@ internal sealed class EdgeStack : Stack
         });
         WebAclArn = acl.AttrArn;
 
-        Relay.Budget(this, settings);
-        Notifications.Budget(this, settings);
+        Mail = new AlarmDelivery(this, settings, Relay.Budget(this, settings), Notifications.Budget(this, settings));
     }
 
     /// <summary>
@@ -47,6 +46,8 @@ internal sealed class EdgeStack : Stack
     /// reaches the same route. The listing of messages, which takes a token, shares the path of their deposit.
     /// </summary>
     internal const string OpenPaths = "^/v1/(phone-pairings/.+/(offer|join|poll|finish)|device-tickets|messages(/.+/take-back)?)$";
+
+    public AlarmDelivery Mail { get; }
 
     public ICertificate Certificate { get; }
 

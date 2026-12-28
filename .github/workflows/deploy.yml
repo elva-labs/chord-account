@@ -163,6 +163,14 @@ jobs:
         env:
           AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
         run: python3 ../build/cdk.py bootstrap --ci "aws://$AWS_ACCOUNT_ID/us-east-1" "aws://$AWS_ACCOUNT_ID/eu-north-1"
+      - name: Verify the confirmed production topic before deployment
+        env:
+          ACTION: before-production
+          ALARM_TOPIC_ARN: ${{ secrets.ALARM_TOPIC_ARN }}
+          ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          DEV_ACCOUNT_ID: ${{ secrets.DEV_ACCOUNT_ID }}
+        run: python3 ../ops/alarm_mail.py
       - name: Synthesize and check both stacks
         env:
           AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
@@ -170,13 +178,15 @@ jobs:
           APNS_PRODUCTION_SECRET_ARN: ${{ vars.APNS_PRODUCTION_SECRET_ARN }}
           RESERVE_RELAY_CHECK: ${{ vars.RESERVE_RELAY_CHECK }}
           ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
+          ALARM_TOPIC_ARN: ${{ secrets.ALARM_TOPIC_ARN }}
+          DEV_ACCOUNT_ID: ${{ secrets.DEV_ACCOUNT_ID }}
           RELAY_ACCOUNTS: ${{ secrets.RELAY_ACCOUNTS || (vars.RELAY_ACCOUNTS == '*' && '*') || '' }}
           MESSAGE_ACCOUNTS: ${{ secrets.MESSAGE_ACCOUNTS || (vars.MESSAGE_ACCOUNTS == '*' && '*') || '' }}
           NOTIFICATION_ACCOUNTS: ${{ secrets.NOTIFICATION_ACCOUNTS || (vars.NOTIFICATION_ACCOUNTS == '*' && '*') || '' }}
         run: >-
           python3 ../build/cdk.py synth --ci --quiet
           -c "domain=$ACCOUNT_DOMAIN" -c "hostedZone=$ACCOUNT_HOSTED_ZONE" -c "githubClientId=$GH_APP_CLIENT_ID"
-          -c "reserveConcurrency=$RESERVE_CONCURRENCY" -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL"
+          -c "reserveConcurrency=$RESERVE_CONCURRENCY" -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL" -c "centralTopic=$ALARM_TOPIC_ARN" -c "devAccount=$DEV_ACCOUNT_ID"
           -c "ownRelay=$OWN_RELAY" -c "firstTicketChordVersion=$FIRST_TICKET_CHORD_VERSION"
           -c "minRelayChordVersion=$MIN_RELAY_CHORD_VERSION" -c "relayTickets=$RELAY_TICKETS" -c "requireRelayTickets=$REQUIRE_RELAY_TICKETS"
           -c "reserveRelayCheck=$RESERVE_RELAY_CHECK" -c "deployRole=$AWS_DEPLOY_ROLE_ARN"
@@ -268,6 +278,9 @@ jobs:
       stage: prod
     secrets:
       AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      ALARM_TOPIC_ARN: ${{ secrets.ALARM_TOPIC_ARN }}
+      DEV_ACCOUNT_ID: ${{ secrets.DEV_ACCOUNT_ID }}
+      ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
 
   relay:
     name: Probe the relay
@@ -288,7 +301,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - run: |
-          echo "::error::Installation verified. Confirm the relay alarm subscription by email."
+          echo "::error::Installation verified. Check the central email and stage forwarder subscriptions."
           exit 1
 
   alarm-mail:
@@ -301,4 +314,6 @@ jobs:
       stage: prod
     secrets:
       AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      ALARM_TOPIC_ARN: ${{ secrets.ALARM_TOPIC_ARN }}
+      DEV_ACCOUNT_ID: ${{ secrets.DEV_ACCOUNT_ID }}
       ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}

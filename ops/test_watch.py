@@ -164,10 +164,11 @@ class Monitor(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
         self.api = {"dynamodb": Mock(), "lambda": Mock(), "sns": Mock()}
-        self.api["sns"].get_topic_attributes.return_value = {"Attributes": {"SubscriptionsConfirmed": "1"}}
+        self.api["sns"].list_subscriptions_by_topic.return_value = {"Subscriptions": [
+            dict(Protocol="lambda", Endpoint="worker", SubscriptionArn="arn:confirmed")]}
         for substitute in [
             patch.dict(handlers.ENV, STAGE="dev", HOST="example.invalid", WRITER="write",
-                       TOPIC="alarms", DRAIN="drain", TABLE="table"),
+                       TOPIC="alarms", FORWARDER="worker", DRAIN="drain", TABLE="table"),
             patch.object(handlers, "client", side_effect=self.api.get),
             patch.object(handlers, "read", return_value=self.clock.state),
             patch.object(handlers, "telemetry", return_value=False),
@@ -239,9 +240,39 @@ class Monitor(unittest.TestCase):
                 handlers.run({}, {})
         self.api["sns"].publish.assert_called_once()
 
+    def test_dev_return_waits_for_a_fresh_production_check(self):
+        self.clock.state.update(destination="iot", automatic=True, start=self.clock.now - 1900,
+                                minute=self.clock.now // 60 - 1, enrolment="*")
+        handlers.health.return_value = ""
+        saved = []
+        def invoke(**kwargs):
+            if kwargs["FunctionName"] == "write":
+                saved.append(json.loads(kwargs["Payload"])["state"])
+            return {"Payload": io.BytesIO(b"true")}
+        self.api["lambda"].invoke.side_effect = invoke
+        self.assertFalse(handlers.run(dict(destination="own", revision=3, enrolment="*"), {}))
+        self.assertTrue(handlers.run(dict(centralChecked=self.clock.now - 181), {}))
+        self.assertEqual(saved[-1]["destination"], "iot")
+        self.assertTrue(handlers.run(dict(centralChecked=self.clock.now - 1), {}))
+        self.assertEqual(saved[-1]["destination"], "own")
+
+    def test_production_needs_email_and_the_exact_local_forwarder(self):
+        api = Mock()
+        def responses(TopicArn):
+            return {"Subscriptions": [dict(Protocol="lambda", Endpoint="worker", SubscriptionArn="arn:sub"),
+                                     dict(Protocol="email", Endpoint="address", SubscriptionArn=status)]}
+        api.list_subscriptions_by_topic.side_effect = responses
+        with patch.dict(handlers.ENV, STAGE="prod", CENTRAL="central"), patch.object(handlers, "client", return_value=api):
+            status = "PendingConfirmation"
+            self.assertFalse(handlers.confirmed())
+            status = "arn:confirmed"
+            self.assertTrue(handlers.confirmed())
+            with patch.dict(handlers.ENV, FORWARDER="other"):
+                self.assertFalse(handlers.confirmed())
+
     def test_unconfirmed_mail_stays_queued_and_prevents_return(self):
         sns = self.api["sns"]
-        sns.get_topic_attributes.return_value["Attributes"]["SubscriptionsConfirmed"] = "0"
+        sns.list_subscriptions_by_topic.return_value = {"Subscriptions": []}
         self.api["lambda"].invoke.side_effect = lambda **kw: {"Payload": io.BytesIO(b"true")}
         samples = {}
         handlers.run({}, samples)
@@ -252,7 +283,7 @@ class Monitor(unittest.TestCase):
 
     def test_manual_iot_succeeds_while_subscription_is_pending(self):
         sns = self.api["sns"]
-        sns.get_topic_attributes.return_value["Attributes"]["SubscriptionsConfirmed"] = "0"
+        sns.list_subscriptions_by_topic.return_value = {"Subscriptions": []}
         executor = self.api["lambda"]
         executor.invoke.side_effect = lambda **kw: {"Payload": io.BytesIO(b"true")}
         self.assertTrue(handlers.monitor(dict(destination="iot", revision=3), None))

@@ -5,6 +5,12 @@ on:
     secrets:
       AWS_ACCOUNT_ID:
         required: true
+      ALARM_TOPIC_ARN:
+        required: false
+      DEV_ACCOUNT_ID:
+        required: false
+      ALARM_EMAIL:
+        required: false
     outputs:
       unconfirmed:
         value: ${{ jobs.install.outputs.unconfirmed }}
@@ -102,6 +108,21 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  central:
+    needs: settings
+    if: needs.settings.outputs.stage == 'dev' && needs.settings.outputs.enabled == 'true' && !inputs.replace_ticket
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/alarm-mail.yml
+    with:
+      stage: central
+    secrets:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      ALARM_TOPIC_ARN: ${{ secrets.ALARM_TOPIC_ARN }}
+      DEV_ACCOUNT_ID: ${{ secrets.DEV_ACCOUNT_ID }}
+      ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
+
   install:
     # Called releases already hold the caller's deployment lock.
     concurrency:
@@ -109,7 +130,7 @@ jobs:
       cancel-in-progress: false
     outputs:
       unconfirmed: ${{ steps.subscription.outputs.unconfirmed }}
-    needs: [settings, package, dependencies]
+    needs: [settings, package, dependencies, central]
     if: >-
       !cancelled() && needs.settings.outputs.enabled == 'true' && needs.dependencies.result == 'success' &&
       (inputs.replace_ticket || needs.package.result == 'success')
@@ -173,9 +194,11 @@ jobs:
         if: success() && !inputs.replace_ticket
         env:
           PYTHONPATH: out/vendor
+          CENTRAL_CHECK: ${{ needs.central.result }}
+          ALARM_TOPIC_ARN: ${{ secrets.ALARM_TOPIC_ARN }}
         run: python3 ops/release/deploy.py subscription
       - name: Require confirmed relay mail
         if: steps.subscription.outputs.unconfirmed == 'true' && github.workflow != 'Deploy dev' && github.workflow != 'Deploy'
         run: |
-          echo "::error::Installation verified. Confirm the relay alarm subscription by email."
+          echo "::error::Installation verified. Check the central email and stage forwarder subscriptions."
           exit 1

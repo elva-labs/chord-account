@@ -113,6 +113,7 @@ internal sealed class MainStack : Stack
                 TreatMissingData = TreatMissingData.NOT_BREACHING,
             });
             alarm.AddAlarmAction(new SnsAction(relay.Alarms));
+            alarm.AddOkAction(new SnsAction(relay.Alarms));
         }
         Relay.AllowEndingConnections(api);
         Relay.AllowHints(api);
@@ -446,6 +447,7 @@ internal sealed class MainStack : Stack
             TreatMissingData = TreatMissingData.NOT_BREACHING,
         });
         alarm.AddAlarmAction(new SnsAction(topic));
+        alarm.AddOkAction(new SnsAction(topic));
     }
 
     private void AlarmMail(Settings settings, params Topic[] topics)
@@ -457,23 +459,44 @@ internal sealed class MainStack : Stack
             RoleName = settings.Staged("chord-account-alarm-mail"),
             AssumedBy = Relay.GitHub(settings),
         });
-        role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
+        foreach (var topic in topics)
         {
-            Actions = new[] { "cloudformation:DescribeStacks" },
-            Resources = new[] { $"arn:{Aws.PARTITION}:cloudformation:{Aws.REGION}:{Aws.ACCOUNT_ID}:stack/{settings.MainStackName}/*" },
+            AlarmDelivery.Subscribe(this, topic, AlarmDelivery.Arn(settings));
+        }
+        void Allow(string actions, params string[] resources) => role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
+        {
+            Actions = actions.Split(' '), Resources = resources,
         }));
-        role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
+        Allow("cloudformation:DescribeStacks",
+            $"arn:{Aws.PARTITION}:cloudformation:{Aws.REGION}:{Aws.ACCOUNT_ID}:stack/{settings.MainStackName}/*",
+            $"arn:{Aws.PARTITION}:cloudformation:{Settings.EdgeRegion}:{Aws.ACCOUNT_ID}:stack/{settings.EdgeStackName}/*");
+        Allow("sns:ListSubscriptionsByTopic", arns.Concat(new[]
         {
-            Actions = new[] { "sns:GetTopicAttributes" }, Resources = arns,
-        }));
-        role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
+            settings.BudgetArn("NotificationBudgetTopic"),
+            settings.BudgetArn(settings.IsProduction ? "RelayBudgetInput" : "BudgetTopic"),
+        }).ToArray());
+        Allow("sns:Publish", topics.Last().TopicArn);
+        Allow("lambda:GetPolicy", AlarmDelivery.Arn(settings));
+        if (settings.IsProduction)
         {
-            Actions = new[] { "sns:Subscribe" }, Resources = arns,
-            Conditions = new Dictionary<string, object>
+            Allow("sns:ListSubscriptionsByTopic sns:GetTopicAttributes sns:Publish", settings.CentralTopic);
+            role.AddToPolicy(new PolicyStatement(new PolicyStatementProps
             {
-                ["StringEquals"] = new Dictionary<string, string> { ["sns:Protocol"] = "email" },
-            },
-        }));
+                Actions = new[] { "sns:Subscribe" }, Resources = new[] { settings.CentralTopic },
+                Conditions = new Dictionary<string, object>
+                {
+                    ["StringEquals"] = new Dictionary<string, string>
+                    {
+                        ["sns:Protocol"] = "email", ["sns:Endpoint"] = settings.AlarmEmail ?? "fixture",
+                    },
+                },
+            }));
+        }
+        else
+        {
+            Allow("cloudwatch:DescribeAlarmHistory",
+                $"arn:{Aws.PARTITION}:cloudwatch:{Settings.EdgeRegion}:{Aws.ACCOUNT_ID}:alarm:{AlarmDelivery.Name(settings)}");
+        }
     }
 
     /// <summary>
@@ -504,6 +527,7 @@ internal sealed class MainStack : Stack
             TreatMissingData = TreatMissingData.NOT_BREACHING,
         });
         alarm.AddAlarmAction(new SnsAction(topic));
+        alarm.AddOkAction(new SnsAction(topic));
 
         Notifications.ErrorAlarm(this, "InboxErrorsAlarm", inbox, "the inbox worker", topic);
 
@@ -518,6 +542,7 @@ internal sealed class MainStack : Stack
             TreatMissingData = TreatMissingData.BREACHING,
         });
         idle.AddAlarmAction(new SnsAction(topic));
+        idle.AddOkAction(new SnsAction(topic));
     }
 
     /// <summary>The sync API and the sweep are one program, and both are given the same.</summary>

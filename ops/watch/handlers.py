@@ -206,8 +206,13 @@ def served():
 
 
 def confirmed():
-    attributes = client("sns").get_topic_attributes(TopicArn=ENV["TOPIC"])["Attributes"]
-    return int(attributes["SubscriptionsConfirmed"]) > 0
+    def subscribed(api, topic, protocol, endpoint=None):
+        return any(item["Protocol"] == protocol and item["SubscriptionArn"].startswith("arn:")
+                   and (endpoint is None or item["Endpoint"] == endpoint)
+                   for item in api.list_subscriptions_by_topic(TopicArn=topic)["Subscriptions"])
+
+    return subscribed(client("sns"), ENV["TOPIC"], "lambda", ENV["FORWARDER"]) and (
+        ENV["STAGE"] == "dev" or subscribed(client("sns", region_name="us-east-1"), ENV["CENTRAL"], "email"))
 
 
 def run(event, metrics):
@@ -217,7 +222,9 @@ def run(event, metrics):
     manual = event.get("destination")
     if event.get("action") == "read":
         day = int(time.time()) // 86400
-        return dict(destination=original["destination"], revision=original["revision"],
+        return dict(ready=original.get("automatic", False) and "start" in original
+                    and int(time.time()) - original["start"] >= 1800 and day not in (original.get("returned"), original.get("hold")),
+                    destination=original["destination"], revision=original["revision"],
                     automatic=original.get("automatic", False),
                     returned=original.get("returned") == day,
                     canDrill=day not in (original.get("outage"), original.get("returned")))
@@ -242,10 +249,16 @@ def run(event, metrics):
 
     if manual == "own":
         state["enrolment"] = event["enrolment"]
-    if state["destination"] == "own" and (manual or original["destination"] != "own") and not confirmed():
+    # Only the switch workflow can supply the time of its production check.
+    checked = ENV["STAGE"] == "prod" or (
+        "centralChecked" in event and 0 <= now - event["centralChecked"] <= 180)
+    moving = state["destination"] == "own" and (manual or original["destination"] != "own")
+    if moving and not (checked and confirmed()):
         if manual:
             return False
         state = decide(original, now, failure, False)
+        if not checked and clean and "start" in original:
+            state.update(start=original["start"], minute=now // 60)
     absent = not original["revision"] and not original["sequence"] and "repair" not in original
     if not manual:
         metrics["InstanceDown"] = int(bool(failure))
@@ -294,8 +307,10 @@ def run(event, metrics):
         try:
             if confirmed():
                 for entry in due:
-                    client("sns").publish(TopicArn=ENV["TOPIC"], Subject=f"Chord relay {ENV['STAGE']}",
-                                          Message=message(ENV["STAGE"], entry[:3], cost))
+                    since = entry[2] if entry[0] == "daily" else entry[1]
+                    detail = message(ENV["STAGE"], entry[:3], cost).split(" ", 2)[2]
+                    client("sns").publish(TopicArn=ENV["TOPIC"], Message=json.dumps(dict(
+                        move=entry[0], detail=detail, since=datetime.fromtimestamp(since, timezone.utc).isoformat())))
                     mail.remove(entry)
                     changed = True
             else:

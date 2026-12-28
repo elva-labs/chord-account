@@ -76,7 +76,13 @@ internal sealed class RelayMonitor : Construct
         probe.AddEnvironment("DRAIN", drain.FunctionName);
         Allow(probe, "lambda:InvokeFunction", writer.FunctionArn);
         Allow(probe, "lambda:InvokeFunction", drain.FunctionArn);
-        Allow(probe, "sns:Publish sns:GetTopicAttributes", topic.TopicArn);
+        Allow(probe, "sns:Publish sns:ListSubscriptionsByTopic", topic.TopicArn);
+        probe.AddEnvironment("FORWARDER", AlarmDelivery.Arn(settings));
+        if (settings.IsProduction)
+        {
+            Allow(probe, "sns:ListSubscriptionsByTopic", settings.CentralTopic);
+            probe.AddEnvironment("CENTRAL", settings.CentralTopic);
+        }
         var served = $"/chord-account/{settings.Stage}/relay/served";
         var marker = $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{served}";
         writer.AddEnvironment("SERVED", served);
@@ -113,6 +119,7 @@ internal sealed class RelayMonitor : Construct
                 TreatMissingData = heartbeat ? TreatMissingData.BREACHING : TreatMissingData.NOT_BREACHING,
             });
             alarm.AddAlarmAction(new SnsAction(topic));
+            alarm.AddOkAction(new SnsAction(topic));
         }
         var minute = new MetricOptions { Period = Duration.Minutes(1), Statistic = "Sum" };
         Watch("Heartbeat", probe.MetricInvocations(minute), heartbeat: true);
