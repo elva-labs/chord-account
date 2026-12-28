@@ -62,6 +62,44 @@ class Probe(unittest.TestCase):
         self.assertIn("80%", c.state["mail"][1][2])
         self.assertNotIn("50%", c.state["mail"][1][2])
 
+    def test_warns_before_the_server_is_full(self):
+        c = Clock()
+        quiet = dict(InstanceDown=0)
+        warnings(c.state, c.now, dict(quiet, Filling=0, ProcessorPercent=6.9), False)
+        self.assertNotIn("mail", c.state)
+        warnings(c.state, c.now, dict(quiet, Filling=1, ProcessorPercent=7), False)
+        # A minute without either reading neither clears nor repeats them.
+        warnings(c.state, c.now + 60, quiet, False)
+        warnings(c.state, c.now + 7200, dict(quiet, Filling=1, ProcessorPercent=7), False)
+        self.assertEqual(len(c.state["mail"]), 1)
+        self.assertIn("70% of the server's 2,000 connections", c.state["mail"][0][2])
+        self.assertIn("processor load", c.state["mail"][0][2])
+
+    def test_health_reads_how_full_the_server_is(self):
+        for status, header, expected in ((200, None, 0), (200, "1", 1), (503, None, None)):
+            conn = Mock()
+            conn.sock.getpeercert.return_value = {"notAfter": ""}
+            conn.getresponse.return_value = Mock(status=status, getheader=Mock(return_value=header))
+            with patch.object(handlers.http.client, "HTTPSConnection", return_value=conn), \
+                 patch.object(handlers.ssl, "cert_time_to_seconds", return_value=handlers.time.time() + 86400):
+                metrics = {}
+                handlers.health("host", metrics)
+            self.assertEqual(metrics.get("Filling"), expected)
+
+    def test_processor_load_needs_most_of_an_hour(self):
+        from datetime import datetime, timezone
+        for count, expected in ((12, 8), (9, None)):
+            api = Mock()
+            api.get_instance_state.return_value = {"state": {"name": "running"}}
+            api.get_instance_metric_data.side_effect = lambda **a: {"metricData": {
+                "CPUUtilization": [{"average": 8}] * count}.get(a["metricName"], [])}
+            with patch.object(handlers, "client", return_value=api), patch.dict(handlers.ENV, INSTANCE="i"), \
+                 patch.object(handlers, "datetime") as clock:
+                clock.now.return_value = datetime(2026, 12, 28, 12, 5, tzinfo=timezone.utc)
+                metrics = {}
+                handlers.telemetry(metrics, {})
+            self.assertEqual(metrics.get("ProcessorPercent"), expected)
+
     def test_move(self):
         c = Clock()
         c.tick("DNS", "")

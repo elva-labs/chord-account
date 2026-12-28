@@ -101,6 +101,16 @@ fn loopback(r: &mut Router) -> bool {
     s.queue.try_recv().is_ok_and(|d| *d.bytes == frame)
 }
 
+/// The health answer is public, so it says only that the server is filling up
+/// and never how many are connected.
+fn occupancy(open: usize) -> &'static str {
+    if open >= crate::policy::FILLING {
+        "X-Relay-Filling: 1\r\n"
+    } else {
+        ""
+    }
+}
+
 enum Action {
     Upgrade(String),
     Status(u16),
@@ -214,6 +224,7 @@ pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         io.consume(n);
     }
     let mut body = String::new();
+    let mut filling = "";
     let status = match parse(&bytes, secrets.unwrap_or_default(), secrets.and(reader))? {
         Action::Stats => {
             body = crate::stats::snapshot(state)?;
@@ -241,6 +252,7 @@ pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
             } else if !live.healthy() {
                 504
             } else if loopback(&mut live.router) {
+                filling = occupancy(live.router.peers.len());
                 200
             } else {
                 503
@@ -254,7 +266,7 @@ pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     io.write_all(
-        format!("HTTP/1.1 {status} \r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",body.len()).as_bytes(),
+        format!("HTTP/1.1 {status} \r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{filling}\r\n{body}",body.len()).as_bytes(),
     )
     .await?;
     io.shutdown().await?;
@@ -291,6 +303,11 @@ mod tests {
             parse(post, &keys, Some("reader")),
             Ok(Action::Status(403))
         ));
+    }
+    #[test]
+    fn health_tells_when_seven_in_ten_places_are_taken() {
+        assert_eq!(occupancy(1399), "");
+        assert_eq!(occupancy(1400), "X-Relay-Filling: 1\r\n");
     }
     #[test]
     fn probe_charges_live_queue_and_removes_subscription() {

@@ -6,6 +6,8 @@ use std::{
 use tokio::time::{Instant, sleep, timeout};
 
 pub const MAX_PEERS: usize = 2000;
+/// From here on the health answer says the server is filling up.
+pub const FILLING: usize = MAX_PEERS * 7 / 10;
 
 #[derive(Default)]
 pub struct State {

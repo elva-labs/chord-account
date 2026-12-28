@@ -93,6 +93,11 @@ def warnings(state, now, samples, failed_over):
     if "TransferPercent" in samples:
         for threshold in (50, 80):
             readings[f"monthly transfer reached {threshold}% of 2 TB"] = samples["TransferPercent"] >= threshold
+    if "Filling" in samples:
+        readings["70% of the server's 2,000 connections are in use"] = samples["Filling"]
+    if "ProcessorPercent" in samples:
+        # The server sustains 10% across its two processors.
+        readings["processor load averaged 70% of what the server can sustain for an hour"] = samples["ProcessorPercent"] >= 7
     new = []
     for condition, triggered in readings.items():
         if not triggered:
