@@ -444,7 +444,8 @@ internal sealed class Relay : Construct
         {
             Budget = new CfnBudget.BudgetDataProperty
             {
-                BudgetName = settings.RelayName,
+                // Changing subscribers replaces the budget, so its name must change with them.
+                BudgetName = settings.Staged("chord-relay-mail"),
                 BudgetType = "COST",
                 TimeUnit = "MONTHLY",
                 BudgetLimit = new CfnBudget.SpendProperty { Amount = settings.RelayBudget, Unit = "USD" },

@@ -466,6 +466,9 @@ internal static partial class Checks
                 $"the budget of ${amount} a month for {what} notifies at 80% spent and at all of it forecast");
         }
 
+        var relayBudgetName = Text(edge.Named("RelayBudget")["Properties"]!["Budget"]!["BudgetName"]);
+        Require(relayBudgetName == settings.Staged("chord-relay-mail") && relayBudgetName != settings.Staged("chord-relay"),
+            "the replacement relay budget has a different name from the deployed budget");
         Budget("RelayBudget", settings.RelayBudget.ToString(System.Globalization.CultureInfo.InvariantCulture),
             """{"Service":["AWS IoT"]}""", "RelayBudgetInput", "IoT");
         Budget("NotificationBudget", "50",
