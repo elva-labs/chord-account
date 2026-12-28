@@ -132,6 +132,15 @@ class Forward(unittest.TestCase):
         self.assertIn("still on IoT Core", sns.publish.call_args.kwargs["Subject"])
         model.assert_not_called()
 
+    def test_a_failover_mail_says_what_happened_and_what_to_do(self):
+        body = forward.render(self.record(dict(
+            move="iot", since="2026-01-01T10:00:00Z",
+            detail="moved to IoT Core (health timeout). IoT Core now charges per message.")))[1]
+        self.assertTrue(body.startswith(
+            "Moved to IoT Core (health timeout). IoT Core now charges per message.\nSince "), body)
+        self.assertIn("Chord keeps working", body)
+        self.assertIn("Nothing to do now.", body)
+
     def test_no_message_headers_or_links(self):
         text = "Watch\r\nBcc: other@invalid https://host.invalid www.example.invalid"
         for message in (text, dict(AlarmName=text, NewStateValue="ALARM", NewStateReason=text),

@@ -161,9 +161,10 @@ def wording(words, title, detail, action):
 def plain(value):
     # Break addresses, URL schemes, domain names, markup and header lines.
     text = "".join(c if c.isalnum() or c in " ,()_$%+'=-." else " " for c in str(value))
-    # Preserve decimal amounts, but never a host or an IPv4 literal.
-    text = re.sub(r"[\w.]+", lambda m: m[0] if re.fullmatch(r"[0-9]+\.[0-9]+", m[0])
-                  else m[0].replace(".", " "), text)
+    # Preserve decimal amounts and the end of a sentence, but never a host or
+    # an IPv4 literal.
+    text = re.sub(r"[\w.]+", lambda m: m[0] if re.fullmatch(r"[0-9]+\.[0-9]+\.?", m[0])
+                  else re.sub(r"\.(?=[\w.])", " ", m[0]), text)
     return " ".join(text.split())[:6000]
 
 
@@ -226,7 +227,9 @@ def render(record, describe=lambda *args: None):
                        advice.get(area, "Investigate the affected service."))
     if area == "Relay" and data.get("move") in ("iot", "own", "daily", "warning"):
         title, action = {
-            "iot": ("failed over to IoT Core", "Check the relay monitor in CloudWatch and restore service."),
+            "iot": ("failed over to IoT Core", "Chord keeps working through IoT Core. After an automatic move it returns to its own relay "
+                    "by itself once that has been healthy for 30 minutes, at most once a day, and a mail says so. "
+                    "Nothing to do now. If no such mail comes, check the relay monitor in CloudWatch."),
             "own": ("back on Chord", "No action needed."),
             "daily": ("still on IoT Core", "Check the relay switch and ongoing message charges."),
             "warning": ("warning", "Check the relay monitor in CloudWatch and Lightsail capacity."),
@@ -237,6 +240,7 @@ def render(record, describe=lambda *args: None):
         if data["move"] == "warning":
             warning = next((term for term in ALLOWED["warning"] if term in detail), "relay warning")
             words = describe(warning, "warning", since)
+        detail = detail[:1].upper() + detail[1:]
         return wording(words, f"Relay: {title}", f"{detail}\nSince {since}. See the relay monitor in CloudWatch.", action)
     if area.endswith("budget"):
         forecast = "forecast" in (str(record.get("Subject", "")) + raw).lower()
