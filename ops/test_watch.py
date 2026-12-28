@@ -295,7 +295,9 @@ class Production(unittest.TestCase):
     def test_writer_refuses_unsafe_manual_and_automatic_moves_even_with_forged_settings(self):
         for env in [dict(REQUIRE_TICKETS="false"), dict(MIN_VERSION="0.0.0"),
                     dict(MIN_VERSION="1.0.1"), dict(FIRST_TICKET_VERSION=""),
-                    dict(FIRST_TICKET_VERSION="disabled"), dict(STAGE="")]:
+                    dict(FIRST_TICKET_VERSION="disabled"), dict(STAGE=""),
+                    dict(MIN_VERSION="0.0.0", FIRST_TICKET_VERSION="0.0.0"),
+                    dict(MIN_VERSION="1.0.0-beta.42", FIRST_TICKET_VERSION="1.0.0-beta.42")]:
             with self.subTest(env=env), patch.dict(handlers.ENV, **env):
                 for automatic in (True, False):
                     self.assertFalse(self.write(automatic=automatic, REQUIRE_TICKETS="true", STAGE="dev"))

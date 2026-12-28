@@ -37,9 +37,13 @@ def restore(value):
 def permitted():
     if ENV.get("STAGE") == "dev":
         return True
-    first = ENV.get("FIRST_TICKET_VERSION")
-    return (ENV.get("STAGE") == "prod" and ENV.get("REQUIRE_TICKETS") == "true"
-            and bool(first) and first != "disabled" and first == ENV.get("MIN_VERSION"))
+    first = ENV.get("FIRST_TICKET_VERSION", "")
+    if (ENV.get("STAGE") != "prod" or ENV.get("REQUIRE_TICKETS") != "true"
+            or first != ENV.get("MIN_VERSION")):
+        return False
+    # Match the release forms accepted by synthesis. Beta 42 still sends access tokens.
+    release = re.fullmatch(r"[1-9][0-9]{0,8}\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})(?:-beta\.[1-9][0-9]{0,8})?", first)
+    return bool(release) and (not first.startswith("1.0.0-beta.") or int(first.rsplit(".", 1)[1]) > 42)
 
 
 def valid_list(value):
