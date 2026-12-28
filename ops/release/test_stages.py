@@ -127,6 +127,8 @@ class Stages(unittest.TestCase):
             for role in roles:
                 self.assertIn("secrets.AWS_ACCOUNT_ID", role)
                 self.assertIn("stage == 'dev' && '-dev' || ''", role)
+        switch_workflow = Path(".github/workflows/relay-switch.yml").read_text()
+        self.assertIn("group: relay-switch-${{ inputs.stage }}", switch_workflow)
         release = Path(".github/workflows/relay-release.yml").read_text()
         preparation, install = release.split("  install:\n")
         self.assertNotIn("concurrency:", preparation)
@@ -141,6 +143,10 @@ class Stages(unittest.TestCase):
             for name in ("release", "probe"):
                 self.assertIn(f"relay-{name}.yml\n    with:\n      stage: {stage}", text)
             self.assertIn("--require-approval never", text)
+            self.assertIn(f"group: relay-switch-{stage}", text)
+            deploy_step = text.split("- name: Deploy both stacks")[1].split("- name:")[0]
+            check = 'python3 ../build/relay_hold.py ' + stage + ' "${{ inputs.rebuild }}"'
+            self.assertLess(deploy_step.index(check), deploy_step.index("python3 ../build/cdk.py deploy"))
             if stage == "prod":
                 self.assertIn("if: needs.deploy.outputs.own == 'true'", text)
                 self.assertIn('ownRelay=$OWN_RELAY', text)

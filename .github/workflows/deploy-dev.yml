@@ -63,6 +63,10 @@ jobs:
   deploy:
     if: github.ref == 'refs/heads/main'
     name: Deploy
+    # Keep manual moves out of the interval between the hold check and the stack update.
+    concurrency:
+      group: relay-switch-dev
+      cancel-in-progress: false
     needs: [api, issuer]
     runs-on: ubuntu-26.04
     environment: dev
@@ -175,7 +179,10 @@ jobs:
             -c "apnsProductionSecretArn=$APNS_PRODUCTION_SECRET_ARN" -c "apnsProductionTopic=$APNS_PRODUCTION_TOPIC" \
             -c "ownRelay=${OWN_RELAY:-false}"
       - name: Deploy both stacks
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
         run: |
+          python3 ../build/relay_hold.py dev "${{ inputs.rebuild }}"
           parameters=()
           if [[ "${{ inputs.rebuild }}" == true ]]; then
             parameters+=(--parameters "ChordAccount-dev:RelayGeneration=$GITHUB_RUN_ID")
