@@ -39,18 +39,48 @@ class Deployment(unittest.TestCase):
         self.assertFalse(any(p["ipv6Cidrs"] for p in opened))
 
     @patch("deploy.subprocess.run")
-    def test_ssh_pins_only_the_control_plane_keys(self, run):
+    def test_the_server_proves_itself_before_anything_is_sent(self, run):
         api = Mock()
+        own = "i-" + "0a" * 8 + "0"
+        api.get_instance.return_value = {"instance": {"supportCode": "000000000000/" + own}}
         details = dict(privateKey="hidden", certKey="temporary", username="ubuntu",
                        ipAddress="192.0.2.7", hostKeys=[])
         api.get_instance_access_details.return_value = {"accessDetails": details}
         with tempfile.TemporaryDirectory() as directory:
+            def connect():
+                run.reset_mock()
+                return deploy.ssh(api, "dev", Path(directory))
+
+            def checks():
+                return [option for call in run.call_args_list for option in call.args[0]
+                        if "StrictHostKeyChecking" in option]
+
+            for impostor in (b"", b"i-" + b"0b" * 8 + b"0", own.encode() + b"0"):
+                run.return_value.stdout = impostor
+                with self.assertRaises(RuntimeError):
+                    connect()
+                run.assert_called_once()
+                self.assertEqual(run.call_args.kwargs["input"], b"")
+
+            run.return_value.stdout = own.encode() + b"\n"
+            remote = connect()
+            remote("install", b"payload")
+            self.assertEqual(checks(), ["-oStrictHostKeyChecking=accept-new"]
+                             + ["-oStrictHostKeyChecking=yes"] * 2)
+
+            api.get_instance.return_value["instance"]["supportCode"] = "000000000000/"
             with self.assertRaises(RuntimeError):
-                deploy.ssh(api, "dev", Path(directory))
+                connect()
+            run.assert_not_called()
+            api.get_instance.return_value["instance"]["supportCode"] = "000000000000/" + own
+
+            details["hostKeys"].append(dict(algorithm="unknown", publicKey="pin"))
+            with self.assertRaises(RuntimeError):
+                connect()
             run.assert_not_called()
             details["hostKeys"].append(dict(algorithm="ssh-ed25519", publicKey="pin"))
-            deploy.ssh(api, "dev", Path(directory))
-            self.assertIn("-oStrictHostKeyChecking=yes", run.call_args.args[0])
+            connect()
+            self.assertEqual(set(checks()), {"-oStrictHostKeyChecking=yes"})
             self.assertNotIn("hidden", str(run.call_args.args))
             self.assertEqual((Path(directory) / "hosts").read_text(), "192.0.2.7 ssh-ed25519 pin\n")
 

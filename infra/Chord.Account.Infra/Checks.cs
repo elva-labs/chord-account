@@ -1224,7 +1224,7 @@ internal static partial class Checks
             GitHubRole("OwnRelease", settings.Staged("chord-account-relay-release"), new[]
             {
                 "acm:ExportCertificate OwnCertificate", "lambda:GetFunctionUrlConfig RelayCheckFunction",
-                "lightsail:GetInstanceAccessDetails OwnServer", "lightsail:PutInstancePublicPorts OwnServer",
+                "lightsail:GetInstance OwnServer", "lightsail:GetInstanceAccessDetails OwnServer", "lightsail:PutInstancePublicPorts OwnServer",
                 "lightsail:GetInstancePortStates *",
                 $"cloudformation:DescribeStacks arn:AWS::Partition:cloudformation:AWS::Region:AWS::AccountId:stack/{settings.MainStackName}/*",
                 $"ssm:GetParameter {parameter}/check", $"ssm:GetParameter {parameter}/command",

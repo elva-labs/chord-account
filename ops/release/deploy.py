@@ -1,10 +1,12 @@
 """Run only on the ephemeral dev runner. Never print provider or SSH diagnostics."""
+import hmac
 import http.client
 import io
 import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import ssl
@@ -52,6 +54,16 @@ def firewall(api, name, runner=None):
 
 
 def ssh(api, name, directory):
+    """Connect to the server and make it prove which server it is.
+
+    Lightsail records host keys only from its own client, which the closed port 22 keeps out.
+    So a server without recorded keys is asked for its instance id before anything else is sent.
+    An impostor does not know the id, and cannot pass the question on: the runner's SSH signature
+    is bound to the impostor's own connection. The host key seen then holds for the whole release.
+    """
+    expected = api.get_instance(instanceName=name)["instance"]["supportCode"].rpartition("/")[2]
+    if not re.fullmatch(r"i-[0-9a-f]{17}", expected):
+        raise RuntimeError()
     access = api.get_instance_access_details(instanceName=name, protocol="ssh")["accessDetails"]
     address = str(ipaddress.IPv4Address(access["ipAddress"]))
     pins = []
@@ -59,20 +71,25 @@ def ssh(api, name, directory):
         algorithm = key["algorithm"]
         if algorithm in ("ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa"):
             pins.append(f"{address} {algorithm} {key['publicKey']}")
-    if not pins or access["username"] != "ubuntu":
+    if access["username"] != "ubuntu" or (access["hostKeys"] and not pins):
         raise RuntimeError()
     key = directory / "key"
     known = directory / "hosts"
     key.write_text(access["privateKey"].strip() + "\n")
     key.chmod(0o600)
     (directory / "key-cert.pub").write_text(access["certKey"].strip() + "\n")
-    known.write_text("\n".join(pins) + "\n")
+    known.write_text("".join(pin + "\n" for pin in pins))
+    checking = "yes" if pins else "accept-new"
 
     def remote(command, data=b"", timeout=45):
         return subprocess.run(["ssh", "-F", "/dev/null", "-oBatchMode=yes", "-oIdentitiesOnly=yes",
-            "-oConnectTimeout=6", "-oStrictHostKeyChecking=yes", "-oGlobalKnownHostsFile=/dev/null",
+            "-oConnectTimeout=6", f"-oStrictHostKeyChecking={checking}", "-oGlobalKnownHostsFile=/dev/null",
             f"-oUserKnownHostsFile={known}", "-i", str(key), f"ubuntu@{address}", "sudo -n " + command],
             input=data, capture_output=True, timeout=timeout, check=True).stdout.strip()
+    answer = remote("cat /var/lib/cloud/data/instance-id")
+    if not hmac.compare_digest(answer, expected.encode()):
+        raise RuntimeError()
+    checking = "yes"
     remote("test -f /etc/chord/ready")
     return remote
 
@@ -272,5 +289,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
         main(sys.argv[1])
-    except Exception:
+    except Exception as error:
+        # The kind of error and an exit status say where to look and carry nothing private.
+        print(f"Kind: {type(error).__name__} {getattr(error, 'returncode', '')}".rstrip(), flush=True)
         sys.exit("Relay operation failed at the last named step.")
