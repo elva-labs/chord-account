@@ -43,7 +43,8 @@ class RelayHold(unittest.TestCase):
             self.assertEqual(json.loads(command[command.index("--key") + 1]),
                              {"pk": {"S": "RELAY"}, "sk": {"S": "SWITCH"}})
             result = self.switch
-        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(result).encode())
+        # The CLI prints nothing for a reply without fields.
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(result).encode() if result else b"")
 
     def check(self, stage, enabled, rebuild=False):
         self.stack = "ChordAccount-dev" if stage == "dev" else "ChordAccount"

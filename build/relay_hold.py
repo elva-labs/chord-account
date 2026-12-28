@@ -8,7 +8,8 @@ import sys
 def aws(*args, env=None):
     reply = subprocess.run(["aws", *args, "--output", "json"], env=env,
                            capture_output=True, check=True, timeout=60)
-    return json.loads(reply.stdout)
+    # The CLI prints nothing for a reply without fields, such as a missing item.
+    return json.loads(reply.stdout or "{}")
 
 
 def held(stage, enabled, rebuild):
