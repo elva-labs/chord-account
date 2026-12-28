@@ -258,6 +258,9 @@ def check_url(api, name):
     host = urlsplit(url).hostname
     if not host or not host.endswith(".lambda-url.eu-north-1.on.aws") or url != f"https://{host}/":
         raise ValueError()
+    # GitHub consumes these workflow commands before it logs any later output.
+    print(f"::add-mask::{url}", flush=True)
+    print(f"::add-mask::{host}", flush=True)
     return url
 
 

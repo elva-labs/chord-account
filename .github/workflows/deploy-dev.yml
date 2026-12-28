@@ -248,6 +248,8 @@ jobs:
     uses: ./.github/workflows/relay-release.yml
     with:
       stage: dev
+    secrets:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
 
   relay:
     name: Probe the relay
@@ -258,6 +260,9 @@ jobs:
     uses: ./.github/workflows/relay-probe.yml
     with:
       stage: dev
+    secrets:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      RELAY_ACCOUNTS: ${{ secrets.RELAY_ACCOUNTS }}
 
   confirmation:
     needs: release-relay

@@ -2,6 +2,11 @@ name: Relay probe
 
 on:
   workflow_call:
+    secrets:
+      AWS_ACCOUNT_ID:
+        required: true
+      RELAY_ACCOUNTS:
+        required: false
     inputs:
       stage:
         required: true

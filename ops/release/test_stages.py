@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import unittest
@@ -84,6 +85,33 @@ class Stages(unittest.TestCase):
             with patch.object(switch, "invoke", side_effect=states), self.assertRaises(RuntimeError):
                 switch.main("observe")
 
+    def test_every_local_workflow_call_passes_its_declared_secrets(self):
+        def block(text, heading):
+            indent = len(heading) - len(heading.lstrip()) + 1
+            match = re.search(r"^" + heading + r":\n((?: {%d}.*\n|\n)*)" % indent, text, re.M)
+            self.assertIsNotNone(match, heading)
+            return match[1]
+
+        for caller in Path(".github/workflows").glob("*.yml"):
+            jobs = re.split(r"^  [\w-]+:\s*$", block(caller.read_text(), "jobs"), flags=re.M)
+            for job in jobs:
+                call = re.search(r"^    uses: \./(\.github/workflows/\S+)", job, re.M)
+                if not call:
+                    continue
+                with self.subTest(caller=caller.name, called=call[1]):
+                    called = Path(call[1]).read_text()
+                    used = set(re.findall(r"\bsecrets\.(\w+)", called))
+                    declarations = block(block(called, "  workflow_call"), "    secrets")
+                    declared = set(re.findall(r"^      (\w+):", declarations, re.M))
+                    self.assertEqual(declared, used)
+                    passed = block(job, "    secrets")
+                    for name in declared:
+                        self.assertIn(f"      {name}: ${{{{ secrets.{name} }}}}", passed.splitlines())
+                    if "AWS_ACCOUNT_ID" in declared:
+                        self.assertIn("AWS_ACCOUNT_ID:\n        required: true", declarations)
+                    if "RELAY_ACCOUNTS" in declared:
+                        self.assertIn("RELAY_ACCOUNTS:\n        required: false", declarations)
+
     def test_stage_workflow_boundaries(self):
         for name in ("probe", "release", "drill", "switch"):
             text = Path(f".github/workflows/relay-{name}.yml").read_text()
@@ -100,6 +128,11 @@ class Stages(unittest.TestCase):
                 self.assertIn("secrets.AWS_ACCOUNT_ID", role)
                 self.assertIn("stage == 'dev' && '-dev' || ''", role)
         release = Path(".github/workflows/relay-release.yml").read_text()
+        preparation, install = release.split("  install:\n")
+        self.assertNotIn("concurrency:", preparation)
+        self.assertIn("concurrency:", install)
+        self.assertIn("needs.settings.outputs.enabled == 'true'", install)
+        self.assertIn("needs.settings.outputs.stage == 'prod' && 'deploy' || 'deploy-dev'", install)
         self.assertIn("cron: '17 4 * * 2'", release)
         self.assertIn("cron: '17 4 * * 4'", release)
         self.assertIn("github.event.schedule == '17 4 * * 4' && 'prod' || 'dev'", release)

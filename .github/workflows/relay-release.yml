@@ -2,6 +2,9 @@ name: Release relay
 
 on:
   workflow_call:
+    secrets:
+      AWS_ACCOUNT_ID:
+        required: true
     outputs:
       unconfirmed:
         value: ${{ jobs.install.outputs.unconfirmed }}
@@ -34,11 +37,6 @@ on:
 
 permissions:
   contents: read
-
-# Called releases run under the caller's deployment lock.
-concurrency:
-  group: ${{ (github.workflow == 'Deploy dev' || github.workflow == 'Deploy') && format('package-{0}', inputs.stage) || (inputs.stage == 'prod' || github.event.schedule == '17 4 * * 4') && 'deploy' || 'deploy-dev' }}
-  cancel-in-progress: false
 
 jobs:
   settings:
@@ -103,11 +101,15 @@ jobs:
           retention-days: 1
 
   install:
+    # Called releases already hold the caller's deployment lock.
+    concurrency:
+      group: ${{ (github.workflow == 'Deploy dev' || github.workflow == 'Deploy') && format('package-{0}', inputs.stage) || needs.settings.outputs.stage == 'prod' && 'deploy' || 'deploy-dev' }}
+      cancel-in-progress: false
     outputs:
       unconfirmed: ${{ steps.subscription.outputs.unconfirmed }}
     needs: [settings, package, dependencies]
     if: >-
-      !cancelled() && needs.dependencies.result == 'success' &&
+      !cancelled() && needs.settings.outputs.enabled == 'true' && needs.dependencies.result == 'success' &&
       (inputs.replace_ticket || needs.package.result == 'success')
     runs-on: ubuntu-26.04
     environment: ${{ needs.settings.outputs.stage }}

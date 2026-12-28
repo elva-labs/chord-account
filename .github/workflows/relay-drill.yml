@@ -85,3 +85,6 @@ jobs:
     uses: ./.github/workflows/relay-probe.yml
     with:
       stage: ${{ inputs.stage }}
+    secrets:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      RELAY_ACCOUNTS: ${{ secrets.RELAY_ACCOUNTS }}
