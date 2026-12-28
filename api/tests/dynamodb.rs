@@ -2318,7 +2318,7 @@ impl Intercept for RelayReads {
             "DEVICE" => assert_eq!(attributes, ["pk"]),
             "SWITCH" => {
                 assert_eq!(input.key().unwrap()["pk"].as_s().unwrap(), "RELAY");
-                assert_eq!(attributes, ["destination", "pk", "revision"]);
+                assert_eq!(attributes, ["destination", "enrolment", "pk", "revision"]);
             }
             _ => panic!("unexpected relay read"),
         }

@@ -676,12 +676,24 @@ internal static partial class Checks
             if (settings.OwnRelay && name is "Api" or "RelayAuthorizer" or "RelayCheck")
             {
                 var condition = Quoted("{'ForAllValues:StringLike':{'dynamodb:LeadingKeys':['RELAY']},"
-                    + "'ForAllValues:StringEquals':{'dynamodb:Attributes':['pk','sk','destination','revision']},"
+                    + "'ForAllValues:StringEquals':{'dynamodb:Attributes':['pk','sk','destination','revision','enrolment']},"
                     + "'Null':{'dynamodb:LeadingKeys':'false','dynamodb:Attributes':'false'}}");
                 var read = statements.Single(statement => statement["Condition"]?.ToJsonString() == condition);
                 Require(Text(read["Action"]) == "dynamodb:GetItem" && Render(read["Resource"]) == "StorageAccountTableV2",
                     $"{name} can only get the relay switch");
                 statements.Remove(read);
+                Require(Variables(name)["CHORD_RELAY_FIRST_TICKET_VERSION"]?.ToString()
+                        == (settings.IsProduction ? settings.FirstTicketVersion : null),
+                    "production readers enforce the first ticket release");
+                if (name == "RelayAuthorizer")
+                {
+                    var grantsOnly = AccountAttributes("'pk','sk','ownerHash','ttl'")
+                        .Replace("ACCOUNT#*", "IOT#*", StringComparison.Ordinal);
+                    var write = statements.Single(statement => statement["Condition"]?.ToJsonString() == grantsOnly);
+                    Require(Text(write["Action"]) == "dynamodb:PutItem" && Render(write["Resource"]) == "StorageAccountTableV2",
+                        "the IoT authorizer writes only temporary grants");
+                    statements.Remove(write);
+                }
             }
             if (name is "Api" or "Sweeper")
             {
@@ -818,6 +830,7 @@ internal static partial class Checks
             "only stages with their own relay send commands");
         var shared = api.DeepClone().AsObject();
         shared.Remove("CHORD_RELAY_OWN_HOST");
+        shared.Remove("CHORD_RELAY_FIRST_TICKET_VERSION");
         shared.Remove("CHORD_RELAY_TICKET_PARAMETER");
         shared.Remove("CHORD_RELAY_REQUIRE_TICKETS");
         shared.Remove("CHORD_RELAY_COMMAND_HOST");
@@ -865,6 +878,7 @@ internal static partial class Checks
                 "CHORD_ACCOUNT_TABLE", "CHORD_ISSUER", "CHORD_RELAY_HOST", "CHORD_RELAY_IOT_ARN",
                 "CHORD_RELAY_MIN_VERSION", "RUST_LOG",
             }.Concat(settings.OwnRelay ? new[] { "CHORD_RELAY_OWN_HOST" } : Array.Empty<string>())
+                .Concat(settings.OwnRelay && settings.IsProduction ? new[] { "CHORD_RELAY_FIRST_TICKET_VERSION" } : Array.Empty<string>())
                 .Concat(settings.RelayTickets ? new[] { "CHORD_RELAY_TICKET_PARAMETER", "CHORD_RELAY_REQUIRE_TICKETS" } : Array.Empty<string>())
                 .Concat(relayAccounts is null ? Array.Empty<string>() : new[] { "CHORD_RELAY_ACCOUNTS" }).Order())
                 && Text(authorizer["CHORD_ISSUER"]) == $"https://{settings.Domain}/",
@@ -1235,10 +1249,24 @@ internal static partial class Checks
             GitHubRole("WatchOperator", settings.Staged("chord-account-relay-switch"),
                 new[] { "lambda:InvokeFunction WatchProbe" });
             var writes = RoleGrants("WatchWriterRole").Where(g => !g.StartsWith("logs:", StringComparison.Ordinal));
-            var attributes = AccountAttributes("'pk','sk','destination','revision','monitor','serialNo'")
+            var attributes = AccountAttributes("'pk','sk','destination','revision','monitor','serialNo','enrolment'")
                 .Replace("ACCOUNT#*", "RELAY", StringComparison.Ordinal);
             Require(writes.SequenceEqual(new[] { $"dynamodb:UpdateItem StorageAccountTableV2 {attributes}", $"ssm:PutParameter {parameter}/served" }),
                 "the writer updates only the switch partition and its attributes");
+            var grantsOnly = AccountAttributes("'pk','sk','ownerHash','ttl'")
+                .Replace("ACCOUNT#*", "IOT#*", StringComparison.Ordinal);
+            Require(RoleGrants("WatchDrainRole").Where(g => g.StartsWith("dynamodb:", StringComparison.Ordinal))
+                .SequenceEqual(new[] { $"dynamodb:GetItem StorageAccountTableV2 {attributes}",
+                    $"dynamodb:Query StorageAccountTableV2 {grantsOnly}" }),
+                "the drain reads only the switch and recent IoT grants");
+            foreach (var gate in new[] { "WatchWriter", "WatchProbe" })
+            {
+                var env = main.Named(gate)["Properties"]!["Environment"]!["Variables"]!;
+                Require(Text(env["STAGE"]) == settings.Stage && Text(env["MIN_VERSION"]) == settings.MinRelayChordVersion
+                        && Text(env["FIRST_TICKET_VERSION"]) == settings.FirstTicketVersion
+                        && Text(env["REQUIRE_TICKETS"]) == (settings.RequireRelayTickets ? "true" : "false"),
+                    "the writer and monitor enforce the stage ticket settings");
+            }
             var probeGrants = RoleGrants("WatchProbeRole");
             Require(probeGrants.Contains("sns:GetTopicAttributes RelayAlarms")
                 && !probeGrants.Any(g => g.StartsWith("cloudwatch:PutMetricData", StringComparison.Ordinal)),
@@ -1281,7 +1309,7 @@ internal static partial class Checks
                 $"dynamodb:UpdateItem StorageAccountTableV2 {probeKeys}",
             }.Concat(settings.OwnRelay ? new[]
             {
-                "dynamodb:GetItem StorageAccountTableV2 " + AccountAttributes("'pk','sk','destination'")
+                "dynamodb:GetItem StorageAccountTableV2 " + AccountAttributes("'pk','sk','destination','enrolment'")
                     .Replace("ACCOUNT#*", "RELAY", StringComparison.Ordinal),
             } : Array.Empty<string>()).ToArray());
         }

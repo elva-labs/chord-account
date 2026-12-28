@@ -52,21 +52,23 @@ internal sealed class RelayMonitor : Construct
             }));
         }
         // IAM can constrain the partition only. The writer fixes the sort key and the update expression.
-        var keys = new[] { "pk", "sk", "destination", "revision", "monitor", "serialNo" };
+        var keys = new[] { "pk", "sk", "destination", "revision", "monitor", "serialNo", "enrolment" };
         Allow(writer, "dynamodb:UpdateItem", table.TableArn, Relay.Attributes("RELAY", keys));
         foreach (var reader in new[] { drain, probe })
         {
             Allow(reader, "dynamodb:GetItem", table.TableArn, Relay.Attributes("RELAY", keys));
         }
-        Allow(drain, "dynamodb:Scan", table.TableArn, new()
+        Allow(drain, "dynamodb:Query", table.TableArn, Relay.Attributes("IOT#*", new[] { "pk", "sk", "ownerHash", "ttl" }));
+        drain.AddEnvironment("STAGE", settings.Stage);
+        foreach (var gate in new[] { writer, probe })
         {
-            ["ForAllValues:StringEquals"] = new Dictionary<string, object> { ["dynamodb:Attributes"] = new[] { "pk", "sk" } },
-            ["StringEquals"] = new Dictionary<string, object> { ["dynamodb:Select"] = "SPECIFIC_ATTRIBUTES" },
-            ["Null"] = new Dictionary<string, object> { ["dynamodb:Attributes"] = "false" },
-        });
+            gate.AddEnvironment("STAGE", settings.Stage);
+            gate.AddEnvironment("REQUIRE_TICKETS", settings.RequireRelayTickets ? "true" : "false");
+            gate.AddEnvironment("FIRST_TICKET_VERSION", settings.FirstTicketVersion);
+            gate.AddEnvironment("MIN_VERSION", settings.MinRelayChordVersion);
+        }
         Allow(drain, "iot:DeleteConnection", $"arn:{Aws.PARTITION}:iot:{Aws.REGION}:{Aws.ACCOUNT_ID}:client/*");
         drain.AddEnvironment("ENDPOINT", endpoint);
-        probe.AddEnvironment("STAGE", settings.Stage);
         probe.AddEnvironment("HOST", $"link-1.{settings.Domain}");
         probe.AddEnvironment("INSTANCE", server.Instance);
         probe.AddEnvironment("TOPIC", topic.TopicArn);

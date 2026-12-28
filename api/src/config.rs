@@ -136,6 +136,8 @@ pub struct RelaySettings {
     pub host: String,
     /// Set only on stages that enable the relay switch.
     pub own_host: Option<String>,
+    /// Production supplies "disabled" until the first ticket release is known.
+    pub first_ticket_version: Option<String>,
     /// The authorizer a device names when it connects, when the host has
     /// no default one.
     pub authorizer: Option<String>,
@@ -405,6 +407,7 @@ fn relay_settings(lookup: &impl Fn(&str) -> Option<String>) -> Result<RelaySetti
     Ok(RelaySettings {
         host: set("CHORD_RELAY_HOST").unwrap_or_default(),
         own_host: set("CHORD_RELAY_OWN_HOST"),
+        first_ticket_version: set("CHORD_RELAY_FIRST_TICKET_VERSION"),
         authorizer: set("CHORD_RELAY_AUTHORIZER"),
         min_version,
         accounts: accounts(lookup, "CHORD_RELAY_ACCOUNTS"),

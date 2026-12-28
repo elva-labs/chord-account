@@ -90,6 +90,8 @@ internal sealed class Relay : Construct
         Function? checkFunction = null;
         if (settings.OwnRelay)
         {
+            Authorizer.Allow(new[] { "dynamodb:PutItem" }, new[] { storage.AccountTable.TableArn },
+                Attributes("IOT#*", new[] { "pk", "sk", "ownerHash", "ttl" }));
             var parameter = $"/chord-account/{settings.Stage}/relay/check";
             var environment = new Dictionary<string, string>(Environment)
             {
@@ -244,7 +246,7 @@ internal sealed class Relay : Construct
             if (settings.OwnRelay)
             {
                 Allow(ProbeRole, new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
-                    Attributes("RELAY", new[] { "pk", "sk", "destination" }));
+                    Attributes("RELAY", new[] { "pk", "sk", "destination", "enrolment" }));
             }
             Allow(ProbeRole, new[] { "kms:Sign" }, new[] { storage.SigningKey.KeyArn },
                 new Dictionary<string, object>
@@ -344,8 +346,12 @@ internal sealed class Relay : Construct
     private static void AllowSwitchRead(ServiceFunction reader, Storage storage, Settings settings)
     {
         reader.Function.AddEnvironment("CHORD_RELAY_OWN_HOST", $"link-1.{settings.Domain}");
+        if (settings.IsProduction)
+        {
+            reader.Function.AddEnvironment("CHORD_RELAY_FIRST_TICKET_VERSION", settings.FirstTicketVersion);
+        }
         reader.Allow(new[] { "dynamodb:GetItem" }, new[] { storage.AccountTable.TableArn },
-            Attributes("RELAY", new[] { "pk", "sk", "destination", "revision" }));
+            Attributes("RELAY", new[] { "pk", "sk", "destination", "revision", "enrolment" }));
     }
 
     internal static Dictionary<string, object> Attributes(string leadingKeys, string[] attributes) => new()
