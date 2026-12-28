@@ -1,0 +1,87 @@
+name: Relay drill
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Stage (prod is production)
+        required: true
+        type: choice
+        options: [dev, prod]
+      fault:
+        description: Interrupt the running relay or isolate its check calls
+        type: choice
+        required: true
+        options: [server, check]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ inputs.stage == 'prod' && 'deploy' || 'deploy-dev' }}
+  cancel-in-progress: false
+
+jobs:
+  drill:
+    if: github.ref == 'refs/heads/main' && (inputs.stage == 'prod' || inputs.stage == 'dev')
+    environment: ${{ inputs.stage }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      STAGE: ${{ inputs.stage }}
+    steps:
+      - run: test "$ENABLED" = true
+        env:
+          ENABLED: ${{ vars.OWN_RELAY }}
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - run: pip install --only-binary=":all:" --require-hashes -r ops/release/requirements.txt
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-switch${{ inputs.stage == 'dev' && '-dev' || '' }}
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+      - name: Require own and an unused automatic return
+        run: python3 ops/switch.py ready
+      - uses: aws-actions/configure-aws-credentials@v6
+        id: release
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-release${{ inputs.stage == 'dev' && '-dev' || '' }}
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+      - name: Interrupt the relay with automatic recovery
+        env:
+          FAULT: ${{ inputs.fault }}
+        run: |
+          [[ "$FAULT" == server || "$FAULT" == check ]]
+          python3 ops/release/deploy.py "drill-$FAULT"
+      - name: Restore and verify public ports
+        if: always() && steps.release.outcome == 'success'
+        run: python3 ops/release/deploy.py close
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-switch${{ inputs.stage == 'dev' && '-dev' || '' }}
+          aws-region: eu-north-1
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+      - name: Observe failover and automatic return
+        run: python3 ops/switch.py observe
+
+  verify:
+    needs: drill
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/relay-probe.yml
+    with:
+      stage: ${{ inputs.stage }}

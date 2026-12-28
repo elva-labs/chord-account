@@ -241,7 +241,7 @@ class Monitor(unittest.TestCase):
         self.assertEqual(samples["MailPending"], 1)
         sns.publish.assert_not_called()
         handlers.health.return_value = ""
-        self.assertFalse(handlers.run(dict(destination="own", revision=3), {}))
+        self.assertFalse(handlers.run(dict(destination="own", revision=3, enrolment="*"), {}))
 
     def test_manual_iot_succeeds_while_subscription_is_pending(self):
         sns = self.api["sns"]
@@ -305,6 +305,21 @@ class Production(unittest.TestCase):
         self.api.put_parameter.assert_not_called()
         with patch.dict(handlers.ENV, REQUIRE_TICKETS="false"):
             self.assertTrue(self.write(destination="iot"))
+
+    def test_manual_and_automatic_move_keep_the_same_selection(self):
+        for manual in (True, False):
+            state = dict(destination="iot", revision=7, sequence=2, automatic=True,
+                         start=1, minute=31, enrolment="b"*64)
+            self.api.invoke.side_effect = lambda **kw: {"Payload": io.BytesIO(b"true")}
+            with patch.dict(handlers.ENV, WRITER="write", DRAIN="drain", HOST="example.invalid", TOPIC="alarms"), \
+                 patch.object(handlers, "read", return_value=state), patch.object(handlers.time, "time", return_value=1920), \
+                 patch.object(handlers, "health",return_value=""), patch.object(handlers, "telemetry"), \
+                 patch.object(handlers, "confirmed",return_value=True):
+                event = dict(destination="own", revision=7, enrolment="a"*64) if manual else {}
+                self.assertTrue(handlers.run(event, {}))
+                saved = json.loads(self.api.invoke.call_args.kwargs["Payload"])["state"]
+                self.assertEqual(saved["destination"], "own")
+                self.assertEqual(saved["enrolment"], ("a" if manual else "b")*64)
 
     def test_wide_selection_requires_a_previous_selection_and_is_atomic(self):
         for value in ("a"*64, "a"*64 + "," + "b"*64, "*"):

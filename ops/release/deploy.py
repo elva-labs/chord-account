@@ -1,4 +1,4 @@
-"""Run only on the ephemeral dev runner. Never print provider or SSH diagnostics."""
+"""Run only on the ephemeral release runner. Never print provider or SSH diagnostics."""
 import base64
 import hmac
 import http.client
@@ -258,9 +258,6 @@ def check_url(api, name):
     host = urlsplit(url).hostname
     if not host or not host.endswith(".lambda-url.eu-north-1.on.aws") or url != f"https://{host}/":
         raise ValueError()
-    # GitHub consumes these workflow commands before it logs any later output.
-    print(f"::add-mask::{url}", flush=True)
-    print(f"::add-mask::{host}", flush=True)
     return url
 
 
@@ -274,7 +271,7 @@ def main(action):
         step("replace compromised ticket key without overlap")
         return material.replace_ticket(boto3.client("ssm"))
     step("read stack outputs")
-    stack = boto3.client("cloudformation").describe_stacks(StackName="ChordAccount-dev")["Stacks"][0]
+    stack = boto3.client("cloudformation").describe_stacks(StackName="ChordAccount" if material.stage() == "prod" else "ChordAccount-dev")["Stacks"][0]
     outputs = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
     name = outputs["RelayInstance"]
     api = boto3.client("lightsail")
@@ -291,15 +288,41 @@ def main(action):
     if action == "rotate-ticket":
         step("rotate ticket key or clear interrupted overlap")
         return material.ticket(ssm, True)
+    if action.startswith("drill-"):
+        return with_host(api, name, ssm, lambda remote, _: drill(remote, action))
     step("provision ticket key")
     material.ticket(ssm)
     step("read check endpoint and export certificate")
     outputs["RelayCheckUrl"] = check_url(boto3.client("lambda"), outputs["RelayCheckName"])
     tls = material.certificate(boto3.client("acm"), outputs["RelayCertificateArn"])
+    def install(remote, connect):
+        remote = maintenance(remote, connect)
+        release(remote, outputs, tls, ssm, action == "rotate")
+    with_host(api, name, ssm, install)
+
+
+def drill(remote, action):
+    # Arm recovery on the host first. It survives the loss of SSH or the workflow.
+    remote("systemctl is-active --quiet relay")
+    if action == "drill-server":
+        remote("systemd-run --on-active=150s --timer-property=AccuracySec=1s systemctl start relay")
+        remote("systemctl stop relay")
+    elif action == "drill-check":
+        # Only outbound HTTPS from the service user. The client and SSH listeners stay up.
+        remote("""bash -eu -c '
+          rule=(OUTPUT -p tcp --dport 443 -m owner --uid-owner "$(id -u relay)" -j REJECT)
+          systemd-run --on-active=240s --timer-property=AccuracySec=1s /usr/sbin/iptables -D "${rule[@]}"
+          /usr/sbin/iptables -I "${rule[@]}"
+        '""")
+    else:
+        raise ValueError()
+
+
+def with_host(api, name, ssm, action):
     ip = subprocess.run(["curl", "-q", "-4fsS", "--max-time", "10", "https://checkip.amazonaws.com"],
                         check=True, capture_output=True).stdout.decode().strip()
     step("lease SSH to runner")
-    ssm.put_parameter(Name=material.PREFIX + "ssh-until", Type="String",
+    ssm.put_parameter(Name=material.parameter("ssh-until"), Type="String",
                       Value=str(int(time.time()) + 600), Overwrite=True)
     try:
         firewall(api, name, ip)
@@ -307,8 +330,7 @@ def main(action):
             step("verify SSH and instance readiness")
             def connect():
                 return ssh(api, name, Path(directory))
-            remote = maintenance(retry(connect, 60, 5), connect)
-            release(remote, outputs, tls, ssm, action == "rotate")
+            action(retry(connect, 60, 5), connect)
     finally:
         firewall(api, name)
 

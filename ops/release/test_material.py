@@ -21,6 +21,7 @@ class Store:
         self.items[Name] = {"Value": Value, "Type": Type}
 
 
+@patch.dict("os.environ", STAGE="dev")
 class TestMaterial(unittest.TestCase):
     @patch("material.time.sleep")
     def test_overlap(self, sleep):

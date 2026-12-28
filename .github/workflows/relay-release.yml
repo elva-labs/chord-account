@@ -1,15 +1,21 @@
-name: Release dev relay
+name: Release relay
 
 on:
   workflow_call:
     outputs:
       unconfirmed:
         value: ${{ jobs.install.outputs.unconfirmed }}
-    secrets:
-      AWS_ACCOUNT_ID:
+    inputs:
+      stage:
         required: true
+        type: string
   workflow_dispatch:
     inputs:
+      stage:
+        description: Stage (prod is production)
+        required: true
+        type: choice
+        options: [dev, prod]
       rotate:
         description: Rotate check and command secrets
         type: boolean
@@ -24,25 +30,29 @@ on:
         default: false
   schedule:
     - cron: '17 4 * * 2'
+    - cron: '17 4 * * 4'
 
 permissions:
   contents: read
 
-# Deploy dev already holds the stage lock when calling this workflow.
+# Called releases run under the caller's deployment lock.
 concurrency:
-  group: ${{ github.workflow == 'Deploy dev' && 'package-dev' || 'deploy-dev' }}
+  group: ${{ (github.workflow == 'Deploy dev' || github.workflow == 'Deploy') && format('package-{0}', inputs.stage) || (inputs.stage == 'prod' || github.event.schedule == '17 4 * * 4') && 'deploy' || 'deploy-dev' }}
   cancel-in-progress: false
 
 jobs:
   settings:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.stage == 'prod' || inputs.stage == 'dev')
     runs-on: ubuntu-26.04
-    environment: dev
+    environment: ${{ inputs.stage || (github.event.schedule == '17 4 * * 4' && 'prod' || 'dev') }}
     outputs:
       enabled: ${{ steps.flag.outputs.enabled }}
+      stage: ${{ steps.flag.outputs.stage }}
     steps:
       - id: flag
-        run: echo "enabled=${{ vars.OWN_RELAY == 'true' }}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "enabled=${{ vars.OWN_RELAY == 'true' }}" >> "$GITHUB_OUTPUT"
+          echo "stage=${{ inputs.stage || (github.event.schedule == '17 4 * * 4' && 'prod' || 'dev') }}" >> "$GITHUB_OUTPUT"
 
   package:
     needs: settings
@@ -52,6 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@v1
         with:
@@ -81,6 +92,7 @@ jobs:
           python-version: "3.15"
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
       - run: pip install --only-binary=":all:" --require-hashes --target vendor -r ops/release/requirements.txt
       - uses: actions/upload-artifact@v7
@@ -93,12 +105,14 @@ jobs:
   install:
     outputs:
       unconfirmed: ${{ steps.subscription.outputs.unconfirmed }}
-    needs: [package, dependencies]
+    needs: [settings, package, dependencies]
     if: >-
       !cancelled() && needs.dependencies.result == 'success' &&
       (inputs.replace_ticket || needs.package.result == 'success')
     runs-on: ubuntu-26.04
-    environment: dev
+    environment: ${{ needs.settings.outputs.stage }}
+    env:
+      STAGE: ${{ needs.settings.outputs.stage }}
     timeout-minutes: 65
     permissions:
       contents: read
@@ -106,6 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v7
         with:
@@ -122,7 +137,7 @@ jobs:
       - uses: aws-actions/configure-aws-credentials@v6
         id: auth
         with:
-          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-release-dev
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-release${{ needs.settings.outputs.stage == 'dev' && '-dev' || '' }}
           aws-region: eu-north-1
           allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
           mask-aws-account-id: true
@@ -156,7 +171,7 @@ jobs:
           PYTHONPATH: out/vendor
         run: python3 ops/release/deploy.py subscription
       - name: Require confirmed relay mail
-        if: steps.subscription.outputs.unconfirmed == 'true' && github.workflow != 'Deploy dev'
+        if: steps.subscription.outputs.unconfirmed == 'true' && github.workflow != 'Deploy dev' && github.workflow != 'Deploy'
         run: |
           echo "::error::Installation verified. Confirm the relay alarm subscription by email."
           exit 1

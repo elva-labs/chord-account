@@ -212,7 +212,11 @@ def run(event, metrics):
     original = read(db)
     manual = event.get("destination")
     if event.get("action") == "read":
-        return {key: original[key] for key in ("destination", "revision")}
+        day = int(time.time()) // 86400
+        return dict(destination=original["destination"], revision=original["revision"],
+                    automatic=original.get("automatic", False),
+                    returned=original.get("returned") == day,
+                    canDrill=day not in (original.get("outage"), original.get("returned")))
     if manual and (manual not in ("iot", "own") or event["revision"] != original["revision"]):
         return False
     if "repair" in original and manual != "iot":

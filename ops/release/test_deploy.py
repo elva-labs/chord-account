@@ -10,8 +10,9 @@ import deploy
 from test_material import Store
 
 
+@patch.dict("os.environ", STAGE="dev")
 class Deployment(unittest.TestCase):
-    def test_check_url_is_masked_immediately(self):
+    def test_check_url_never_reaches_stdout(self):
         api = Mock()
         url = "https://fixture.lambda-url.eu-north-1.on.aws/"
         api.get_function_url_config.return_value = {"FunctionUrl": url}
@@ -21,8 +22,7 @@ class Deployment(unittest.TestCase):
             api.get_function_url_config.return_value = {"FunctionUrl": url + "\nseparate line"}
             with self.assertRaises(ValueError):
                 deploy.check_url(api, "check")
-        self.assertEqual(log.getvalue().splitlines(), [
-            "::add-mask::" + url, "::add-mask::fixture.lambda-url.eu-north-1.on.aws"])
+        self.assertEqual(log.getvalue(), "")
 
     def test_only_one_runner_and_both_public_tls_ports(self):
         api = Mock()

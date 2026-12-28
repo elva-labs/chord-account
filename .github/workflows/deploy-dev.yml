@@ -246,8 +246,8 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/relay-release.yml
-    secrets:
-      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+    with:
+      stage: dev
 
   relay:
     name: Probe the relay
@@ -256,9 +256,8 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/relay-probe.yml
-    secrets:
-      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
-      RELAY_ACCOUNTS: ${{ secrets.RELAY_ACCOUNTS }}
+    with:
+      stage: dev
 
   confirmation:
     needs: release-relay

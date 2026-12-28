@@ -1,59 +1,63 @@
 name: Relay probe
 
-# Checks the dev stage's relay from outside, as a device would see it: connects to relay.<domain> as devices of two
-# accounts the probe makes for itself, and checks what the authorizer allows and refuses, that a device is held to its
-# own topics, and that the Relay block workflow's script ends a blocked account's connection. Deploy dev runs it after
-# each deploy, and it can be started by hand; the probe's role exists on the dev stage alone. It removes what it wrote
-# when it ends. The stage's RELAY_ACCOUNTS is given to the probe: when it is `*` there is no account the relay is off
-# for, and the probe skips that check and says so.
-
 on:
   workflow_call:
-    secrets:
-      AWS_ACCOUNT_ID:
+    inputs:
+      stage:
         required: true
-      RELAY_ACCOUNTS:
-        required: false
+        type: string
   workflow_dispatch:
+    inputs:
+      stage:
+        description: Stage (prod is production)
+        required: true
+        type: choice
+        options: [dev, prod]
 
 permissions:
   contents: read
 
 concurrency:
-  group: relay-probe
+  group: relay-probe-${{ inputs.stage }}
   cancel-in-progress: false
 
 jobs:
   probe:
-    if: github.ref == 'refs/heads/main'
-    name: Probe the dev stage's relay
+    if: github.ref == 'refs/heads/main' && (inputs.stage == 'prod' || inputs.stage == 'dev')
+    name: Probe the relay
     runs-on: ubuntu-26.04
-    environment: dev
+    environment: ${{ inputs.stage }}
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15"
       - run: pip install --only-binary=":all:" --require-hashes -r ops/release/requirements.txt
-      - name: Assume the block role
+      - uses: aws-actions/configure-aws-credentials@v6
+        if: inputs.stage == 'dev'
         id: block
-        uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-block-dev
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-block${{ inputs.stage == 'dev' && '-dev' || '' }}
           aws-region: eu-north-1
           allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
           output-credentials: true
-      - name: Assume the probe role
-        uses: aws-actions/configure-aws-credentials@v6
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-probe-dev
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/chord-account-relay-probe${{ inputs.stage == 'dev' && '-dev' || '' }}
           aws-region: eu-north-1
           allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
       - name: Probe
         env:
+          STAGE: ${{ inputs.stage }}
+          STACK: ${{ inputs.stage == 'prod' && 'ChordAccount' || 'ChordAccount-dev' }}
           ACCOUNT_DOMAIN: ${{ vars.ACCOUNT_DOMAIN }}
           RELAY_ACCOUNTS: ${{ (secrets.RELAY_ACCOUNTS || vars.RELAY_ACCOUNTS) == '*' && '*' || '' }}
           MIN_RELAY_CHORD_VERSION: ${{ vars.MIN_RELAY_CHORD_VERSION || '0.0.0' }}
@@ -62,4 +66,4 @@ jobs:
           BLOCK_AWS_ACCESS_KEY_ID: ${{ steps.block.outputs.aws-access-key-id }}
           BLOCK_AWS_SECRET_ACCESS_KEY: ${{ steps.block.outputs.aws-secret-access-key }}
           BLOCK_AWS_SESSION_TOKEN: ${{ steps.block.outputs.aws-session-token }}
-        run: python3 ops/relay-probe.py "$ACCOUNT_DOMAIN" ChordAccount-dev
+        run: python3 ops/relay-probe.py "$ACCOUNT_DOMAIN" "$STACK"

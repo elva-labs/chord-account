@@ -1293,9 +1293,14 @@ internal static partial class Checks
         });
 
         var probe = main.Resources.Any(resource => Short(resource.Key) == "RelayProbeRole");
-        Require(probe == settings.RelayProbe && !(probe && settings.IsProduction),
-            "the probe's role is there only where the probe is asked for, and never in production");
-        if (probe)
+        Require(probe == (settings.RelayProbe || settings.IsProduction && settings.OwnRelay),
+            "only the dev probe and the production relay need a probe role");
+        if (probe && settings.IsProduction)
+        {
+            GitHubRole("RelayProbeRole", settings.Staged("chord-account-relay-probe"),
+                new[] { $"cloudformation:DescribeStacks {stack}" });
+        }
+        else if (probe)
         {
             var probeKeys = Quoted("{'ForAllValues:StringEquals':{'dynamodb:LeadingKeys':"
                 + $"['ACCOUNT#{Settings.RelayProbeAccount}','ACCOUNT#{Settings.RelayProbeOffAccount}']}},"

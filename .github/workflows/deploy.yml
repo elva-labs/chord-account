@@ -10,6 +10,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      rebuild:
+        description: Replace the production relay instance and move its static address
+        type: boolean
+        default: false
       bootstrap:
         description: Bootstrap the CDK in us-east-1 and eu-north-1 before deploying
         type: boolean
@@ -76,6 +80,7 @@ jobs:
     environment: prod
     # This job can read the prod environment's variables after job conditions are evaluated.
     outputs:
+      own: ${{ vars.OWN_RELAY == 'true' }}
       google: ${{ vars.GOOGLE_WORKLOAD_IDENTITY_PROVIDER != '' && vars.GOOGLE_SERVICE_ACCOUNT != '' }}
     permissions:
       contents: read
@@ -85,6 +90,8 @@ jobs:
       ACCOUNT_HOSTED_ZONE: ${{ vars.ACCOUNT_HOSTED_ZONE || vars.ACCOUNT_DOMAIN }}
       GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
       RESERVE_CONCURRENCY: ${{ vars.RESERVE_CONCURRENCY }}
+      OWN_RELAY: ${{ vars.OWN_RELAY || 'false' }}
+      FIRST_TICKET_CHORD_VERSION: ${{ vars.FIRST_TICKET_CHORD_VERSION }}
       MIN_RELAY_CHORD_VERSION: ${{ vars.MIN_RELAY_CHORD_VERSION || '0.0.0' }}
       RELAY_TICKETS: ${{ vars.RELAY_TICKETS || 'false' }}
       REQUIRE_RELAY_TICKETS: ${{ vars.REQUIRE_RELAY_TICKETS || 'false' }}
@@ -166,6 +173,7 @@ jobs:
           python3 ../build/cdk.py synth --ci --quiet
           -c "domain=$ACCOUNT_DOMAIN" -c "hostedZone=$ACCOUNT_HOSTED_ZONE" -c "githubClientId=$GH_APP_CLIENT_ID"
           -c "reserveConcurrency=$RESERVE_CONCURRENCY" -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL"
+          -c "ownRelay=$OWN_RELAY" -c "firstTicketChordVersion=$FIRST_TICKET_CHORD_VERSION"
           -c "minRelayChordVersion=$MIN_RELAY_CHORD_VERSION" -c "relayTickets=$RELAY_TICKETS" -c "requireRelayTickets=$REQUIRE_RELAY_TICKETS"
           -c "reserveRelayCheck=$RESERVE_RELAY_CHECK" -c "deployRole=$AWS_DEPLOY_ROLE_ARN"
           -c "googleProvider=$GOOGLE_WORKLOAD_IDENTITY_PROVIDER" -c "googleServiceAccount=$GOOGLE_SERVICE_ACCOUNT"
@@ -173,7 +181,13 @@ jobs:
           -c "apnsSandboxSecretArn=$APNS_SANDBOX_SECRET_ARN" -c "apnsSandboxTopic=$APNS_SANDBOX_TOPIC"
           -c "apnsProductionSecretArn=$APNS_PRODUCTION_SECRET_ARN" -c "apnsProductionTopic=$APNS_PRODUCTION_TOPIC"
       - name: Deploy both stacks
-        run: python3 ../build/cdk.py deploy --app cdk.out --all --ci --require-approval never
+        run: |
+          parameters=()
+          if [[ "${{ inputs.rebuild }}" == true ]]; then
+            test "$OWN_RELAY" = true
+            parameters+=(--parameters "ChordAccount:RelayGeneration=$GITHUB_RUN_ID")
+          fi
+          python3 ../build/cdk.py deploy --app cdk.out --all --ci --require-approval never "${parameters[@]}"
       - name: Store the GitHub App client secret
         env:
           CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
@@ -235,6 +249,35 @@ jobs:
         env:
           TF_VAR_aws_account_id: ${{ secrets.AWS_ACCOUNT_ID }}
       - run: tofu apply -input=false prod.tfplan
+
+  release-relay:
+    needs: deploy
+    if: needs.deploy.outputs.own == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/relay-release.yml
+    with:
+      stage: prod
+
+  relay:
+    name: Probe the relay
+    needs: release-relay
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/relay-probe.yml
+    with:
+      stage: prod
+
+  confirmation:
+    needs: release-relay
+    if: needs.release-relay.outputs.unconfirmed == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - run: |
+          echo "::error::Installation verified. Confirm the relay alarm subscription by email."
+          exit 1
 
   alarm-mail:
     needs: deploy

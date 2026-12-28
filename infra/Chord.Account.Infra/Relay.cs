@@ -231,10 +231,18 @@ internal sealed class Relay : Construct
             Attributes("ACCOUNT#*", new[] { "pk", "sk" }));
         Allow(BlockRole, new[] { "iot:DeleteConnection" }, new[] { $"{iotArn}:client/*" });
 
-        if (settings.RelayProbe)
+        if (settings.IsProduction && settings.OwnRelay)
         {
-            // Signs access tokens and writes the probe's own two accounts, for the probe of a stage other than
-            // production. Anyone who can run its workflow can already deploy that stage from any branch.
+            // The production probe verifies installation without issuer or account access.
+            ProbeRole = new Role(this, "ProbeRole", new RoleProps
+            {
+                RoleName = settings.Staged("chord-account-relay-probe"),
+                AssumedBy = GitHub(github, settings),
+            });
+            Allow(ProbeRole, new[] { "cloudformation:DescribeStacks" }, new[] { stackArn });
+        }
+        else if (settings.RelayProbe)
+        {
             ProbeRole = new Role(this, "ProbeRole", new RoleProps
             {
                 RoleName = settings.Staged("chord-account-relay-probe"),
