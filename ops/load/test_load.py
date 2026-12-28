@@ -53,6 +53,16 @@ class Limits(unittest.TestCase):
             with self.assertRaisesRegex(limits.Stop, failure):
                 limits.sample(start, start, dict(row, **changes))
 
+    def test_other_devices_may_be_open_but_none_of_the_run_may_be_missing(self):
+        report = {}
+        limits.occupancy(500, 500, report)
+        limits.occupancy(500, 503, report)
+        for opened in (499, 511):
+            with self.assertRaisesRegex(limits.Stop, "occupancy"):
+                limits.occupancy(500, opened, report)
+        self.assertEqual(watch.public(dict(report, result="occupancy")),
+                         dict(result="occupancy", lowest_open=499, highest_open=511))
+
     def test_two_hours_check_growth(self):
         rows = [dict(memory=1, queue=1)] * 180 + [dict(memory=9 * limits.MIB, queue=1)] * 180
         limits.steady(rows, [9, 9], 900, {})

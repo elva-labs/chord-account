@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.request
 
-from limits import CONTROL, PROJECT, Stop, active, costs, pressure, rechecks, sample, steady, tickets, validate, read
+from limits import CONTROL, PROJECT, Stop, active, costs, occupancy, pressure, rechecks, sample, steady, tickets, validate, read
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from relay_auth import RelayAuth, b64url
@@ -207,8 +207,7 @@ def drive(accounts, cw, secret, plan, report, commit):
                         peak_memory_bytes=max(report.get("peak_memory_bytes", 0), last["memory"]),
                         peak_queue_bytes=max(report.get("peak_queue_bytes", 0), last["queue"]))
                     if begin and now < begin + plan["seconds"]:
-                        if last["open"] != plan["connections"]:
-                            raise Stop("occupancy")
+                        occupancy(plan["connections"], last["open"], report)
                         rows.append(last)
                     next_sample = now + 20
                 try:
