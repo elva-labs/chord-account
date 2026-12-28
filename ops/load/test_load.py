@@ -53,6 +53,12 @@ class Limits(unittest.TestCase):
             with self.assertRaisesRegex(limits.Stop, failure):
                 limits.sample(start, start, dict(row, **changes))
 
+    def test_two_hours_check_growth(self):
+        rows = [dict(memory=1, queue=1)] * 180 + [dict(memory=9 * limits.MIB, queue=1)] * 180
+        limits.steady(rows, [9, 9], 900, {})
+        with self.assertRaisesRegex(limits.Stop, "growth"):
+            limits.steady(rows, [9, 9], 7200, {})
+
     def test_day(self):
         rows = [dict(memory=1, queue=1)] * 4200
         limits.steady(rows, [9, 10], 86400, {})

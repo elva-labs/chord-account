@@ -106,7 +106,7 @@ def steady(rows, cpu, seconds, report):
     report["steady_cpu_percent"] = round(statistics.mean(cpu), 3)
     if max(statistics.mean(cpu), statistics.mean(cpu[-2:]), report.get("depleted_cpu_percent", 0)) >= 10:
         raise Stop("cpu")
-    if seconds == 86400 and report["memory_growth_bytes"] > 8 * MIB:
+    if seconds >= 7200 and report["memory_growth_bytes"] > 8 * MIB:
         raise Stop("growth")
     if report["queue_growth_bytes"] > MIB:
         raise Stop("queue")
