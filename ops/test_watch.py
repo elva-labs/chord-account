@@ -207,6 +207,7 @@ class Monitor(unittest.TestCase):
             dict(Protocol="email", Endpoint="address", SubscriptionArn="arn:confirmed")]}
         for substitute in [
             patch.dict(handlers.ENV, STAGE="dev", HOST="example.invalid", WRITER="write",
+                       INSTANCE="relay-1", RESTART="restart",
                        TOPIC="alarms", CENTRAL="central", FORWARDER="worker", DRAIN="drain", TABLE="table"),
             patch.object(handlers, "client", side_effect=lambda name, **opts: self.api.get(name)),
             patch.object(handlers, "read", return_value=self.clock.state),
@@ -224,6 +225,52 @@ class Monitor(unittest.TestCase):
             self.assertTrue(handlers.run({}, {}))
             self.clock.sleep(60)
         self.api["lambda"].invoke.assert_not_called()
+
+    def restart(self):
+        self.api["lambda"].invoke.side_effect = lambda **kw: {"Payload": io.BytesIO(b"true")}
+        self.api["ssm"] = Mock()
+        lookup = self.api["ssm"].get_parameter
+        lookup.return_value = {"Parameter": {"Value": json.dumps(
+            dict(instance="relay-1", start=86405, end=86490))}}
+        return lookup
+
+    def test_restart_on_iot_does_not_consume_the_down_warning(self):
+        self.clock.state.update(destination="iot")
+        lookup = self.restart()
+        handlers.run({}, {})
+        lookup.assert_called_once_with(Name="restart")
+        self.api["lambda"].invoke.assert_not_called()
+        self.api["sns"].publish.assert_not_called()
+        self.clock.sleep(100)
+        handlers.run({}, {})
+        self.api["sns"].publish.assert_called_once()
+        self.assertIn("public health check down", self.api["sns"].publish.call_args.kwargs["Message"])
+
+    def test_restart_ignores_only_its_own_status_samples(self):
+        lookup = self.restart()
+        self.assertTrue(handlers.planned_restart(dict(InstanceDown=0, FailedMinutes=[86400, 86460]), 86600))
+        self.assertFalse(handlers.planned_restart(dict(InstanceDown=0, FailedMinutes=[86460, 86520]), 86600))
+        self.assertFalse(handlers.planned_restart(dict(InstanceDown=1, FailedMinutes=[86460]), 86600))
+        with patch.dict(handlers.ENV, INSTANCE="relay-2"):
+            self.assertFalse(handlers.planned_restart(dict(InstanceDown=1), 86430))
+        lookup.return_value = {"Parameter": {"Value": json.dumps(
+            dict(instance="relay-1", start=86405, end=87405))}}
+        self.assertFalse(handlers.planned_restart(dict(InstanceDown=1), 86430))
+
+    def test_restart_never_delays_failover_or_hides_other_warnings(self):
+        lookup = self.restart()
+        handlers.run({}, {})
+        lookup.assert_not_called()
+        sns = self.api["sns"]
+        self.assertEqual(json.loads(sns.publish.call_args.kwargs["Message"])["move"], "iot")
+        self.clock.state.update(destination="iot")
+        handlers.telemetry.side_effect = RuntimeError()
+        handlers.run({}, {})
+        self.assertIn("telemetry unavailable", sns.publish.call_args.kwargs["Message"])
+        self.assertNotIn("health check down", sns.publish.call_args.kwargs["Message"])
+        lookup.side_effect = RuntimeError()
+        handlers.run({}, {})
+        self.assertIn("health check down", sns.publish.call_args.kwargs["Message"])
 
     def test_compare_failure_does_not_send_or_drain(self):
         executor = self.api["lambda"]

@@ -1,6 +1,7 @@
 import base64
 import contextlib
 import io
+import json
 import tarfile
 import tempfile
 import unittest
@@ -150,12 +151,23 @@ class Deployment(unittest.TestCase):
         self.assertNotIn("192.0.2.3", log.getvalue())
         self.assertNotIn("planted-secret", log.getvalue())
 
+    def test_restart_is_bounded_and_ends_even_on_failure(self):
+        store = Store()
+        def marker():
+            return json.loads(store.items["/chord-account/dev/relay/restart"]["Value"])
+        with patch("deploy.time.time", side_effect=[100, 160]), self.assertRaises(RuntimeError):
+            with deploy.restarting(store, "relay-1"):
+                self.assertEqual(marker(), dict(instance="relay-1", start=100, end=640))
+                raise RuntimeError()
+        self.assertEqual(marker()["end"], 160)
+
     @patch.dict(deploy.os.environ, GITHUB_EVENT_NAME="schedule")
     @patch("deploy.time.sleep")
     def test_reboot_waits_for_new_boot(self, sleep):
         old = Mock(side_effect=[None, b"before", b"yes", None])
         fresh = Mock(side_effect=[b"before", b"after"])
         connect = Mock(return_value=fresh)
-        self.assertIs(deploy.maintenance(old, connect), fresh)
+        deploy.patch_system(old)
+        self.assertIs(deploy.reboot(old, connect), fresh)
         self.assertEqual(connect.call_count, 2)
         sleep.assert_called_once()

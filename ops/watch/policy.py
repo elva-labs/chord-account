@@ -85,9 +85,10 @@ def warnings(state, now, samples, failed_over):
     last = state.get("warned", {})
     readings = {
         "instance telemetry unavailable": samples.get("TelemetryFailed", 0),
-        "instance or public health check down": samples["InstanceDown"],
         "memory limit reached": samples.get("MemoryLimit", 0),
     }
+    if "InstanceDown" in samples:
+        readings["instance or public health check down"] = samples["InstanceDown"]
     if "CertificateDays" in samples:
         readings["certificate expires in under 30 days"] = samples["CertificateDays"] < 30
     if "TransferPercent" in samples:

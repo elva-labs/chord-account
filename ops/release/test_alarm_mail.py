@@ -121,6 +121,22 @@ class Forward(unittest.TestCase):
         return dict(TopicArn="topic:" + source, MessageId="id", Timestamp="2026-01-01T10:00:00Z",
                     Message=message if isinstance(message, str) else json.dumps(message))
 
+    def test_only_initial_ok_is_quiet(self):
+        db, sns, model = Mock(), Mock(), Mock()
+        model.return_value.converse.return_value = self.reply()
+        initial = dict(AlarmName="ChordAccount-RelayTicketFallbackAlarm",
+                       StateChangeTime="2026-12-29T06:53:00Z",
+                       OldStateValue="INSUFFICIENT_DATA", NewStateValue="OK")
+        forward.deliver(self.record(initial), db, sns, 1, model)
+        sns.publish.assert_not_called()
+        model.assert_not_called()
+        for index, event in enumerate((dict(initial, NewStateValue="ALARM"),
+                                       dict(initial, OldStateValue="ALARM"),
+                                       dict(initial, OldStateValue="unknown"), self.examples[2])):
+            forward.deliver(dict(self.record(event), MessageId=str(index)), db, sns, 2, model)
+        self.assertEqual([call.kwargs["Subject"].split()[1] for call in sns.publish.call_args_list],
+                         ["ALARM", "OK", "OK", "OK"])
+
     def test_moves_and_reminders_bypass_model(self):
         db, sns = Mock(), Mock()
         model = Mock()
