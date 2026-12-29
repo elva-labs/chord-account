@@ -458,6 +458,8 @@ pub enum RecordType {
     Part,
     /// The last part of such a record.
     LastPart,
+    /// A direct connection ask or offer inside a sealed session.
+    Direct,
     Unknown(u8),
 }
 
@@ -468,6 +470,7 @@ impl From<u8> for RecordType {
             2 => Self::TerminalOutput,
             3 => Self::Part,
             4 => Self::LastPart,
+            5 => Self::Direct,
             other => Self::Unknown(other),
         }
     }
@@ -480,6 +483,7 @@ impl From<RecordType> for u8 {
             RecordType::TerminalOutput => 2,
             RecordType::Part => 3,
             RecordType::LastPart => 4,
+            RecordType::Direct => 5,
             RecordType::Unknown(byte) => byte,
         }
     }
