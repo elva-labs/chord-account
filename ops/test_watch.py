@@ -86,6 +86,21 @@ class Probe(unittest.TestCase):
                 handlers.health("host", metrics)
             self.assertEqual(metrics.get("Filling"), expected)
 
+    def test_status_samples_keep_only_failed_minutes(self):
+        from datetime import datetime, timezone
+        api = Mock()
+        api.get_instance_state.return_value = {"state": {"name": "running"}}
+        points = [dict(timestamp=datetime.fromtimestamp(t, timezone.utc), maximum=value)
+                  for t, value in [(86400, 1), (86460, 0), (86520, 1)]]
+        api.get_instance_metric_data.return_value = {"metricData": points}
+        with patch.object(handlers, "client", return_value=api), patch.dict(handlers.ENV, INSTANCE="i"), \
+             patch.object(handlers, "datetime") as clock:
+            clock.now.return_value = datetime.fromtimestamp(86580, timezone.utc)
+            metrics = {}
+            handlers.telemetry(metrics, {})
+        self.assertEqual(api.get_instance_metric_data.call_args.kwargs["metricName"], "StatusCheckFailed")
+        self.assertEqual(metrics["FailedMinutes"], [86400, 86520])
+
     def test_processor_load_needs_most_of_an_hour(self):
         from datetime import datetime, timezone
         for count, expected in ((12, 8), (9, None)):
@@ -245,6 +260,18 @@ class Monitor(unittest.TestCase):
         handlers.run({}, {})
         self.api["sns"].publish.assert_called_once()
         self.assertIn("public health check down", self.api["sns"].publish.call_args.kwargs["Message"])
+
+    def test_failed_status_minute_warns_even_when_public_health_passes(self):
+        self.clock.state.update(destination="iot")
+        self.clock.now = 86600
+        self.restart()
+        handlers.health.return_value = ""
+        handlers.telemetry.side_effect = lambda samples, state: samples.update(FailedMinutes=[86520])
+        handlers.run({}, {})
+        self.api["sns"].publish.assert_called_once()
+        warning = json.loads(self.api["sns"].publish.call_args.kwargs["Message"])
+        self.assertEqual(warning["move"], "warning")
+        self.assertIn("instance or public health check down", warning["detail"])
 
     def test_restart_ignores_only_its_own_status_samples(self):
         lookup = self.restart()

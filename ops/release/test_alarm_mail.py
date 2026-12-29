@@ -128,6 +128,10 @@ class Forward(unittest.TestCase):
                        StateChangeTime="2026-12-29T06:53:00Z",
                        OldStateValue="INSUFFICIENT_DATA", NewStateValue="OK")
         forward.deliver(self.record(initial), db, sns, 1, model)
+        handled = db.update_item.call_args.kwargs
+        self.assertEqual(handled["Key"]["category"], {"S": "msg-id"})
+        self.assertEqual(handled["ExpressionAttributeValues"][":sent"], {"BOOL": True})
+        self.assertEqual(handled["ExpressionAttributeValues"][":end"], {"N": str(1 + 30 * 86400)})
         sns.publish.assert_not_called()
         model.assert_not_called()
         for index, event in enumerate((dict(initial, NewStateValue="ALARM"),

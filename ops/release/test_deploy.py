@@ -151,6 +151,28 @@ class Deployment(unittest.TestCase):
         self.assertNotIn("192.0.2.3", log.getvalue())
         self.assertNotIn("planted-secret", log.getvalue())
 
+    @patch.dict(deploy.os.environ, GITHUB_ACTIONS="true", AWS_REGION="eu-north-1")
+    def test_release_marks_the_reboot_and_install(self):
+        sdk = Mock()
+        sdk.describe_stacks.return_value = {"Stacks": [{"Outputs": [
+            dict(OutputKey="RelayInstance", OutputValue="relay-1"),
+            dict(OutputKey="RelayCheckName", OutputValue="check"),
+            dict(OutputKey="RelayCertificateArn", OutputValue="cert")]}]}
+        events = []
+        def mark(Name, Value, **kwargs):
+            events.append((Name, json.loads(Value)))
+        sdk.put_parameter.side_effect = mark
+        with patch.dict("sys.modules", boto3=Mock(client=Mock(return_value=sdk))), \
+             patch.object(deploy.material, "ticket"), patch.object(deploy.material, "certificate"), \
+             patch.object(deploy, "check_url"), patch.object(deploy.time, "time", side_effect=[100, 160]), \
+             patch.object(deploy, "with_host", side_effect=lambda *args: args[-1](Mock(), Mock())), \
+             patch.object(deploy, "reboot", side_effect=lambda *args: events.append("reboot")), \
+             patch.object(deploy, "release", side_effect=lambda *args: events.append("install")):
+            deploy.main("install")
+        name = "/chord-account/dev/relay/restart"
+        self.assertEqual(events, [(name, dict(instance="relay-1", start=100, end=640)),
+                                  "reboot", "install", (name, dict(instance="relay-1", start=100, end=160))])
+
     def test_restart_marker_failure_does_not_change_the_install_result(self):
         for first in (True, False):
             for failed in (True, False):
