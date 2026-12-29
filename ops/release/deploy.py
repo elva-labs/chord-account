@@ -320,10 +320,15 @@ def drill(remote, action):
         remote("systemctl stop relay")
     elif action == "drill-check":
         # Only outbound HTTPS from the service user. The client and SSH listeners stay up.
+        # The check function answers over IPv4 and IPv6, and either keeps the relay healthy.
         remote("""bash -eu -c '
           rule=(OUTPUT -p tcp --dport 443 -m owner --uid-owner "$(id -u relay)" -j REJECT)
-          systemd-run --on-active=240s --timer-property=AccuracySec=1s /usr/sbin/iptables -D "${rule[@]}"
-          /usr/sbin/iptables -I "${rule[@]}"
+          for tables in iptables ip6tables; do
+            systemd-run --on-active=240s --timer-property=AccuracySec=1s /usr/sbin/$tables -w -D "${rule[@]}"
+          done
+          for tables in iptables ip6tables; do
+            /usr/sbin/$tables -w -I "${rule[@]}"
+          done
         '""")
     else:
         raise ValueError()

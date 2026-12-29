@@ -7,7 +7,9 @@ import json
 import os
 import re
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -70,10 +72,19 @@ class Stages(unittest.TestCase):
         self.assertIn("start relay", commands[-2])
         self.assertIn("stop relay", commands[-1])
         deploy.drill(remote, "drill-check")
-        command = remote.call_args.args[0]
-        self.assertLess(command.index("iptables -D"), command.index("iptables -I"))
-        self.assertIn("--uid-owner", command)
-        self.assertIn("--dport 443", command)
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "log"
+            for name in ("systemd-run", "iptables", "ip6tables", "id"):
+                stub = Path(directory) / name
+                stub.write_text("#!/bin/sh\n" + ("echo 999" if name == "id" else f'echo "{name} $*" >> "{log}"') + "\n")
+                stub.chmod(0o755)
+            command = remote.call_args.args[0].replace("/usr/sbin/", f"{directory}/")
+            subprocess.run(["bash", "-c", command], check=True, env={"PATH": f"{directory}:/usr/bin:/bin"})
+            ran = log.read_text().replace(f"{directory}/", "").splitlines()
+        rule = "OUTPUT -p tcp --dport 443 -m owner --uid-owner 999 -j REJECT"
+        timer = "systemd-run --on-active=240s --timer-property=AccuracySec=1s"
+        self.assertEqual(ran, [f"{timer} {t} -w -D {rule}" for t in ("iptables", "ip6tables")]
+                         + [f"{t} -w -I {rule}" for t in ("iptables", "ip6tables")])
         for state in (dict(destination="iot", canDrill=True), dict(destination="own", canDrill=False)):
             with patch.object(switch, "invoke", return_value=state), self.assertRaises(RuntimeError):
                 switch.main("ready")
