@@ -590,6 +590,7 @@ Everything that syncs, apart from transcripts and images, is a record. The kinds
 |---|---|---|---|
 | `look` | appearance, look, palette, fonts, cards, background settings | yes | no |
 | `prefs` | notifications, past and inactive session preferences, compact thresholds, sessions in Chord, the notes and agents switches | yes | no |
+| `hints` | which one-time hints were shown on any device, and the switch for them | yes | no |
 | `key-chords` | key chords | yes | no |
 | `plugins` | which plugins are on, by plugin id | yes | turning one on |
 | `hooks` | which hooks are on for every project | yes | yes |
@@ -622,7 +623,7 @@ Each machine has its own switches for what it syncs. They are kept on the machin
 | Session list and notes | `project`, `session`, `note` |
 | Transcripts | transcript segments |
 
-No switch covers `notifications`, which every machine reads; see [A phone's choices](#a-phones-choices).
+No switch covers `notifications`, which every machine reads; see [A phone's choices](#a-phones-choices). None covers `hints` either: every machine and phone reads and writes it, so a hint shown on one device is not shown on another. A hint that was shown is the field `shown.<name>`, always true and never taken back, and the switch is the field `on`, there once the user has chosen. What two sides hold is joined and never asked about. While a machine is being set up with the account, hints turned off on either side stay off.
 
 A switch that is off works in both directions: the machine sends nothing of those kinds and applies nothing of them that arrives. It still reads the change feed past them, so turning the switch on later starts from a listing of those kinds and not from a gap.
 
