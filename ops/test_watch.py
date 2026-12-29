@@ -181,6 +181,19 @@ class Probe(unittest.TestCase):
         warnings(state, 3660, dict(InstanceDown=1), False)
         self.assertEqual(len(state["mail"]), 2)
 
+    def test_recurring_warning_waits_for_the_hour_and_only_reports_what_is_still_wrong(self):
+        state = {}
+        both = dict(InstanceDown=1, MemoryLimit=1)
+        down = dict(InstanceDown=1)
+        warnings(state, 0, both, False)
+        warnings(state, 60, dict(InstanceDown=0), False)
+        warnings(state, 120, both, False)
+        warnings(state, 3599, down, False)
+        self.assertEqual(len(state["mail"]), 1)
+        warnings(state, 3600, down, False)
+        warnings(state, 7200, down, False)
+        self.assertEqual(state["mail"][1:], [["warning", 3600, "instance or public health check down"]])
+
     def test_two_passes_and_revision_stop(self):
         c = Clock()
         events = []

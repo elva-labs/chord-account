@@ -103,11 +103,10 @@ def warnings(state, now, samples, failed_over):
     for condition, triggered in readings.items():
         if not triggered:
             active.discard(condition)
-        elif condition not in active:
+        elif condition not in active and now - last.get(condition, -3600) >= 3600:
             active.add(condition)
-            if now - last.get(condition, -3600) >= 3600:
-                last[condition] = now
-                new.append(condition)
+            last[condition] = now
+            new.append(condition)
     if last:
         state["warned"] = last
     if active or "warnings" in state:
