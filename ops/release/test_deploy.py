@@ -151,6 +151,23 @@ class Deployment(unittest.TestCase):
         self.assertNotIn("192.0.2.3", log.getvalue())
         self.assertNotIn("planted-secret", log.getvalue())
 
+    def test_restart_marker_failure_does_not_change_the_install_result(self):
+        for first in (True, False):
+            for failed in (True, False):
+                with self.subTest(first=first, failed=failed):
+                    ssm, install = Mock(), Mock()
+                    denied = PermissionError("private response")
+                    ssm.put_parameter.side_effect = [denied] if first else [None, denied]
+                    if failed:
+                        install.side_effect = ValueError("install failed")
+                    result = self.assertRaisesRegex(ValueError, "install failed") if failed else contextlib.nullcontext()
+                    with contextlib.redirect_stdout(io.StringIO()) as log, result:
+                        with deploy.restarting(ssm, "relay-1"):
+                            install()
+                    install.assert_called_once()
+                    self.assertEqual(ssm.put_parameter.call_count, 1 if first else 2)
+                    self.assertEqual(log.getvalue(), "Could not write the relay restart marker.\n")
+
     def test_restart_is_bounded_and_ends_even_on_failure(self):
         store = Store()
         def marker():

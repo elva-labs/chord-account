@@ -127,14 +127,22 @@ def ssh(api, name, directory):
 def restarting(ssm, instance):
     # The install step has nine minutes. Keep the actual end for delayed status samples.
     start = int(time.time())
+
     def mark(end):
-        ssm.put_parameter(Name=material.parameter("restart"), Type="String", Overwrite=True,
-                          Value=json.dumps(dict(instance=instance, start=start, end=end)))
-    mark(start + 540)
+        try:
+            ssm.put_parameter(Name=material.parameter("restart"), Type="String", Overwrite=True,
+                              Value=json.dumps(dict(instance=instance, start=start, end=end)))
+            return True
+        except Exception:
+            print("Could not write the relay restart marker.", flush=True)
+            return False
+
+    marked = mark(start + 540)
     try:
         yield
     finally:
-        mark(int(time.time()))
+        if marked:
+            mark(int(time.time()))
 
 
 def patch_system(remote):
