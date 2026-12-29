@@ -207,6 +207,8 @@ def render(record, describe=lambda *args: None):
                        f"Test sent at {when} through {area}.", "No action needed.")
     state = data.get("NewStateValue")
     if state in ("ALARM", "OK") and isinstance(data.get("AlarmName"), str):
+        if state == "OK" and data.get("OldStateValue") == "INSUFFICIENT_DATA":
+            return None
         alarm = plain(data["AlarmName"])
         since = stamp(data.get("StateChangeTime"), when)
         label = cause(area, alarm)
@@ -271,7 +273,11 @@ def deliver(record, db, sns, now, model=runtime):
         key = None
     sent = False
     try:
-        title, body = render(record, lambda *fields: curate(db, now, model, *fields))
+        mail = render(record, lambda *fields: curate(db, now, model, *fields))
+        if mail is None:
+            sent = True
+            return
+        title, body = mail
         stage = "production" if os.environ["STAGE"] == "prod" else os.environ["STAGE"]
         sns.publish(TopicArn=os.environ["CENTRAL"], Subject=f"[{stage}] {title}"[:99], Message=body)
         sent = True

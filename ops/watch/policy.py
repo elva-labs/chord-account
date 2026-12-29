@@ -85,9 +85,10 @@ def warnings(state, now, samples, failed_over):
     last = state.get("warned", {})
     readings = {
         "instance telemetry unavailable": samples.get("TelemetryFailed", 0),
-        "instance or public health check down": samples["InstanceDown"],
         "memory limit reached": samples.get("MemoryLimit", 0),
     }
+    if "InstanceDown" in samples:
+        readings["instance or public health check down"] = samples["InstanceDown"]
     if "CertificateDays" in samples:
         readings["certificate expires in under 30 days"] = samples["CertificateDays"] < 30
     if "TransferPercent" in samples:
@@ -102,11 +103,10 @@ def warnings(state, now, samples, failed_over):
     for condition, triggered in readings.items():
         if not triggered:
             active.discard(condition)
-        elif condition not in active:
+        elif condition not in active and now - last.get(condition, -3600) >= 3600:
             active.add(condition)
-            if now - last.get(condition, -3600) >= 3600:
-                last[condition] = now
-                new.append(condition)
+            last[condition] = now
+            new.append(condition)
     if last:
         state["warned"] = last
     if active or "warnings" in state:

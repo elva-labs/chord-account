@@ -1,5 +1,6 @@
 """Run only on the ephemeral release runner. Never print provider or SSH diagnostics."""
 import base64
+from contextlib import contextmanager
 import hmac
 import http.client
 import io
@@ -122,13 +123,38 @@ def ssh(api, name, directory):
     return remote
 
 
-def maintenance(remote, connect):
+@contextmanager
+def restarting(ssm, instance):
+    # The install step has nine minutes. Keep the actual end for delayed status samples.
+    start = int(time.time())
+
+    def mark(end):
+        try:
+            ssm.put_parameter(Name=material.parameter("restart"), Type="String", Overwrite=True,
+                              Value=json.dumps(dict(instance=instance, start=start, end=end)))
+            return True
+        except Exception:
+            print("Could not write the relay restart marker.", flush=True)
+            return False
+
+    marked = mark(start + 540)
+    try:
+        yield
+    finally:
+        if marked:
+            mark(int(time.time()))
+
+
+def patch_system(remote):
     step("OS security updates")
     remote("bash -ec 'test -f /etc/chord/patched || { "
            "apt-get -o DPkg::Lock::Timeout=300 update && "
            "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 -y install unattended-upgrades && "
            "systemctl enable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades && "
            "unattended-upgrade && touch /etc/chord/patched; }'", timeout=360)
+
+
+def reboot(remote, connect):
     if os.getenv("GITHUB_EVENT_NAME") != "schedule":
         return remote
     boot = "cat /proc/sys/kernel/random/boot_id"
@@ -307,8 +333,10 @@ def main(action):
     outputs["RelayCheckUrl"] = check_url(boto3.client("lambda"), outputs["RelayCheckName"])
     tls = material.certificate(boto3.client("acm"), outputs["RelayCertificateArn"])
     def install(remote, connect):
-        remote = maintenance(remote, connect)
-        release(remote, outputs, tls, ssm, action == "rotate")
+        patch_system(remote)
+        with restarting(ssm, name):
+            remote = reboot(remote, connect)
+            release(remote, outputs, tls, ssm, action == "rotate")
     with_host(api, name, ssm, install)
 
 

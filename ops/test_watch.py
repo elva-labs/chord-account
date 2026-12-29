@@ -86,6 +86,21 @@ class Probe(unittest.TestCase):
                 handlers.health("host", metrics)
             self.assertEqual(metrics.get("Filling"), expected)
 
+    def test_status_samples_keep_only_failed_minutes(self):
+        from datetime import datetime, timezone
+        api = Mock()
+        api.get_instance_state.return_value = {"state": {"name": "running"}}
+        points = [dict(timestamp=datetime.fromtimestamp(t, timezone.utc), maximum=value)
+                  for t, value in [(86400, 1), (86460, 0), (86520, 1)]]
+        api.get_instance_metric_data.return_value = {"metricData": points}
+        with patch.object(handlers, "client", return_value=api), patch.dict(handlers.ENV, INSTANCE="i"), \
+             patch.object(handlers, "datetime") as clock:
+            clock.now.return_value = datetime.fromtimestamp(86580, timezone.utc)
+            metrics = {}
+            handlers.telemetry(metrics, {})
+        self.assertEqual(api.get_instance_metric_data.call_args.kwargs["metricName"], "StatusCheckFailed")
+        self.assertEqual(metrics["FailedMinutes"], [86400, 86520])
+
     def test_processor_load_needs_most_of_an_hour(self):
         from datetime import datetime, timezone
         for count, expected in ((12, 8), (9, None)):
@@ -166,6 +181,19 @@ class Probe(unittest.TestCase):
         warnings(state, 3660, dict(InstanceDown=1), False)
         self.assertEqual(len(state["mail"]), 2)
 
+    def test_recurring_warning_waits_for_the_hour_and_only_reports_what_is_still_wrong(self):
+        state = {}
+        both = dict(InstanceDown=1, MemoryLimit=1)
+        down = dict(InstanceDown=1)
+        warnings(state, 0, both, False)
+        warnings(state, 60, dict(InstanceDown=0), False)
+        warnings(state, 120, both, False)
+        warnings(state, 3599, down, False)
+        self.assertEqual(len(state["mail"]), 1)
+        warnings(state, 3600, down, False)
+        warnings(state, 7200, down, False)
+        self.assertEqual(state["mail"][1:], [["warning", 3600, "instance or public health check down"]])
+
     def test_two_passes_and_revision_stop(self):
         c = Clock()
         events = []
@@ -207,6 +235,7 @@ class Monitor(unittest.TestCase):
             dict(Protocol="email", Endpoint="address", SubscriptionArn="arn:confirmed")]}
         for substitute in [
             patch.dict(handlers.ENV, STAGE="dev", HOST="example.invalid", WRITER="write",
+                       INSTANCE="relay-1", RESTART="restart",
                        TOPIC="alarms", CENTRAL="central", FORWARDER="worker", DRAIN="drain", TABLE="table"),
             patch.object(handlers, "client", side_effect=lambda name, **opts: self.api.get(name)),
             patch.object(handlers, "read", return_value=self.clock.state),
@@ -224,6 +253,64 @@ class Monitor(unittest.TestCase):
             self.assertTrue(handlers.run({}, {}))
             self.clock.sleep(60)
         self.api["lambda"].invoke.assert_not_called()
+
+    def restart(self):
+        self.api["lambda"].invoke.side_effect = lambda **kw: {"Payload": io.BytesIO(b"true")}
+        self.api["ssm"] = Mock()
+        lookup = self.api["ssm"].get_parameter
+        lookup.return_value = {"Parameter": {"Value": json.dumps(
+            dict(instance="relay-1", start=86405, end=86490))}}
+        return lookup
+
+    def test_restart_on_iot_does_not_consume_the_down_warning(self):
+        self.clock.state.update(destination="iot")
+        lookup = self.restart()
+        handlers.run({}, {})
+        lookup.assert_called_once_with(Name="restart")
+        self.api["lambda"].invoke.assert_not_called()
+        self.api["sns"].publish.assert_not_called()
+        self.clock.sleep(100)
+        handlers.run({}, {})
+        self.api["sns"].publish.assert_called_once()
+        self.assertIn("public health check down", self.api["sns"].publish.call_args.kwargs["Message"])
+
+    def test_failed_status_minute_warns_even_when_public_health_passes(self):
+        self.clock.state.update(destination="iot")
+        self.clock.now = 86600
+        self.restart()
+        handlers.health.return_value = ""
+        handlers.telemetry.side_effect = lambda samples, state: samples.update(FailedMinutes=[86520])
+        handlers.run({}, {})
+        self.api["sns"].publish.assert_called_once()
+        warning = json.loads(self.api["sns"].publish.call_args.kwargs["Message"])
+        self.assertEqual(warning["move"], "warning")
+        self.assertIn("instance or public health check down", warning["detail"])
+
+    def test_restart_ignores_only_its_own_status_samples(self):
+        lookup = self.restart()
+        self.assertTrue(handlers.planned_restart(dict(InstanceDown=0, FailedMinutes=[86400, 86460]), 86600))
+        self.assertFalse(handlers.planned_restart(dict(InstanceDown=0, FailedMinutes=[86460, 86520]), 86600))
+        self.assertFalse(handlers.planned_restart(dict(InstanceDown=1, FailedMinutes=[86460]), 86600))
+        with patch.dict(handlers.ENV, INSTANCE="relay-2"):
+            self.assertFalse(handlers.planned_restart(dict(InstanceDown=1), 86430))
+        lookup.return_value = {"Parameter": {"Value": json.dumps(
+            dict(instance="relay-1", start=86405, end=87405))}}
+        self.assertFalse(handlers.planned_restart(dict(InstanceDown=1), 86430))
+
+    def test_restart_never_delays_failover_or_hides_other_warnings(self):
+        lookup = self.restart()
+        handlers.run({}, {})
+        lookup.assert_not_called()
+        sns = self.api["sns"]
+        self.assertEqual(json.loads(sns.publish.call_args.kwargs["Message"])["move"], "iot")
+        self.clock.state.update(destination="iot")
+        handlers.telemetry.side_effect = RuntimeError()
+        handlers.run({}, {})
+        self.assertIn("telemetry unavailable", sns.publish.call_args.kwargs["Message"])
+        self.assertNotIn("health check down", sns.publish.call_args.kwargs["Message"])
+        lookup.side_effect = RuntimeError()
+        handlers.run({}, {})
+        self.assertIn("health check down", sns.publish.call_args.kwargs["Message"])
 
     def test_compare_failure_does_not_send_or_drain(self):
         executor = self.api["lambda"]

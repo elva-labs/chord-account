@@ -70,7 +70,7 @@ internal sealed class OwnRelay : Construct
         Grant("sns:ListSubscriptionsByTopic", centralTopic);
         _ = new CfnOutput(Stack.Of(this), "MailForwarder", new CfnOutputProps { Value = AlarmDelivery.Arn(settings) });
         _ = new CfnOutput(Stack.Of(this), "RelayAlarmTopic", new CfnOutputProps { Value = topic.TopicArn });
-        Grant("ssm:PutParameter", $"{parameter}/ssh-until");
+        Grant("ssm:PutParameter", $"{parameter}/ssh-until", $"{parameter}/restart");
         Grant("lambda:GetFunctionUrlConfig", check.FunctionArn);
         _ = new CfnOutput(Stack.Of(this), "RelayCheckName", new CfnOutputProps { Value = check.FunctionName });
         Grant("acm:ExportCertificate", certificate.Ref);

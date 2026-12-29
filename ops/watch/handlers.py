@@ -266,6 +266,11 @@ def run(event, metrics):
                 telemetry(metrics, state)
             except Exception:
                 metrics["TelemetryFailed"] = 1
+        if metrics["InstanceDown"] or metrics.get("FailedMinutes"):
+            if original["destination"] == "iot" and planned_restart(metrics, now):
+                del metrics["InstanceDown"]
+            else:
+                metrics["InstanceDown"] = 1
         warnings(state, now, metrics, original["destination"] == "own" and bool(failure))
         if absent and served():
             state.setdefault("mail", []).append(["iot", now, "switch missing"])
@@ -333,6 +338,20 @@ def run(event, metrics):
     return True
 
 
+def planned_restart(metrics, now):
+    try:
+        marker = json.loads(client("ssm").get_parameter(Name=ENV["RESTART"])["Parameter"]["Value"])
+        start, end = marker["start"], marker["end"]
+        if marker["instance"] != ENV["INSTANCE"] or not 0 <= end - start <= 540:
+            return False
+        if metrics["InstanceDown"] and not start <= now < end:
+            return False
+        # Lightsail reports the last five minutes, including minutes during the reboot.
+        return all(start < stamp + 60 and stamp < end for stamp in metrics.get("FailedMinutes", []))
+    except Exception:
+        return False
+
+
 def telemetry(metrics, state):
     api = client("lightsail")
     now = datetime.now(timezone.utc)
@@ -342,8 +361,7 @@ def telemetry(metrics, state):
         metrics["InstanceDown"] = 1
     status = api.get_instance_metric_data(instanceName=instance, metricName="StatusCheckFailed",
         startTime=int(now.timestamp()) - 300, endTime=now, period=60, unit="Count", statistics=["Maximum"])
-    if any(p["maximum"] for p in status["metricData"]):
-        metrics["InstanceDown"] = 1
+    metrics["FailedMinutes"] = [p["timestamp"].timestamp() for p in status["metricData"] if p["maximum"]]
     if now.minute % 5 == 0:
         start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         total = 0

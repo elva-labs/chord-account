@@ -1241,6 +1241,9 @@ internal static partial class Checks
                     && Text(fallback["FilterPattern"]).Contains("chord_relay_ticket_fallback"),
                 "the API log reports optional relay ticket failures");
         }
+        Require(main.OfType("AWS::CloudWatch::Alarm").All(a =>
+                Text(a.Resource["Properties"]!["TreatMissingData"]) is "breaching" or "notBreaching"),
+            "missing samples cannot put a firing alarm into INSUFFICIENT_DATA before recovery");
         var alarms = main.OfType("AWS::CloudWatch::Alarm").Select(alarm => alarm.Resource["Properties"]!)
             .Select(alarm => $"{Text(alarm["Threshold"])} {Text(alarm["ComparisonOperator"])} "
                 + string.Join(' ', Many(alarm["AlarmActions"]).Select(Render)))
@@ -1361,7 +1364,8 @@ internal static partial class Checks
                 $"cloudformation:DescribeStacks arn:AWS::Partition:cloudformation:AWS::Region:AWS::AccountId:stack/{settings.MainStackName}/*",
                 $"ssm:GetParameter {parameter}/check", $"ssm:GetParameter {parameter}/command",
                 $"ssm:PutParameter {parameter}/check", $"ssm:PutParameter {parameter}/command",
-                $"ssm:PutParameter {parameter}/ssh-until", "sns:ListSubscriptionsByTopic RelayAlarms",
+                $"ssm:PutParameter {parameter}/ssh-until", $"ssm:PutParameter {parameter}/restart",
+                "sns:ListSubscriptionsByTopic RelayAlarms",
                 $"ssm:GetParameter {parameter}/ticket", $"ssm:PutParameter {parameter}/ticket",
                 $"sns:ListSubscriptionsByTopic {centralTopic}",
             }
@@ -1389,6 +1393,9 @@ internal static partial class Checks
                     "the writer and monitor enforce the stage ticket settings");
             }
             var probeGrants = RoleGrants("WatchProbeRole");
+            Require(probeGrants.Where(g => g.StartsWith("ssm:", StringComparison.Ordinal))
+                .SequenceEqual(new[] { $"ssm:GetParameter {parameter}/restart", $"ssm:GetParameter {parameter}/served" }),
+                "the monitor reads only the stage restart and first use markers");
             Require(probeGrants.Contains("sns:ListSubscriptionsByTopic RelayAlarms")
                 && probeGrants.Contains($"sns:ListSubscriptionsByTopic {centralTopic}")
                 && !probeGrants.Any(g => g.StartsWith("cloudwatch:PutMetricData", StringComparison.Ordinal)),

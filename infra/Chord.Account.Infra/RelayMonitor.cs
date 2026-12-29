@@ -86,6 +86,9 @@ internal sealed class RelayMonitor : Construct
         probe.AddEnvironment("SERVED", served);
         Allow(writer, "ssm:PutParameter", marker);
         Allow(probe, "ssm:GetParameter", marker);
+        var restart = $"/chord-account/{settings.Stage}/relay/restart";
+        probe.AddEnvironment("RESTART", restart);
+        Allow(probe, "ssm:GetParameter", $"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter{restart}");
         Allow(probe, "cloudwatch:GetMetricStatistics lightsail:GetInstanceState lightsail:GetInstanceMetricData", "*");
         var runner = new Role(this, "Operator", new RoleProps
         {
