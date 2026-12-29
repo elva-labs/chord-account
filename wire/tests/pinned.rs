@@ -1872,12 +1872,13 @@ fn frame_kinds_reasons_and_codes() {
         (RecordType::TerminalOutput, 2),
         (RecordType::Part, 3),
         (RecordType::LastPart, 4),
+        (RecordType::Direct, 5),
     ];
     for (kind, byte) in types {
         assert_eq!(u8::from(kind), byte);
         assert_eq!(RecordType::from(byte), kind);
     }
-    assert_eq!(RecordType::from(5), RecordType::Unknown(5));
+    assert_eq!(RecordType::from(6), RecordType::Unknown(6));
 
     let reasons = [
         (CloseReason::Done, 1),
