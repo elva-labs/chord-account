@@ -109,12 +109,13 @@ internal sealed class RelayMonitor : Construct
         rule.AddTarget(new Amazon.CDK.AWS.Events.Targets.LambdaFunction(probe));
         probe.ConfigureAsyncInvoke(new EventInvokeConfigOptions { RetryAttempts = 0, MaxEventAge = Duration.Minutes(1) });
 
-        void Watch(string name, IMetric metric, bool heartbeat = false)
+        void Watch(string name, IMetric metric, bool heartbeat = false, bool once = true)
         {
             var alarm = new Alarm(this, name, new AlarmProps
             {
                 AlarmDescription = $"Chord {settings.Stage} relay {name}",
-                Metric = metric, Threshold = 1, EvaluationPeriods = heartbeat ? 2 : 1,
+                Metric = metric, Threshold = 1, EvaluationPeriods = heartbeat ? 2 : once ? 1 : 3,
+                DatapointsToAlarm = heartbeat || !once ? 2 : 1,
                 ComparisonOperator = heartbeat ? ComparisonOperator.LESS_THAN_THRESHOLD : ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
                 TreatMissingData = heartbeat ? TreatMissingData.BREACHING : TreatMissingData.NOT_BREACHING,
             });
@@ -125,7 +126,8 @@ internal sealed class RelayMonitor : Construct
         Watch("Heartbeat", probe.MetricInvocations(minute), heartbeat: true);
         Watch("GuardHeartbeat", guard.MetricInvocations(minute), heartbeat: true);
         Watch("WriterErrors", writer.MetricErrors(minute));
-        Watch("GuardErrors", metric: guard.MetricErrors(minute));
+        // The next run, a minute later, does all that a failed one left undone.
+        Watch("GuardErrors", metric: guard.MetricErrors(minute), once: false);
         Watch("CheckErrors", metric: check.MetricErrors(minute));
         Watch("CheckUnavailable", metric: check.Metric("Url5xxCount", minute));
         Watch("ProbeErrors", metric: probe.MetricErrors(minute));
