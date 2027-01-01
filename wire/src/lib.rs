@@ -41,8 +41,8 @@ pub use hybrid::{
     SigningPublicKey,
 };
 pub use keys::{
-    AccountKeys, CreateKeys, Keyring, OlderKey, RotateKeys, RotationStatement, SealedAccountKey,
-    SealedKeyFor,
+    AccountKeys, CreateKeys, Keyring, OlderKey, RotateKeys, RotationDeviceProof, RotationStatement,
+    SealedAccountKey, SealedKeyFor,
 };
 pub use messages::{
     AnswerGiven, ClaimMessage, DepositMessage, MESSAGE_BYTES, MESSAGE_CONTENT_VERSION,
@@ -101,3 +101,10 @@ pub const CHORD_VERSION_HEADER: &str = "Chord-Version";
 
 /// The record id of a kind with one record per account.
 pub const SINGLETON_ID: &str = "main";
+
+/// Reads a field that is there, so that `null` is not taken for its absence.
+fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}

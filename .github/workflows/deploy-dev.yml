@@ -81,6 +81,7 @@ jobs:
       GH_APP_CLIENT_ID: ${{ vars.GH_APP_CLIENT_ID }}
       OWN_RELAY: ${{ vars.OWN_RELAY }}
       MIN_RELAY_CHORD_VERSION: ${{ vars.MIN_RELAY_CHORD_VERSION || '0.0.0' }}
+      ROTATION_DEVICE_PROOF: ${{ vars.ROTATION_DEVICE_PROOF || 'false' }}
       RELAY_TICKETS: ${{ vars.RELAY_TICKETS || 'false' }}
       REQUIRE_RELAY_TICKETS: ${{ vars.REQUIRE_RELAY_TICKETS || 'false' }}
       APNS_SANDBOX_TOPIC: ${{ vars.APNS_SANDBOX_TOPIC }}
@@ -172,7 +173,7 @@ jobs:
           python3 ../build/cdk.py synth --ci --quiet \
             -c "stage=$STAGE" -c "domain=$ACCOUNT_DOMAIN" -c "githubClientId=$GH_APP_CLIENT_ID" \
             -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL" -c relayProbe=true -c "pushProof=$PUSH_PROOF" \
-            -c "minRelayChordVersion=$MIN_RELAY_CHORD_VERSION" -c "relayTickets=$RELAY_TICKETS" -c "requireRelayTickets=$REQUIRE_RELAY_TICKETS" \
+            -c "minRelayChordVersion=$MIN_RELAY_CHORD_VERSION" -c "rotationDeviceProof=$ROTATION_DEVICE_PROOF" -c "relayTickets=$RELAY_TICKETS" -c "requireRelayTickets=$REQUIRE_RELAY_TICKETS" \
             -c "reserveRelayCheck=$RESERVE_RELAY_CHECK" -c "deployRole=$AWS_DEPLOY_ROLE_ARN" -c "notificationAccounts=$NOTIFICATION_ACCOUNTS" \
             -c "messageAccounts=$MESSAGE_ACCOUNTS" \
             -c "apnsSandboxSecretArn=$APNS_SANDBOX_SECRET_ARN" -c "apnsSandboxTopic=$APNS_SANDBOX_TOPIC" \

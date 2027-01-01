@@ -92,6 +92,10 @@ internal sealed class MainStack : Stack
         {
             relay.AllowSwitchReads(api, storage, settings);
         }
+        if (settings.RotationDeviceProof)
+        {
+            api.Function.AddEnvironment("CHORD_ROTATION_DEVICE_PROOF", "true");
+        }
         Relay.AllowTickets(api, settings);
         if (settings.RelayTickets && !settings.RequireRelayTickets)
         {

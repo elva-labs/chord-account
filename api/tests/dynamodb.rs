@@ -38,8 +38,9 @@ use chord_account_wire::{
     PairingState, PhonePairing, PhonePairingOffer, PhonePairingSecret, PhonePairingState,
     PhonePairingStatus, Platform, PutRecord, Record, RecordPage, RegisterDevice, RelayConfig,
     RelayState, RemovalHead, RemovalPage, RemovalStatement, RemoveDevice, RequestDeviceTicket,
-    RevealPhonePairing, RotateKeys, SealedAccountKey, SealedKeyFor, Sha256, SignOutEverywhere,
-    StartPairing, Transcript, TranscriptPage, UpdateDevice, Upload, Usage, WriteResult,
+    RevealPhonePairing, RotateKeys, RotationDeviceProof, SealedAccountKey, SealedKeyFor, Sha256,
+    SignOutEverywhere, StartPairing, Transcript, TranscriptPage, UpdateDevice, Upload, Usage,
+    WriteResult,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -962,6 +963,182 @@ async fn a_pairing_through_every_state() {
 }
 
 #[tokio::test]
+async fn rotation_proofs_are_checked_and_kept_with_their_epoch() {
+    let Some(account) = account(&[("CHORD_ROTATION_DEVICE_PROOF", "true")]).await else {
+        return;
+    };
+    let (a, b) = (device(1), device(2));
+    account.first_machine(a).await;
+    account.register(b).await;
+    let devices: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+    assert_eq!(devices.rotation_device_proof, Some(true));
+
+    let next = HybridKey::from_seeds([8; 32], [0x18; 32]);
+    let statement = support::statement(&account.aspk, &next, account.id, 1, NOW, [9; 32]);
+    let proof = |id, signer: Id| RotationDeviceProof {
+        device_id: id,
+        signature: dsk(signer).sign(&statement.device_signing_bytes(&id), [7; 32]),
+    };
+    let mut request = RotateKeys {
+        statement: statement.clone(),
+        keyring: keyring(2),
+        certificates: vec![account.certificate(&next, a), account.certificate(&next, b)],
+        sealed: vec![SealedKeyFor {
+            device_id: b,
+            key: SealedAccountKey {
+                epoch: 2,
+                enc: Fixed::from([3; 1120]),
+                ciphertext: Fixed::from([4; 32]),
+            },
+        }],
+        devices_version: devices.version,
+    };
+    let post = async |body: Value| {
+        account
+            .send(a, "POST", "/v1/account/keys/rotate", body)
+            .await
+    };
+    let valid = proof(a, a);
+    request.statement.device_proof = Some(valid.clone());
+    let mut ed = valid.clone();
+    ed.signature.ed25519.0[0] ^= 1;
+    let mut ml = valid.clone();
+    ml.signature.ml_dsa_65.0[0] ^= 1;
+    for invalid in [
+        Value::Null,
+        json!({}),
+        json!(proof(b, b)),
+        json!(proof(b, a)),
+        json!(proof(a, b)),
+        json!(ed),
+        json!(ml),
+    ] {
+        let mut body = json!(request);
+        body["statement"]["device_proof"] = invalid;
+        post(body).await.error(400, ErrorCode::BadRequest);
+    }
+    let mut malformed = json!(request);
+    malformed["statement"]["device_proof"]["signature"]["ml_dsa_65"] = json!("AA");
+    post(malformed).await.error(400, ErrorCode::BadRequest);
+    let mut changed = request.clone();
+    changed.statement = support::statement(&account.aspk, &next, account.id, 1, NOW + 1, [9; 32]);
+    changed.statement.device_proof = Some(valid);
+    post(json!(changed)).await.error(400, ErrorCode::BadRequest);
+    let mut swapped = request.clone();
+    swapped.certificates[0] = support::certificate(
+        &next,
+        account.id,
+        a,
+        support::device_keys([9; 32], [8; 32], [7; 32]),
+        NOW,
+        [4; 32],
+    );
+    post(json!(swapped)).await.error(400, ErrorCode::BadRequest);
+    let mut omitted = request.clone();
+    omitted.certificates.remove(0);
+    post(json!(omitted)).await.error(400, ErrorCode::BadRequest);
+    assert_eq!(account.counted("rotations").await, 0);
+
+    let signed = request.statement.clone();
+    let reply: AccountKeys = post(json!(request)).await.ok(200);
+    assert_eq!(reply.rotations, std::slice::from_ref(&signed));
+    post(json!(request))
+        .await
+        .error(409, ErrorCode::DevicesChanged);
+    assert_eq!(account.counted("rotations").await, 1);
+
+    // An older client rotates again, leaving out the second device.
+    let third = HybridKey::from_seeds([9; 32], [0x19; 32]);
+    let legacy = support::statement(&next, &third, account.id, 2, NOW, [6; 32]);
+    let body = json!(RotateKeys {
+        statement: legacy.clone(),
+        keyring: keyring(3),
+        certificates: vec![account.certificate(&third, a)],
+        sealed: vec![],
+        devices_version: devices.version + 1,
+    });
+    assert!(body["statement"].get("device_proof").is_none());
+    let reply: Value = post(body).await.ok(200);
+    assert!(reply["rotations"][0].get("device_proof").is_none());
+    for (suffix, expected) in [
+        ("", vec![signed.clone(), legacy.clone()]),
+        ("?after_epoch=1", vec![signed, legacy.clone()]),
+        ("?after_epoch=2", vec![legacy]),
+        ("?after_epoch=3", vec![]),
+    ] {
+        let result: AccountKeys = account
+            .get(a, &format!("/v1/account/keys{suffix}"))
+            .await
+            .ok(200);
+        assert_eq!(result.rotations, expected);
+    }
+}
+
+#[tokio::test]
+async fn rotation_history_crosses_a_dynamodb_page_with_the_whole_keyring() {
+    // The binary statements alone exceed a 1 MiB query page.
+    const COUNT: u32 = 128;
+    let Some(account) = account(&[
+        ("CHORD_LIMIT_ROTATIONS_PER_HOUR", "128"),
+        ("CHORD_ROTATION_DEVICE_PROOF", "yes"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let list: Value = account.get(a, "/v1/devices").await.ok(200);
+    assert!(list.get("rotation_device_proof").is_none());
+    let version = list["version"].as_u64().unwrap();
+    let signer = dsk(a);
+    let mut previous = None;
+    let mut history = Vec::new();
+    let mut ring = Keyring {
+        latest: 1,
+        wrapped: Bytes(vec![0; 77]),
+        older: vec![],
+    };
+    for epoch in 1..=COUNT {
+        let next = HybridKey::from_seeds([epoch as u8; 32], [epoch as u8; 32]);
+        let old = previous.as_ref().unwrap_or(&account.aspk);
+        let mut statement = support::statement(old, &next, account.id, epoch, NOW, [9; 32]);
+        statement.device_proof = Some(RotationDeviceProof {
+            device_id: a,
+            signature: signer.sign(&statement.device_signing_bytes(&a), [7; 32]),
+        });
+        ring.older.push(chord_account_wire::OlderKey {
+            epoch,
+            wrapped: Bytes(vec![epoch as u8; 77]),
+        });
+        ring.latest += 1;
+        let request = RotateKeys {
+            statement: statement.clone(),
+            keyring: ring.clone(),
+            certificates: vec![account.certificate(&next, a)],
+            sealed: vec![],
+            devices_version: version + u64::from(epoch - 1),
+        };
+        account
+            .send(a, "POST", "/v1/account/keys/rotate", request)
+            .await
+            .ok::<AccountKeys>(200);
+        history.push(statement);
+        previous = Some(next);
+    }
+    let full: AccountKeys = account.get(a, "/v1/account/keys").await.ok(200);
+    assert_eq!(full.rotations, history);
+    assert_eq!(full.keyring, ring);
+    assert!(serde_json::to_vec(&full).unwrap().len() > 1 << 20);
+    let tail: AccountKeys = account
+        .get(a, "/v1/account/keys?after_epoch=101")
+        .await
+        .ok(200);
+    assert_eq!(tail.rotations, history[100..]);
+    assert_eq!(tail.keyring, ring);
+}
+
+#[tokio::test]
 async fn rotations_are_counted_by_the_hour() {
     let Some(account) = account(&[("CHORD_LIMIT_ROTATIONS_PER_HOUR", "1")]).await else {
         return;
@@ -1044,6 +1221,7 @@ async fn a_rotation_with_a_stale_devices_version() {
     account.first_machine(a).await;
     account.register(b).await;
     let read: DeviceList = account.get(a, "/v1/devices").await.ok(200);
+    assert_eq!(read.rotation_device_proof, None);
     // A device registers after the rotating one read the list.
     account.register(c).await;
 

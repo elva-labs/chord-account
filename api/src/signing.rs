@@ -1,8 +1,8 @@
-//! The signatures the API checks: a device certificate against the ASPK, a
-//! rotation statement against the ASPK it replaces, and a removal statement
-//! and a device ticket request against the DSK of the device that made it. Each carries an Ed25519
-//! and an ML-DSA-65 signature over the same bytes, and verifies only when
-//! both do.
+//! The API checks a device certificate against the ASPK and a rotation
+//! statement against the ASPK it replaces. It checks a rotation device
+//! proof, a removal statement and a device ticket request against the
+//! signing device's DSK. Both Ed25519 and ML-DSA-65 signatures must
+//! verify over the same bytes.
 
 use chord_account_wire::{
     DeviceCertificate, HybridSignature, Id, RemovalStatement, RotationStatement, SigningPublicKey,

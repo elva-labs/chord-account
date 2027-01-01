@@ -220,6 +220,7 @@ fn statement() -> RotationStatement {
         to_epoch: 2,
         aspk: signing_key(),
         created: 1_764_316_800,
+        device_proof: None,
         signature: signature(),
     }
 }
@@ -402,6 +403,36 @@ fn keys() {
         ),
     );
     pin(&statement(), &statement_json());
+    let proof = RotationDeviceProof {
+        device_id: id(2),
+        signature: signature(),
+    };
+    let proof_json = format!(
+        r#"{{"device_id":"{DEVICE}","signature":{}}}"#,
+        signature_json()
+    );
+    pin(&proof, &proof_json);
+    let signed = RotationStatement {
+        device_proof: Some(proof),
+        ..statement()
+    };
+    pin(
+        &signed,
+        &format!(
+            r#"{},"device_proof":{proof_json}}}"#,
+            statement_json().strip_suffix('}').unwrap()
+        ),
+    );
+    assert_eq!(signed.signing_bytes(), statement().signing_bytes());
+    pin(
+        &DeviceList {
+            rotation_device_proof: Some(true),
+            ..DeviceList::default()
+        },
+        &format!(
+            r#"{{"devices":[],"version":0,"removals":{{"seq":0,"hash":"{ZERO_HASH}"}},"rotation_device_proof":true}}"#
+        ),
+    );
     pin(&sealed_key(), &sealed_key_json());
     pin(
         &RotateKeys {
@@ -592,6 +623,7 @@ fn removals() {
         &DeviceList {
             devices: vec![],
             version: 4,
+            rotation_device_proof: None,
             removals: RemovalHead {
                 seq: 2,
                 hash: Fixed([13; 32]),
@@ -1282,6 +1314,14 @@ fn signing_bytes_follow_the_design() {
     expected.extend_from_slice(&1_764_316_800u64.to_be_bytes());
     assert_eq!(expected.len(), 2039);
     assert_eq!(statement().signing_bytes(), expected);
+    let mut device = Vec::new();
+    device.extend_from_slice(&22u32.to_be_bytes());
+    device.extend_from_slice(b"chord rotate device v1");
+    device.extend_from_slice(&16u32.to_be_bytes());
+    device.extend_from_slice(&[2; 16]);
+    device.extend_from_slice(&2039u32.to_be_bytes());
+    device.extend_from_slice(&expected);
+    assert_eq!(statement().device_signing_bytes(&id(2)), device);
 
     let mut expected = Vec::new();
     expected.extend_from_slice(&15u32.to_be_bytes());
@@ -1533,6 +1573,7 @@ fn defaulted_fields_may_be_absent() {
         &DeviceList {
             devices: vec![],
             version: 3,
+            rotation_device_proof: None,
             removals: RemovalHead::EMPTY,
         },
     );
@@ -3685,4 +3726,81 @@ fn a_newer_version_s_messages_are_read_for_what_is_known() {
         MessageContentVersion { version: 3 }
     );
     assert!(serde_json::from_str::<MessageContent>(later).is_err());
+}
+
+#[test]
+fn wire_014_reads_rotations_and_device_lists_with_proofs() {
+    #[derive(serde::Deserialize, Serialize)]
+    struct OldStatement {
+        account_id: Id,
+        from_epoch: u32,
+        to_epoch: u32,
+        aspk: SigningPublicKey,
+        created: u64,
+        signature: HybridSignature,
+    }
+
+    #[derive(serde::Deserialize, Serialize)]
+    struct OldList {
+        #[serde(default)]
+        devices: Vec<Device>,
+        #[serde(default)]
+        version: u64,
+        #[serde(default)]
+        removals: RemovalHead,
+    }
+
+    let signed = RotationStatement {
+        device_proof: Some(RotationDeviceProof {
+            device_id: id(2),
+            signature: signature(),
+        }),
+        ..statement()
+    };
+    let old: OldStatement = serde_json::from_value(serde_json::to_value(signed).unwrap()).unwrap();
+    assert_eq!(serde_json::to_string(&old).unwrap(), statement_json());
+    let list = DeviceList {
+        rotation_device_proof: Some(true),
+        ..DeviceList::default()
+    };
+    let old: OldList = serde_json::from_value(serde_json::to_value(list).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_value(old).unwrap(),
+        serde_json::to_value(DeviceList::default()).unwrap()
+    );
+}
+
+#[test]
+fn rotation_sizes_with_device_proofs() {
+    let signed = RotationStatement {
+        device_proof: Some(RotationDeviceProof {
+            device_id: id(2),
+            signature: signature(),
+        }),
+        ..statement()
+    };
+    let request = RotateKeys {
+        statement: signed.clone(),
+        keyring: keyring(),
+        certificates: (2..=25)
+            .map(|n| DeviceCertificate {
+                device_id: id(n),
+                ..certificate()
+            })
+            .collect(),
+        sealed: (3..=25)
+            .map(|n| SealedKeyFor {
+                device_id: id(n),
+                key: sealed_key(),
+            })
+            .collect(),
+        devices_version: 24,
+    };
+    assert!(serde_json::to_vec(&request).unwrap().len() < 1 << 20);
+    // Each additional statement costs its JSON and one comma. The keyring
+    // and the enclosing response also have to fit in the function's 6 MiB.
+    let bytes = serde_json::to_vec(&signed).unwrap().len() + 1;
+    assert!((11 * 1024..12 * 1024).contains(&bytes));
+    assert!(500 * bytes < 6 << 20);
+    assert!(540 * bytes > 6 << 20);
 }

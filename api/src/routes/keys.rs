@@ -166,10 +166,23 @@ pub async fn rotate(ctx: &Context<'_>) -> Result<Response> {
         }
         check_rotation(&account, &keys, &request)?;
         let devices = store::load_devices(ctx.app, &account).await?;
-        if !devices.iter().any(|device| device.id == caller) {
-            return Err(feed::device_removed());
-        }
+        let rotating = devices
+            .iter()
+            .find(|device| device.id == caller)
+            .ok_or_else(feed::device_removed)?;
         let kept = kept_devices(&devices, &request.certificates, caller)?;
+        if let Some(proof) = &statement.device_proof
+            && (proof.device_id != caller
+                || !signing::verifies(
+                    &rotating.dsk,
+                    &statement.device_signing_bytes(&caller),
+                    &proof.signature,
+                ))
+        {
+            return Err(ApiError::bad_request(
+                "The rotating device's proof is invalid.",
+            ));
+        }
         let mut sealed_to = HashSet::new();
         for sealed in &request.sealed {
             if !kept.contains(&sealed.device_id) {

@@ -120,4 +120,7 @@ pub struct DeviceList {
     /// The head of the account's removal log.
     #[serde(default)]
     pub removals: RemovalHead,
+    /// Every serving instance can keep and return rotation proofs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_device_proof: Option<bool>,
 }

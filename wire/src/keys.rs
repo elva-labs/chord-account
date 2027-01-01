@@ -59,9 +59,32 @@ pub struct RotationStatement {
     /// By both halves of the old account signing key, over
     /// [`RotationStatement::signing_bytes`].
     pub signature: HybridSignature,
+    /// Approval by the rotating device, verified against a locally trusted DSK.
+    #[serde(
+        default,
+        deserialize_with = "crate::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub device_proof: Option<RotationDeviceProof>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotationDeviceProof {
+    pub device_id: Id,
+    /// Both halves sign [`RotationStatement::device_signing_bytes`].
+    pub signature: HybridSignature,
 }
 
 impl RotationStatement {
+    /// The bytes the rotating device signs, independent of both signatures.
+    pub fn device_signing_bytes(&self, device_id: &Id) -> Vec<u8> {
+        Signed::default()
+            .lp(b"chord rotate device v1")
+            .lp(device_id.as_bytes())
+            .lp(&self.signing_bytes())
+            .finish()
+    }
+
     /// The bytes the signature is over.
     pub fn signing_bytes(&self) -> Vec<u8> {
         Signed::default()

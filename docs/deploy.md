@@ -79,6 +79,7 @@ Repository variables, set under Settings, Secrets and variables, Actions, on the
 | `OWN_RELAY` | no | Set to `true` in the stage environment to install [Chord’s relay](#chords-own-relay). Defaults to false. |
 | `FIRST_TICKET_CHORD_VERSION` | no | Production’s independent record of the first published Chord version that sends relay tickets. See [production rollout](#production-rollout). |
 | `MIN_RELAY_CHORD_VERSION` | no | The minimum Chord version for both relays in this environment. Defaults to `0.0.0`. |
+| `ROTATION_DEVICE_PROOF` | no | Set to `true` in the second deploy of [rotation device proofs](#rotation-device-proofs). |
 | `RELAY_TICKETS` | no | Set to `true` after provisioning the stage’s [relay ticket key](design.md#relay-tickets). |
 | `REQUIRE_RELAY_TICKETS` | no | Set to `true` to refuse access tokens on both relays. Requires `RELAY_TICKETS`. |
 
@@ -117,6 +118,10 @@ Look in CloudWatch in eu-north-1 for individual alarms and their current state. 
 With `RESERVE_CONCURRENCY` set to `true`, the issuer reserves 20 concurrent executions, the sync API 50, the sweep 1 and the relay's authorizer 10. The device code prune and the inbox worker reserve none. A reservation is a ceiling for the function and is taken out of the account's pool for the others, so a flood on one function cannot starve the rest, and the cost of a flood is bounded. Without it these functions share the account's concurrency limit, and a flood on one can use it up and throttle the others. Turning the variable on or off changes the functions at the next deploy. To turn it on, the account's limit has to be at least 181, because AWS keeps 100 unreserved; a deploy with a lower limit fails when Lambda rejects the reservation.
 
 The check uses a separate setting, `RESERVE_RELAY_CHECK` (CDK `reserveRelayCheck`). It defaults to true in production and false elsewhere. Production requires the reservation with `ownRelay`. When the check exists and its reservation is on it reserves ten executions. The account then needs a concurrency limit of at least 110 with `RESERVE_CONCURRENCY` off or 191 with it on.
+
+### Rotation device proofs
+
+Roll out [rotation device proofs](design.md#a-new-account-key) separately in each stage. First deploy with `ROTATION_DEVICE_PROOF` unset or `false`. Wait for all instances of the old API to drain. Set the stage variable to `true` and deploy again so the device list advertises support. Before rolling back to a version that drops proofs, clear the variable, deploy the current version and wait for instances advertising support to drain.
 
 ### Relay tickets
 
@@ -239,6 +244,7 @@ The `dev` environment allows deployments only from `main`. Its variables overrid
 | `ACCOUNT_DOMAIN` | The stage's domain, such as `chord-dev.example.com`. It is also the hosted zone's name. |
 | `OWN_RELAY` | Enables [Chord’s own relay](#chords-own-relay) on dev. |
 | `ALARM_EMAIL` | Required environment secret for [alarm mail](#alarm-mail). |
+| `ROTATION_DEVICE_PROOF` | Follow the [rollout order](#rotation-device-proofs) for dev independently of production. |
 | `MIN_RELAY_CHORD_VERSION`, `RELAY_TICKETS`, `REQUIRE_RELAY_TICKETS`, `RELAY_ACCOUNTS`, `NOTIFICATION_ACCOUNTS`, `MESSAGE_ACCOUNTS` | As for production, store account lists in environment secrets. Only `*` goes in a variable. The relay is always on for the probe's own account on this stage. |
 | `GOOGLE_WORKLOAD_IDENTITY_PROVIDER` | The workload identity provider the Deploy dev workflow signs in to Google through, as `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`. |
 | `GOOGLE_SERVICE_ACCOUNT` | The email of the service account that job acts as. |
@@ -269,6 +275,7 @@ The relay is IoT Core at `relay.<domain>`, which the main stack sets up as the d
 | `relayAccounts` | From `RELAY_ACCOUNTS`. `*`, or account ids separated by commas; synthesis fails on anything else. Not given, the relay is off for every account. |
 | `ownRelay` | From `OWN_RELAY`. Defaults to false. |
 | `relayBudget` | The monthly [relay budget](#chords-own-relay) in whole US dollars. `cdk.json` sets it to `20`. |
+| `rotationDeviceProof` | From `ROTATION_DEVICE_PROOF`. Defaults to false. Only the API gets `CHORD_ROTATION_DEVICE_PROOF=true` when enabled. |
 | `relayTickets`, `requireRelayTickets` | From `RELAY_TICKETS` and `REQUIRE_RELAY_TICKETS`. Both default to false. |
 | `minRelayChordVersion`, `firstTicketChordVersion` | From `MIN_RELAY_CHORD_VERSION` and `FIRST_TICKET_CHORD_VERSION`. Required tickets need a nonzero minimum, matching the first ticket release in production. |
 | `alarmEmail` | The stage’s `ALARM_EMAIL` secret. |

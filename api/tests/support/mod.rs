@@ -122,6 +122,7 @@ pub fn statement(
         to_epoch: from_epoch + 1,
         aspk: new.public(),
         created,
+        device_proof: None,
         signature: unsigned(),
     };
     statement.signature = old.sign(&statement.signing_bytes(), rnd);

@@ -33,6 +33,11 @@ pub async fn list(ctx: &Context<'_>) -> Result<Response> {
             .collect(),
         version: ctx.caller.meta.devices_version,
         removals: ctx.caller.meta.removals,
+        rotation_device_proof: ctx
+            .app
+            .config
+            .advertise_rotation_device_proof
+            .then_some(true),
     })
 }
 

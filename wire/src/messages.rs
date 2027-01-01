@@ -1,6 +1,6 @@
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::signing::Signed;
 use crate::{Bytes, HybridSignature, Id, Sha256, Upload};
@@ -521,21 +521,14 @@ struct ReadAnswer {
     run: String,
     instance: String,
     asked: String,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "crate::present")]
     choice: Option<PermissionChoice>,
     #[serde(default)]
     message: Option<String>,
     /// The outer `None` is a field that is not there, which declines
     /// nothing.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "crate::present")]
     answers: Option<Option<Vec<Vec<String>>>>,
-}
-
-/// Reads a field that is there, so that `null` is not taken for its absence.
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(deserializer).map(Some)
 }
 
 impl TryFrom<ReadAnswer> for MessageAnswer {
