@@ -1075,6 +1075,70 @@ async fn rotation_proofs_are_checked_and_kept_with_their_epoch() {
 }
 
 #[tokio::test]
+async fn rotation_history_crosses_a_dynamodb_page_with_the_whole_keyring() {
+    // The binary statements alone exceed a 1 MiB query page.
+    const COUNT: u32 = 128;
+    let Some(account) = account(&[
+        ("CHORD_LIMIT_ROTATIONS_PER_HOUR", "128"),
+        ("CHORD_ROTATION_DEVICE_PROOF", "yes"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let a = device(1);
+    account.first_machine(a).await;
+    let list: Value = account.get(a, "/v1/devices").await.ok(200);
+    assert!(list.get("rotation_device_proof").is_none());
+    let version = list["version"].as_u64().unwrap();
+    let signer = dsk(a);
+    let mut previous = None;
+    let mut history = Vec::new();
+    let mut ring = Keyring {
+        latest: 1,
+        wrapped: Bytes(vec![0; 77]),
+        older: vec![],
+    };
+    for epoch in 1..=COUNT {
+        let next = HybridKey::from_seeds([epoch as u8; 32], [epoch as u8; 32]);
+        let old = previous.as_ref().unwrap_or(&account.aspk);
+        let mut statement = support::statement(old, &next, account.id, epoch, NOW, [9; 32]);
+        statement.device_proof = Some(RotationDeviceProof {
+            device_id: a,
+            signature: signer.sign(&statement.device_signing_bytes(&a), [7; 32]),
+        });
+        ring.older.push(chord_account_wire::OlderKey {
+            epoch,
+            wrapped: Bytes(vec![epoch as u8; 77]),
+        });
+        ring.latest += 1;
+        let request = RotateKeys {
+            statement: statement.clone(),
+            keyring: ring.clone(),
+            certificates: vec![account.certificate(&next, a)],
+            sealed: vec![],
+            devices_version: version + u64::from(epoch - 1),
+        };
+        account
+            .send(a, "POST", "/v1/account/keys/rotate", request)
+            .await
+            .ok::<AccountKeys>(200);
+        history.push(statement);
+        previous = Some(next);
+    }
+    let full: AccountKeys = account.get(a, "/v1/account/keys").await.ok(200);
+    assert_eq!(full.rotations, history);
+    assert_eq!(full.keyring, ring);
+    assert!(serde_json::to_vec(&full).unwrap().len() > 1 << 20);
+    let tail: AccountKeys = account
+        .get(a, "/v1/account/keys?after_epoch=101")
+        .await
+        .ok(200);
+    assert_eq!(tail.rotations, history[100..]);
+    assert_eq!(tail.keyring, ring);
+}
+
+#[tokio::test]
 async fn rotations_are_counted_by_the_hour() {
     let Some(account) = account(&[("CHORD_LIMIT_ROTATIONS_PER_HOUR", "1")]).await else {
         return;
