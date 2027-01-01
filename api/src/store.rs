@@ -14,7 +14,8 @@ use chord_account_wire::{
     ExchangeKey, Fixed, HistoryEntry, HistoryReason, HybridSignature, Id, JoinPhonePairing,
     Keyring, OlderKey, Pairing, PairingState, PhonePairing, PhonePairingAnswer, PhonePairingState,
     PhonePairingStatus, Platform, Record, RegisterDevice, RemovalHead, RemovalStatement,
-    RotationStatement, SealedAccountKey, Segment, Sha256, SigningPublicKey, Transcript,
+    RotationDeviceProof, RotationStatement, SealedAccountKey, Segment, Sha256, SigningPublicKey,
+    Transcript,
 };
 
 use crate::App;
@@ -680,6 +681,11 @@ pub fn rotation_item(account: &Id, statement: &RotationStatement) -> Item {
     item.extend(signing_key_attrs("aspk", &statement.aspk));
     item.insert("created".into(), n(statement.created));
     item.extend(signature_attrs("signature", &statement.signature));
+    if let Some(proof) = &statement.device_proof {
+        let mut map = Item::from([("device_id".into(), s(proof.device_id.to_string()))]);
+        map.extend(signature_attrs("signature", &proof.signature));
+        item.insert("device_proof".into(), AttributeValue::M(map));
+    }
     item
 }
 
@@ -691,6 +697,15 @@ pub fn rotation_from_item(account: Id, item: &Item) -> Result<RotationStatement>
         aspk: item.signing_key("aspk")?,
         created: item.num("created")?,
         signature: item.signature("signature")?,
+        device_proof: item
+            .opt_map("device_proof")?
+            .map(|map| -> Result<_> {
+                Ok(RotationDeviceProof {
+                    device_id: map.id("device_id")?,
+                    signature: map.signature("signature")?,
+                })
+            })
+            .transpose()?,
     })
 }
 

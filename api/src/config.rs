@@ -198,6 +198,8 @@ pub struct Config {
     pub bucket: String,
     pub min_version: String,
     pub limits: AccountLimits,
+    /// Advertise only after every instance in the stage preserves proofs.
+    pub advertise_rotation_device_proof: bool,
     /// The items one page of a listing reads at most, those it skips
     /// included.
     pub read_items: usize,
@@ -318,6 +320,8 @@ impl Config {
             bucket: lookup("CHORD_BUCKET").unwrap_or_default(),
             min_version,
             limits,
+            advertise_rotation_device_proof: lookup("CHORD_ROTATION_DEVICE_PROOF").as_deref()
+                == Some("true"),
             read_items: READ_ITEMS,
             relay,
             notifications: notification_settings(&lookup),
