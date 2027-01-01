@@ -97,6 +97,7 @@ jobs:
       OWN_RELAY: ${{ vars.OWN_RELAY || 'false' }}
       FIRST_TICKET_CHORD_VERSION: ${{ vars.FIRST_TICKET_CHORD_VERSION }}
       MIN_RELAY_CHORD_VERSION: ${{ vars.MIN_RELAY_CHORD_VERSION || '0.0.0' }}
+      ROTATION_DEVICE_PROOF: ${{ vars.ROTATION_DEVICE_PROOF || 'false' }}
       RELAY_TICKETS: ${{ vars.RELAY_TICKETS || 'false' }}
       REQUIRE_RELAY_TICKETS: ${{ vars.REQUIRE_RELAY_TICKETS || 'false' }}
       GOOGLE_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GOOGLE_WORKLOAD_IDENTITY_PROVIDER }}
@@ -178,7 +179,7 @@ jobs:
           -c "domain=$ACCOUNT_DOMAIN" -c "hostedZone=$ACCOUNT_HOSTED_ZONE" -c "githubClientId=$GH_APP_CLIENT_ID"
           -c "reserveConcurrency=$RESERVE_CONCURRENCY" -c "relayAccounts=$RELAY_ACCOUNTS" -c "alarmEmail=$ALARM_EMAIL"
           -c "ownRelay=$OWN_RELAY" -c "firstTicketChordVersion=$FIRST_TICKET_CHORD_VERSION"
-          -c "minRelayChordVersion=$MIN_RELAY_CHORD_VERSION" -c "relayTickets=$RELAY_TICKETS" -c "requireRelayTickets=$REQUIRE_RELAY_TICKETS"
+          -c "minRelayChordVersion=$MIN_RELAY_CHORD_VERSION" -c "rotationDeviceProof=$ROTATION_DEVICE_PROOF" -c "relayTickets=$RELAY_TICKETS" -c "requireRelayTickets=$REQUIRE_RELAY_TICKETS"
           -c "reserveRelayCheck=$RESERVE_RELAY_CHECK" -c "deployRole=$AWS_DEPLOY_ROLE_ARN"
           -c "googleProvider=$GOOGLE_WORKLOAD_IDENTITY_PROVIDER" -c "googleServiceAccount=$GOOGLE_SERVICE_ACCOUNT"
           -c "notificationAccounts=$NOTIFICATION_ACCOUNTS" -c "messageAccounts=$MESSAGE_ACCOUNTS"

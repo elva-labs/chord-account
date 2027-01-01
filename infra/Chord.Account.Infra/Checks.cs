@@ -786,6 +786,9 @@ internal static partial class Checks
                 from action in Many(statement["Action"])
                 from resource in Many(statement["Resource"])
                 select $"{Render(action)} {Render(resource)}");
+            Require(Variables(name)["CHORD_ROTATION_DEVICE_PROOF"]?.ToString()
+                    == (name == "Api" && settings.RotationDeviceProof ? "true" : null),
+                $"{name} advertises rotation device proofs only on the API when enabled for the stage");
             // The expected grants name every wildcard there is: the two object prefixes.
             var ticketReader = settings.RelayTickets && name is "Api" or "RelayAuthorizer" or "RelayCheck";
             var ticketParameter = $"/chord-account/{settings.Stage}/relay/ticket";
@@ -908,6 +911,7 @@ internal static partial class Checks
                 && api["CHORD_RELAY_COMMAND_PARAMETER"]?.ToString() == (settings.OwnRelay ? $"/chord-account/{settings.Stage}/relay/command" : null),
             "only stages with their own relay send commands");
         var shared = api.DeepClone().AsObject();
+        shared.Remove("CHORD_ROTATION_DEVICE_PROOF");
         shared.Remove("CHORD_RELAY_OWN_HOST");
         shared.Remove("CHORD_RELAY_FIRST_TICKET_VERSION");
         shared.Remove("CHORD_RELAY_TICKET_PARAMETER");
@@ -921,7 +925,7 @@ internal static partial class Checks
             shared.Remove(apple.SecretVariable);
         }
 
-        Require(JsonNode.DeepEquals(shared, Variables("Sweeper")), "the sweep shares the API settings except APNs, the relay switch relay tickets and relay commands");
+        Require(JsonNode.DeepEquals(shared, Variables("Sweeper")), "the sweep shares the API settings except rotation proof advertising, APNs, the relay switch, relay tickets and relay commands");
         Require(
             api["CHORD_NOTIFICATIONS_ACCOUNTS"]?.ToString() == (settings.NotificationAccounts.Length > 0 ? settings.NotificationAccounts : null)
                 && api["CHORD_NOTIFICATIONS_ENVIRONMENT"]?.ToString() == settings.Firebase?.Environment
