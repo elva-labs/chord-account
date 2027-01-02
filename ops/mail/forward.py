@@ -232,7 +232,7 @@ def render(record, describe=lambda *args: None):
             "iot": ("failed over to IoT Core", "Chord keeps working through IoT Core. After an automatic move it returns to its own relay "
                     "by itself once that has been healthy for 30 minutes, at most once a day, and a mail says so. "
                     "Nothing to do now. If no such mail comes, check the relay monitor in CloudWatch."),
-            "own": ("back on Chord", "No action needed."),
+            "own": ("back on our own relay", "No action needed."),
             "daily": ("still on IoT Core", "Check the relay switch and ongoing message charges."),
             "warning": ("warning", "Check the relay monitor in CloudWatch and Lightsail capacity."),
         }[data["move"]]
